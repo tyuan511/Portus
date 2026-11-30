@@ -359,43 +359,6 @@ fn print_ctl_usage() {
     );
 }
 
-/// Generates a ready-to-paste Claude Code `~/.claude/settings.json` hooks
-/// snippet wired to this Portus executable's `ctl` subcommand.
-pub fn build_claude_hooks_snippet() -> String {
-    let exe = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.to_str().map(str::to_owned))
-        .unwrap_or_else(|| "/Applications/Portus.app/Contents/MacOS/Portus".to_owned());
-    let quoted_exe = shell_words::quote(&exe);
-    let snippet = json!({
-        "hooks": {
-            "Notification": [
-                {
-                    "matcher": "",
-                    "hooks": [
-                        {
-                            "type": "command",
-                            "command": format!("{quoted_exe} ctl notify --title \"Claude Code\" --body \"Needs your attention\"")
-                        }
-                    ]
-                }
-            ],
-            "Stop": [
-                {
-                    "matcher": "",
-                    "hooks": [
-                        {
-                            "type": "command",
-                            "command": format!("{quoted_exe} ctl status --state idle --message \"Task finished\"")
-                        }
-                    ]
-                }
-            ]
-        }
-    });
-    serde_json::to_string_pretty(&snippet).unwrap_or_default()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

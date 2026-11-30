@@ -1,4 +1,6 @@
 mod agent_bus;
+#[cfg(unix)]
+mod claude_hooks;
 mod file_drawer;
 mod file_icons;
 mod icons;

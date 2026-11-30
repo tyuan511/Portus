@@ -871,6 +871,7 @@ impl Workspace {
                     }
                 }
             }
+            return None;
         }
         self.active_terminal()
     }
@@ -889,7 +890,7 @@ impl Workspace {
             } => {
                 if let Some(term) = self.find_terminal_by_session_id(session_id.as_deref(), cx) {
                     self.on_terminal_notification(&term, title, body, window, cx);
-                } else {
+                } else if session_id.is_none() {
                     crate::platform::send_os_notification(
                         title.as_deref().unwrap_or("Portus"),
                         &body,

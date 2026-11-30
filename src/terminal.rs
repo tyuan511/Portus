@@ -1315,6 +1315,12 @@ fn shell_command(shell: &ShellSettings, session_id: &str) -> PtyCommand {
     if cfg!(unix) && shell.login {
         command = command.arg("-l");
     }
+    #[cfg(unix)]
+    match crate::claude_hooks::plugin_dirs() {
+        Ok(Some(dirs)) => command = command.env("CLAUDE_CODE_PLUGIN_DIRS", dirs),
+        Ok(None) => {}
+        Err(error) => eprintln!("Could not prepare Claude Code hooks: {error}"),
+    }
     let socket = default_socket_path();
     command
         .env("TERM", "xterm-256color")

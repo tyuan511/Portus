@@ -1039,7 +1039,7 @@ impl SettingsStore {
     }
 }
 
-fn write_config_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
+pub(crate) fn write_config_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
     let parent = path.parent().expect("config path includes its directory");
     fs::create_dir_all(parent)?;
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
