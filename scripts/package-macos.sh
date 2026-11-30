@@ -42,6 +42,66 @@ for size in 16 32 128 256 512; do
 done
 iconutil -c icns "$iconset" -o "$contents/Resources/Portus.icns"
 
+if command -v python3 >/dev/null 2>&1; then
+  python3 - "$contents/Resources/Portus.icns" "$repo_root/assets/logo.png" <<'PY'
+import struct, sys, zlib
+
+icns_path, logo_path = sys.argv[1], sys.argv[2]
+orig = open(icns_path, "rb").read()
+logo_bytes = open(logo_path, "rb").read()
+
+def recompress_png(png_data: bytes) -> bytes:
+    if not png_data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return png_data
+    pos, idat_parts, chunks = 8, [], []
+    while pos < len(png_data):
+        length = struct.unpack(">I", png_data[pos:pos + 4])[0]
+        ctype = png_data[pos + 4:pos + 8]
+        cdata = png_data[pos + 8:pos + 8 + length]
+        pos += 12 + length
+        if ctype == b"IDAT":
+            idat_parts.append(cdata)
+        else:
+            chunks.append((ctype, cdata))
+    if not idat_parts:
+        return png_data
+    raw = zlib.decompress(b"".join(idat_parts))
+    best = b"".join(idat_parts)
+    for strat in (zlib.Z_DEFAULT_STRATEGY, zlib.Z_FILTERED):
+        c = zlib.compressobj(level=9, method=zlib.DEFLATED, wbits=15, memLevel=9, strategy=strat)
+        cand = c.compress(raw) + c.flush()
+        if len(cand) < len(best):
+            best = cand
+    if len(best) >= sum(len(x) for x in idat_parts):
+        return png_data
+    out = bytearray(png_data[:8])
+    for ctype, cdata in chunks:
+        if ctype == b"IEND":
+            crc = zlib.crc32(b"IDAT" + best) & 0xFFFFFFFF
+            out += struct.pack(">I", len(best)) + b"IDAT" + best + struct.pack(">I", crc)
+        if ctype in (b"IHDR", b"PLTE", b"tRNS", b"sRGB", b"iCCP", b"gAMA", b"cHRM", b"IEND"):
+            crc = zlib.crc32(ctype + cdata) & 0xFFFFFFFF
+            out += struct.pack(">I", len(cdata)) + ctype + cdata + struct.pack(">I", crc)
+    return bytes(out) if len(out) < len(png_data) else png_data
+
+if orig[:4] == b"icns":
+    pos, body = 8, bytearray()
+    while pos < len(orig):
+        tag = orig[pos:pos + 4]
+        length = struct.unpack(">I", orig[pos + 4:pos + 8])[0]
+        payload = orig[pos + 8:pos + length]
+        pos += length
+        if tag == b"ic10" and logo_bytes.startswith(b"\x89PNG\r\n\x1a\n") and len(logo_bytes) < len(payload):
+            payload = logo_bytes
+        else:
+            payload = recompress_png(payload)
+        body += tag + struct.pack(">I", 8 + len(payload)) + payload
+    optimized = b"icns" + struct.pack(">I", 8 + len(body)) + bytes(body)
+    if len(optimized) < len(orig):
+        open(icns_path, "wb").write(optimized)
+PY
+fi
+
 cat > "$contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -80,7 +140,7 @@ fi
 codesign --verify --deep --strict "$app"
 
 name="Portus-v${version}-macos-arm64.dmg"
-hdiutil create -quiet -srcfolder "$image_root" -volname Portus -fs HFS+ -format UDZO "$staging/$name"
+hdiutil create -quiet -srcfolder "$image_root" -volname Portus -fs HFS+ -format ULMO "$staging/$name"
 hdiutil verify -quiet "$staging/$name"
 
 if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then

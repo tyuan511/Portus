@@ -13,20 +13,20 @@ path = "src/main.rs"
 aes-gcm = "0.11"
 argon2 = "0.6"
 async-channel = "2"
-chrono = "0.4"
-data-encoding = "2"
-dirs = "5"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+dirs = "7"
 gpui-kit = "=0.7.0"
 gpui-terminal = { path = "vendor/gpui-terminal" }
 hex = "0.4"
-hmac = "0.12"
+hmac = "0.13"
 rand = "0.10"
 russh = { version = "0.65", default-features = false, features = ["ring", "flate2", "rsa"] }
 russh-sftp = "4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serialport = "4"
-sha2 = "0.10"
+sha2 = "0.11"
 shell-words = "1"
 ssh2-config = "0.9"
 tempfile = "3"
@@ -35,14 +35,39 @@ url = "2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSButton", "NSColor", "NSColorSpace", "NSControl", "NSImage", "NSResponder", "NSView", "NSWindow", "objc2-core-foundation"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSImage", "NSResponder", "NSView", "NSWindow", "objc2-core-foundation"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["NSData"] }
 raw-window-handle = "0.6"
 
 [profile.release]
-lto = "thin"
+opt-level = "z"
+lto = true
 codegen-units = 1
-strip = "symbols"
+panic = "abort"
+strip = true
+
+# Keep hot-path terminal parsing, compression, and crypto at full speed while
+# optimizing UI, settings, and glue code for minimal binary size.
+[profile.release.package.alacritty_terminal]
+opt-level = 3
+
+[profile.release.package.gpui-terminal]
+opt-level = 3
+
+[profile.release.package.vte]
+opt-level = 3
+
+[profile.release.package.ring]
+opt-level = 3
+
+[profile.release.package.aes-gcm]
+opt-level = 3
+
+[profile.release.package.argon2]
+opt-level = 3
+
+[profile.release.package.flate2]
+opt-level = 3
 
 [patch.crates-io]
 block = { path = "vendor/block" }

@@ -19,7 +19,7 @@ default = ["pty"]
 pty = ["dep:portable-pty", "dep:libc"]
 
 [dependencies]
-alacritty_terminal = { version = "=0.26.0", path = "../alacritty_terminal" }
+alacritty_terminal = { version = "=0.26.0", path = "../alacritty_terminal", default-features = false }
 # Wakes the view's pump when a transport thread delivers output. Executor-
 # agnostic, so it works on GPUI's foreground executor without pulling in a
 # runtime; already in the lockfile through GPUI.

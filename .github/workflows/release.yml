@@ -55,7 +55,7 @@ jobs:
 
       - name: Test and build
         run: |
-          cargo +stable test --locked --release --target "$RUST_TARGET" --bin Portus
+          cargo +stable test --locked --target "$RUST_TARGET" --bin Portus
           cargo +stable build --locked --release --target "$RUST_TARGET" --bin Portus
 
       - name: Import Apple Developer certificate
