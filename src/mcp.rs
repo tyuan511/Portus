@@ -390,7 +390,7 @@ impl McpServer {
             let mut inner = self.lock();
             std::mem::take(&mut inner.active_sessions)
                 .into_values()
-                .map(|sess| {
+                .inspect(|sess| {
                     push_audit_event_locked(
                         &mut inner.audit_sessions,
                         &sess.id,
@@ -405,7 +405,6 @@ impl McpServer {
                             output: "client disconnected · session reclaimed".to_owned(),
                         },
                     );
-                    sess
                 })
                 .collect()
         };
