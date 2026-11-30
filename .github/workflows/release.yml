@@ -24,6 +24,7 @@ jobs:
     timeout-minutes: 45
     env:
       RUST_TARGET: aarch64-apple-darwin
+      RUSTUP_TOOLCHAIN: stable
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -34,11 +35,12 @@ jobs:
         run: |
           test "$(uname -m)" = arm64
           rustup toolchain install stable --profile minimal --target "$RUST_TARGET" --no-self-update
+          rustup default stable
 
       - name: Verify tag matches Cargo version
         id: version
         run: |
-          version=$(cargo +stable metadata --locked --no-deps --format-version 1 |
+          version=$(cargo metadata --locked --no-deps --format-version 1 |
             jq -er '.packages[] | select(.name == "portus").version')
           if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
             echo "::error::Tag $GITHUB_REF_NAME must match the Cargo package version v$version."
@@ -53,10 +55,15 @@ jobs:
           fi
           xcrun metal --version
 
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+        with:
+          cache-on-failure: true
+
       - name: Test and build
         run: |
-          cargo +stable test --locked --target "$RUST_TARGET" --bin Portus
-          cargo +stable build --locked --release --target "$RUST_TARGET" --bin Portus
+          cargo test --locked --target "$RUST_TARGET" --bin Portus
+          cargo build --locked --release --target "$RUST_TARGET" --bin Portus
 
       - name: Import Apple Developer certificate
         env:
