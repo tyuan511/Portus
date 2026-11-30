@@ -3280,6 +3280,7 @@ dependencies = [
  "async-channel",
  "gpui-kit",
  "libc",
+ "memchr",
  "parking_lot",
  "portable-pty",
  "thiserror 2.0.21",

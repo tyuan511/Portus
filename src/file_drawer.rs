@@ -21,11 +21,13 @@ use crate::settings::{HostProfile, SettingsStore};
 use crate::sftp::{
     FileEntry, SftpClient, SftpEvent, SftpRequest, join_remote_path, parent_remote_path,
 };
+use crate::ssh::SshControl;
 use crate::terminal::TerminalSession;
 use crate::theme::Colors;
 
 const MAX_DIFF_LINES: usize = 180;
 const MAX_DIFF_BYTES: u64 = 64 * 1024;
+const GIT_STATUS_ARGS: &[&str] = &["status", "--porcelain=v1", "-b"];
 
 pub enum FileDrawerEvent {
     InsertPath(String),
@@ -65,6 +67,7 @@ pub struct FileDrawer {
     tab: DrawerTab,
     mode: Mode,
     ssh_session: Option<Entity<TerminalSession>>,
+    sftp_control: Option<SshControl>,
     client: Option<SftpClient>,
     sftp_events: Option<Task<()>>,
     connected: bool,
@@ -110,6 +113,7 @@ impl FileDrawer {
             tab: DrawerTab::Files,
             mode: Mode::Local { root },
             ssh_session: None,
+            sftp_control: None,
             client: None,
             sftp_events: None,
             connected: true,
@@ -163,10 +167,18 @@ impl FileDrawer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let reusable = ssh_session
+            .as_ref()
+            .and_then(|terminal| terminal.read(cx).connected_ssh_control());
+        let same_connection = self.sftp_control.as_ref().is_none_or(|previous| {
+            reusable
+                .as_ref()
+                .is_some_and(|current| previous.same_session(current))
+        });
         self.ssh_session = ssh_session;
         match (host, &mut self.mode) {
             (Some(target), Mode::Remote { host: current, root })
-                if current == target =>
+                if current == target && same_connection && self.client.is_some() =>
             {
                 if let Some(dir) = cwd.filter(|d| !d.is_empty() && *d != root.as_str()) {
                     *root = dir.to_owned();
@@ -224,7 +236,7 @@ impl FileDrawer {
                 root: initial_root,
             };
             self.connected = false;
-            self.connect_sftp(host.clone(), window, cx);
+            self.connect_sftp(host.clone(), reusable, window, cx);
         } else {
             let root = cwd
                 .map(PathBuf::from)
@@ -279,13 +291,20 @@ impl FileDrawer {
 
     pub fn shutdown_sftp(&mut self) {
         self.sftp_events = None;
+        self.sftp_control = None;
         self.prompt_sub = None;
         if let Some(client) = self.client.take() {
             client.send(SftpRequest::Close);
         }
     }
 
-    fn connect_sftp(&mut self, host: HostProfile, window: &mut Window, cx: &mut Context<Self>) {
+    fn connect_sftp(
+        &mut self,
+        host: HostProfile,
+        reusable: Option<SshControl>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let language = self.store.read(cx).current.language;
         crate::notify::info(
             format!(
@@ -298,7 +317,8 @@ impl FileDrawer {
         );
         let all_hosts = self.store.read(cx).current.hosts.clone();
         let (tx, rx) = async_channel::unbounded::<SftpEvent>();
-        let client = SftpClient::spawn(host, all_hosts, tx);
+        self.sftp_control.clone_from(&reusable);
+        let client = SftpClient::spawn(host, all_hosts, reusable, tx);
         self.client = Some(client);
 
         self.sftp_events = Some(cx.spawn_in(window, async move |view, cx| {
@@ -331,8 +351,15 @@ impl FileDrawer {
             SftpEvent::Prompt(prompt) => {
                 self.prompt_sub = crate::notify::push_ssh_prompt(prompt, language, window, cx);
             }
-            SftpEvent::Ready { path, entries } => {
+            SftpEvent::Ready {
+                path,
+                entries,
+                shared,
+            } => {
                 self.connected = true;
+                if !shared {
+                    self.sftp_control = None;
+                }
                 self.prompt_sub = None;
                 self.selected_path = None;
                 if let Mode::Remote { root, .. } = &mut self.mode {
@@ -347,12 +374,27 @@ impl FileDrawer {
                 }
                 self.entries = entries;
             }
+            SftpEvent::Refreshed { path, entries } => {
+                if !matches!(&self.mode, Mode::Remote { root, .. } if *root == path) {
+                    return;
+                }
+                self.selected_path = None;
+                self.entries = entries;
+            }
             SftpEvent::Status(msg) => {
                 crate::notify::success(msg, window, cx);
             }
             SftpEvent::Error(err) => {
                 self.prompt_sub = None;
                 crate::notify::error(err, window, cx);
+            }
+            SftpEvent::Disconnected => {
+                self.connected = false;
+                self.client = None;
+                self.sftp_control = None;
+                self.prompt_sub = None;
+                self.selected_path = None;
+                self.entries.clear();
             }
         }
         cx.notify();
@@ -411,11 +453,23 @@ impl FileDrawer {
             Mode::Local { root } => {
                 let dir = root.clone();
                 background.spawn(async move {
-                    let output = Command::new("git")
-                        .arg("-C")
-                        .arg(dir)
-                        .args(["status", "--porcelain=v1", "-b"])
-                        .output()
+                    let status = |extra: &[&str]| {
+                        Command::new("git")
+                            .arg("-C")
+                            .arg(&dir)
+                            .args(GIT_STATUS_ARGS)
+                            .args(extra)
+                            .output()
+                    };
+                    let output = status(&["--no-ahead-behind"])
+                        .and_then(|output| {
+                            // Git reports an unsupported option as a usage error.
+                            if output.status.code() == Some(129) {
+                                status(&[])
+                            } else {
+                                Ok(output)
+                            }
+                        })
                         .map_err(|e| format!("Failed to run git: {e}"))?;
                     if !output.status.success() {
                         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
@@ -435,10 +489,12 @@ impl FileDrawer {
                     cx.notify();
                     return;
                 };
-                let cmd = format!(
-                    "git -C {} status --porcelain=v1 -b 2>&1",
-                    shell_words::quote(root)
+                let status = format!(
+                    "git -C {} {}",
+                    shell_words::quote(root),
+                    GIT_STATUS_ARGS.join(" ")
                 );
+                let cmd = format!("{status} --no-ahead-behind 2>/dev/null || {status} 2>&1");
                 let Some(rx) = session.read(cx).exec_remote_command(cmd) else {
                     self.git_loading = false;
                     self.git_error = Some("SSH command channel unavailable.".to_owned());
@@ -649,11 +705,10 @@ impl FileDrawer {
         });
         cx.spawn(async move |_, _| {
             if let Ok(Ok(Some(paths))) = receiver.await {
-                for local in paths {
-                    let name = local.file_name().unwrap_or_default().to_string_lossy();
-                    let remote = join_remote_path(&remote_dir, &name);
-                    client.send(SftpRequest::Upload { local, remote });
-                }
+                client.send(SftpRequest::UploadFiles {
+                    local_paths: paths,
+                    remote_dir,
+                });
             }
         })
         .detach();
@@ -1538,15 +1593,19 @@ mod tests {
 
     #[test]
     fn parses_git_porcelain_branch_and_changes() {
-        let sample = "## main...origin/main [ahead 1]\n M src/terminal.rs\n?? src/agent_bus.rs\nR  old.rs -> new.rs\n";
-        let (branch, items) = parse_git_porcelain(sample);
-        assert_eq!(branch.as_deref(), Some("main"));
-        assert_eq!(items.len(), 3);
-        assert_eq!(items[0].status, "M");
-        assert_eq!(items[0].path, "src/terminal.rs");
-        assert_eq!(items[1].status, "??");
-        assert_eq!(items[1].path, "src/agent_bus.rs");
-        assert_eq!(items[2].status, "R");
-        assert_eq!(items[2].path, "new.rs");
+        for tracking in ["[ahead 1]", "[different]"] {
+            let sample = format!(
+                "## main...origin/main {tracking}\n M src/terminal.rs\n?? src/agent_bus.rs\nR  old.rs -> new.rs\n"
+            );
+            let (branch, items) = parse_git_porcelain(&sample);
+            assert_eq!(branch.as_deref(), Some("main"));
+            assert_eq!(items.len(), 3);
+            assert_eq!(items[0].status, "M");
+            assert_eq!(items[0].path, "src/terminal.rs");
+            assert_eq!(items[1].status, "??");
+            assert_eq!(items[1].path, "src/agent_bus.rs");
+            assert_eq!(items[2].status, "R");
+            assert_eq!(items[2].path, "new.rs");
+        }
     }
 }

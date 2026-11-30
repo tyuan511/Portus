@@ -3,13 +3,14 @@
 //! program raised (title changes, clipboard requests, bell, OSC notifications,
 //! progress bars, shell integration markers, and replies it expects written back).
 
+use std::ops::Range;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
-use alacritty_terminal::selection::{Selection, SelectionType};
+use alacritty_terminal::selection::{Selection, SelectionRange, SelectionType};
 use alacritty_terminal::term::cell::Cell;
 use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Processor, Rgb};
@@ -78,9 +79,9 @@ pub struct Grid {
     cell_size_px:      (u16, u16),
     /// Timestamp when DECSET 2026 synchronized output started, for timeout guard.
     sync_started:      Option<Instant>,
-    /// Set whenever what is drawn changes (feed, resize, selection), and
-    /// cleared by the view's pump when it asks for a repaint.
-    dirty:             bool,
+    /// Visible state version, shared by independent view caches and the repaint pump.
+    revision:          u64,
+    notified_revision: u64,
 }
 
 impl Grid {
@@ -110,7 +111,8 @@ impl Grid {
                palette: TerminalPalette::default(),
                cell_size_px: (8, 16),
                sync_started: None,
-               dirty: false }
+               revision: 0,
+               notified_revision: 0 }
     }
 
     /// Updates the maximum scrollback history retained by this grid.
@@ -119,7 +121,7 @@ impl Grid {
                                   kitty_keyboard: true,
                                   ..TermConfig::default() };
         self.term.set_options(config);
-        self.dirty = true;
+        self.mark_dirty();
     }
 
     pub fn set_palette(&mut self, palette: TerminalPalette) {
@@ -184,7 +186,7 @@ impl Grid {
             self.sync_started = None;
         }
 
-        self.dirty = true;
+        self.mark_dirty();
     }
 
     /// Whether DEC Mode 2026 synchronized output is currently buffering a frame
@@ -201,7 +203,7 @@ impl Grid {
     /// [`crate::Terminal::resize`] does both.
     pub fn resize(&mut self, size: GridSize) {
         self.term.resize(size);
-        self.dirty = true;
+        self.mark_dirty();
     }
 
     pub fn size(&self) -> GridSize {
@@ -255,7 +257,9 @@ impl Grid {
         let before = self.display_offset();
         self.term.scroll_display(Scroll::Delta(lines));
         let moved = self.display_offset() != before;
-        self.dirty |= moved;
+        if moved {
+            self.mark_dirty();
+        }
         moved
     }
 
@@ -264,7 +268,7 @@ impl Grid {
         let moved = self.display_offset() != 0;
         if moved {
             self.term.scroll_display(Scroll::Bottom);
-            self.dirty = true;
+            self.mark_dirty();
         }
         moved
     }
@@ -370,21 +374,21 @@ impl Grid {
     pub fn start_selection(&mut self, column: usize, row: usize) {
         let point = self.point_at(column, row);
         self.term.selection = Some(Selection::new(SelectionType::Simple, point, Side::Left));
-        self.dirty = true;
+        self.mark_dirty();
     }
 
     /// Starts a word (semantic) selection at this visible cell.
     pub fn start_word_selection(&mut self, column: usize, row: usize) {
         let point = self.point_at(column, row);
         self.term.selection = Some(Selection::new(SelectionType::Semantic, point, Side::Left));
-        self.dirty = true;
+        self.mark_dirty();
     }
 
     /// Starts a whole-line selection at this visible cell.
     pub fn start_line_selection(&mut self, column: usize, row: usize) {
         let point = self.point_at(column, row);
         self.term.selection = Some(Selection::new(SelectionType::Lines, point, Side::Left));
-        self.dirty = true;
+        self.mark_dirty();
     }
 
     /// Extends the selection in progress, if any, to this visible cell.
@@ -392,13 +396,13 @@ impl Grid {
         let point = self.point_at(column, row);
         if let Some(selection) = &mut self.term.selection {
             selection.update(point, Side::Right);
-            self.dirty = true;
+            self.mark_dirty();
         }
     }
 
     pub fn clear_selection(&mut self) {
         if self.term.selection.take().is_some() {
-            self.dirty = true;
+            self.mark_dirty();
         }
     }
 
@@ -409,11 +413,42 @@ impl Grid {
 
     /// Whether this cell is inside the selection, for drawing a highlight.
     pub fn is_selected(&self, column: usize, row: usize) -> bool {
+        self.selection_range()
+            .is_some_and(|range| range.contains(self.point_at(column, row)))
+    }
+
+    /// Resolves word and wrapped-line boundaries once for a redraw.
+    pub(crate) fn selection_range(&self) -> Option<SelectionRange> {
         self.term
             .selection
             .as_ref()
             .and_then(|selection| selection.to_range(&self.term))
-            .is_some_and(|range| range.contains(self.point_at(column, row)))
+    }
+
+    /// Projects a resolved selection onto the visible columns of one row.
+    pub(crate) fn selected_columns(
+        &self,
+        row: usize,
+        selection: Option<SelectionRange>,
+    ) -> Range<usize> {
+        let line = self.point_at(0, row).line;
+        let Some(range) = selection.filter(|range| (range.start.line..=range.end.line).contains(&line))
+        else {
+            return 0..0;
+        };
+        let first = if range.is_block || line == range.start.line {
+            range.start.column.0
+        }
+        else {
+            0
+        };
+        let end = if range.is_block || line == range.end.line {
+            range.end.column.0 + 1
+        }
+        else {
+            self.term.columns()
+        };
+        first..end
     }
 
     /// A visible row's text, trailing blanks trimmed - scrolled back, a row of
@@ -429,9 +464,17 @@ impl Grid {
         self.term.grid()[self.point_at(0, row).line].into_iter()
     }
 
-    /// Whether the grid changed since the last call, clearing the flag.
+    fn mark_dirty(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Whether the grid changed since the last notification.
     pub(crate) fn take_dirty(&mut self) -> bool {
-        std::mem::take(&mut self.dirty)
+        std::mem::replace(&mut self.notified_revision, self.revision) != self.revision
     }
 
     /// Every alacritty event raised since the last call.

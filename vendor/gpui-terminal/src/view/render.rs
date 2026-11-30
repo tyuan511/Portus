@@ -2,6 +2,7 @@
 //! [`ShapedLine`] cache, avoiding per-frame `Div` tree construction and
 //! flexbox layout across terminal cells.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use alacritty_terminal::term::cell::Flags;
@@ -34,9 +35,9 @@ enum CursorOverlay {
     Underline,
 }
 
-#[derive(Clone)]
+#[derive(Default)]
 struct CachedRow {
-    hash: u64,
+    hash: Option<u64>,
     line: Option<Arc<ShapedLine>>,
 }
 
@@ -46,12 +47,15 @@ struct CachedRow {
 /// (cursor blinks, typing on a single line, partial redraws).
 #[derive(Default)]
 pub(super) struct RowRenderCache {
-    rows: Vec<CachedRow>,
+    revision:     Option<u64>,
+    solid_cursor: bool,
+    rows:         Vec<CachedRow>,
 }
 
 impl RowRenderCache {
     pub(super) fn clear(&mut self) {
         self.rows.clear();
+        self.revision = None;
     }
 }
 
@@ -98,7 +102,7 @@ impl<T: Transport> Render for TerminalView<T> {
                 let mut prepared = None;
                 let _ = view.update(cx, |view, cx| {
                     view.fit(bounds, window, cx);
-                    prepared = Some(view.prepare_grid(metrics, &colors, cursor_render, window));
+                    prepared = Some(view.prepare_grid(metrics, cursor_render, window));
                 });
                 prepared
             },
@@ -179,7 +183,6 @@ impl<T: Transport> TerminalView<T> {
     fn prepare_grid(
         &mut self,
         metrics: CellMetrics,
-        colors: &TerminalPalette,
         cursor_render: CursorRender,
         window: &mut Window,
     ) -> PreparedGrid {
@@ -187,81 +190,73 @@ impl<T: Transport> TerminalView<T> {
         let font_size = self.style.font_size;
         let line_height = px(metrics.height);
         let cell_width = metrics.width;
+        let colors = &self.style.palette;
         let cache = &mut self.row_cache;
 
         self.terminal.with_grid(|grid| {
             let row_count = grid.size().rows;
-            let cursor = if cursor_render == CursorRender::Hidden {
-                None
+            let cursor = grid.cursor_in_view();
+            let solid_cursor = cursor_render == CursorRender::SolidBlock;
+            // Only a solid block is baked into the shaped text. When the grid
+            // is unchanged, blinking can affect at most the current cursor row.
+            let rows_to_check = if cache.revision != Some(grid.revision()) {
+                0..row_count
+            }
+            else if cache.solid_cursor != solid_cursor
+                && let Some((_, row)) = cursor
+            {
+                row..row + 1
             }
             else {
-                grid.cursor_in_view()
+                0..0
             };
 
-            if cache.rows.len() > row_count {
-                cache.rows.truncate(row_count);
+            cache.rows.resize_with(row_count, CachedRow::default);
+            if !rows_to_check.is_empty() {
+                let selection = grid.selection_range();
+                for row in rows_to_check {
+                    let block_cursor_col = cursor.filter(|&(_, r)| solid_cursor && row == r)
+                                                 .map(|(col, _)| col);
+                    let selected_columns = grid.selected_columns(row, selection);
+                    let hash = hash_row(grid, row, block_cursor_col, colors, &selected_columns);
+                    let cached = &mut cache.rows[row];
+                    if cached.hash != Some(hash) {
+                        cached.line = shape_row(
+                            grid,
+                            row,
+                            block_cursor_col,
+                            colors,
+                            &base_font,
+                            font_size,
+                            window,
+                            &selected_columns,
+                        );
+                        cached.hash = Some(hash);
+                    }
+                }
             }
 
-            let mut lines = Vec::with_capacity(row_count);
-            let mut cursor_paint = None;
-
-            for row in 0..row_count {
-                let row_cursor_col = cursor.and_then(|(c, r)| (r == row).then_some(c));
-                let hash = hash_row(grid, row, row_cursor_col, cursor_render, colors);
-
-                let line = if let Some(cached) = cache.rows.get(row)
-                    && cached.hash == hash
-                {
-                    cached.line.clone()
-                }
-                else {
-                    let shaped = shape_row(
-                        grid,
-                        row,
-                        row_cursor_col,
-                        cursor_render,
-                        colors,
-                        &base_font,
-                        font_size,
-                        window,
-                    );
-                    if row < cache.rows.len() {
-                        cache.rows[row] = CachedRow { hash,
-                                                      line: shaped.clone() };
-                    }
-                    else {
-                        cache.rows.push(CachedRow { hash,
-                                                    line: shaped.clone() });
-                    }
-                    shaped
+            let cursor_paint = cursor.and_then(|(col, row)| {
+                let kind = match cursor_render {
+                    CursorRender::HollowBlock => CursorOverlay::HollowBlock,
+                    CursorRender::Bar => CursorOverlay::Bar,
+                    CursorRender::Underline => CursorOverlay::Underline,
+                    CursorRender::SolidBlock | CursorRender::Hidden => return None,
                 };
-
-                if let Some(col) = row_cursor_col {
-                    let overlay = match cursor_render {
-                        CursorRender::HollowBlock => Some(CursorOverlay::HollowBlock),
-                        CursorRender::Bar => Some(CursorOverlay::Bar),
-                        CursorRender::Underline => Some(CursorOverlay::Underline),
-                        CursorRender::SolidBlock | CursorRender::Hidden => None,
-                    };
-                    if let Some(kind) = overlay {
-                        let cursor_color = colors.cursor.unwrap_or(colors.foreground);
-                        let is_wide = grid
-                            .row_cells(row)
-                            .nth(col)
-                            .is_some_and(|c| c.flags.contains(Flags::WIDE_CHAR));
-                        let width = px(if is_wide { cell_width * 2. } else { cell_width });
-                        let x = cursor_x_for_column(grid, row, col, line.as_deref(), cell_width);
-                        cursor_paint = Some(CursorOverlayPaint { kind,
-                                                                 color: cursor_color,
-                                                                 row,
-                                                                 x,
-                                                                 width });
-                    }
-                }
-
-                lines.push(line);
-            }
-
+                let is_wide = grid.row_cells(row).nth(col)
+                                  .is_some_and(|c| c.flags.contains(Flags::WIDE_CHAR));
+                let width = px(if is_wide { cell_width * 2. } else { cell_width });
+                let line = cache.rows[row].line.as_deref();
+                let x = cursor_x_for_column(grid, row, col, line, cell_width);
+                Some(CursorOverlayPaint { kind,
+                                          color: colors.cursor.unwrap_or(colors.foreground),
+                                          row,
+                                          x,
+                                          width })
+            });
+            let lines = cache.rows.iter().map(|cached| cached.line.clone()).collect();
+            cache.revision = Some(grid.revision());
+            cache.solid_cursor = solid_cursor;
             PreparedGrid { lines,
                            line_height,
                            cursor: cursor_paint }
@@ -316,21 +311,20 @@ fn style_flags_bits(flags: Flags) -> u16 {
 fn hash_row(
     grid: &Grid,
     row: usize,
-    row_cursor_col: Option<usize>,
-    cursor_render: CursorRender,
+    block_cursor_col: Option<usize>,
     colors: &TerminalPalette,
+    selected_columns: &Range<usize>,
 ) -> u64 {
     let mut hash: u64 = 0xcbf29ce484222325;
-    let solid_cursor = cursor_render == CursorRender::SolidBlock;
-    let search = grid.search_highlights_for_row(row);
+    let mut search = grid.search_highlights_for_row(row);
     for (column, cell) in grid.row_cells(row).enumerate() {
         if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
             continue;
         }
         let inverse = cell.flags.contains(Flags::INVERSE);
-        let is_solid_cursor = solid_cursor && row_cursor_col == Some(column);
-        let selected = grid.is_selected(column, row);
-        let search_hl = search.at_column(column);
+        let is_solid_cursor = block_cursor_col == Some(column);
+        let selected = selected_columns.contains(&column);
+        let search_hl = search.advance_to(column);
         let has_hyperlink = cell.hyperlink().is_some();
         let (mut foreground, mut background) = cell_colors(
             palette::resolve(cell.fg, true, colors),
@@ -384,15 +378,14 @@ struct RunStyle {
 fn shape_row(
     grid: &Grid,
     row: usize,
-    row_cursor_col: Option<usize>,
-    cursor_render: CursorRender,
+    block_cursor_col: Option<usize>,
     colors: &TerminalPalette,
     base_font: &Font,
     font_size: Pixels,
     window: &Window,
+    selected_columns: &Range<usize>,
 ) -> Option<Arc<ShapedLine>> {
-    let solid_cursor = cursor_render == CursorRender::SolidBlock;
-    let search = grid.search_highlights_for_row(row);
+    let mut search = grid.search_highlights_for_row(row);
     let mut text = String::new();
     let mut runs: Vec<(RunStyle, usize)> = Vec::new();
     let mut last_visible_byte = 0usize;
@@ -402,9 +395,9 @@ fn shape_row(
             continue;
         }
         let inverse = cell.flags.contains(Flags::INVERSE);
-        let is_solid_cursor = solid_cursor && row_cursor_col == Some(column);
-        let selected = grid.is_selected(column, row);
-        let search_hl = search.at_column(column);
+        let is_solid_cursor = block_cursor_col == Some(column);
+        let selected = selected_columns.contains(&column);
+        let search_hl = search.advance_to(column);
         let has_hyperlink = cell.hyperlink().is_some();
         let (mut foreground, mut background) = cell_colors(
             palette::resolve(cell.fg, true, colors),

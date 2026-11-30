@@ -10,6 +10,7 @@ use gpui_terminal::{ExitReport, GridSize, TerminalSink, Transport};
 use russh::keys::known_hosts::{check_known_hosts, learn_known_hosts};
 use russh::keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate, load_secret_key};
 use russh::{ChannelMsg, Disconnect, client};
+use russh_sftp::client::SftpSession;
 use tokio::runtime::Runtime;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 
@@ -208,6 +209,7 @@ pub enum SshControlRequest {
     DockerLogs(DockerLogRequest),
     ExecCommand(ExecCommandRequest),
     UploadBytes(UploadBytesRequest),
+    OpenSftp(oneshot::Sender<Result<SftpSession, String>>),
 }
 
 #[derive(Clone)]
@@ -219,6 +221,20 @@ impl SshControl {
     pub fn channel() -> (Self, mpsc::UnboundedReceiver<SshControlRequest>) {
         let (tx, rx) = mpsc::unbounded_channel();
         (Self { tx }, rx)
+    }
+
+    pub(crate) fn same_session(&self, other: &Self) -> bool {
+        self.tx.same_channel(&other.tx)
+    }
+
+    pub(crate) async fn closed(&self) {
+        self.tx.closed().await;
+    }
+
+    pub(crate) fn open_sftp(&self) -> oneshot::Receiver<Result<SftpSession, String>> {
+        let (reply, rx) = oneshot::channel();
+        let _ = self.tx.send(SshControlRequest::OpenSftp(reply));
+        rx
     }
 
     pub fn fetch_docker_logs(
@@ -1703,6 +1719,14 @@ async fn run_ssh_session(
                             let _ = up_req.reply.send(res);
                         });
                     }
+                    SshControlRequest::OpenSftp(reply) => {
+                        if !reply.is_closed() {
+                            let session = Arc::clone(&ctrl_session);
+                            tokio::spawn(async move {
+                                let _ = reply.send(open_sftp_session(&session).await);
+                            });
+                        }
+                    }
                 }
             }
         }));
@@ -1746,6 +1770,9 @@ async fn run_ssh_session(
                         let _ = up_req.reply.send(Err(
                             "Remote file upload is unavailable on this relay session.".to_owned(),
                         ));
+                    }
+                    SshControlRequest::OpenSftp(reply) => {
+                        let _ = reply.send(Err("SFTP is unavailable on relay sessions.".to_owned()));
                     }
                 }
             }
@@ -1947,6 +1974,23 @@ async fn exec_remote_command(
         }
     }
     Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+pub(crate) async fn open_sftp_session(
+    session: &client::Handle<ClientHandler>,
+) -> Result<SftpSession, String> {
+    let channel = session
+        .channel_open_session()
+        .await
+        .map_err(|err| format!("Open channel failed: {err}"))?;
+    if let Err(err) = channel.request_subsystem(true, "sftp").await {
+        let _ = channel.close().await;
+        return Err(format!("SFTP subsystem failed: {err}"));
+    }
+
+    SftpSession::new(channel.into_stream())
+        .await
+        .map_err(|err| format!("SFTP init failed: {err}"))
 }
 
 async fn upload_remote_bytes(
@@ -2311,6 +2355,9 @@ async fn poll_relay_telemetry_loop(
                     let _ = up_req.reply.send(Err(
                         "Remote file upload is unavailable on relay sessions.".to_owned(),
                     ));
+                }
+                SshControlRequest::OpenSftp(reply) => {
+                    let _ = reply.send(Err("SFTP is unavailable on relay sessions.".to_owned()));
                 }
             }
         }

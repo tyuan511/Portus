@@ -22,8 +22,8 @@ use gpui_kit::{
     div, px, rgb,
 };
 use gpui_terminal::{
-    GridSize, PtyCommand, PtyTransport, SearchMatch, ShellMark, TerminalBuilder, TerminalEvent,
-    TerminalProgress, TerminalStyle, TerminalView, Transport,
+    GridSize, PtyCommand, PtyTransport, ShellMark, TerminalBuilder, TerminalEvent, TerminalProgress,
+    TerminalStyle, TerminalView, Transport,
 };
 use ime::Composition;
 
@@ -78,6 +78,7 @@ pub enum TerminalSessionEvent {
         body: String,
     },
     CwdChanged,
+    SshConnected,
     StateChanged,
     OpenPath(String),
     ToastInfo(String),
@@ -245,8 +246,7 @@ pub struct TerminalSession {
     prompt_sub: Option<Subscription>,
     search_open: bool,
     search_input: Option<Entity<InputState>>,
-    search_matches: Vec<SearchMatch>,
-    search_index: usize,
+    search_position: Option<(usize, usize)>,
     _search_sub: Option<Subscription>,
     composition: Composition,
     bell_flash: bool,
@@ -320,8 +320,7 @@ impl TerminalSession {
                     prompt_sub: None,
                     search_open: false,
                     search_input: None,
-                    search_matches: Vec::new(),
-                    search_index: 0,
+                    search_position: None,
                     _search_sub: None,
                     composition: Composition::default(),
                     bell_flash: false,
@@ -364,8 +363,7 @@ impl TerminalSession {
             prompt_sub: None,
             search_open: false,
             search_input: None,
-            search_matches: Vec::new(),
-            search_index: 0,
+            search_position: None,
             _search_sub: None,
             composition: Composition::default(),
             bell_flash: false,
@@ -407,8 +405,7 @@ impl TerminalSession {
             prompt_sub: None,
             search_open: false,
             search_input: None,
-            search_matches: Vec::new(),
-            search_index: 0,
+            search_position: None,
             _search_sub: None,
             composition: Composition::default(),
             bell_flash: false,
@@ -425,6 +422,7 @@ impl TerminalSession {
             return;
         };
         self.shutdown(cx);
+        self.search_position = None;
         self.prompt_sub = None;
         self.connected = false;
         let endpoint = host.endpoint();
@@ -532,6 +530,7 @@ impl TerminalSession {
                 self.status = None;
                 self.prompt_sub = None;
                 self.focus.focus(window, cx);
+                cx.emit(TerminalSessionEvent::SshConnected);
             }
             SshUiEvent::Telemetry(tele) => {
                 self.telemetry = Some(Arc::new(tele));
@@ -707,6 +706,10 @@ impl TerminalSession {
 
     pub fn is_connected(&self) -> bool {
         self.connected
+    }
+
+    pub(crate) fn connected_ssh_control(&self) -> Option<SshControl> {
+        self.ssh_control.clone().filter(|_| self.connected)
     }
 
     pub fn has_error(&self) -> bool {
@@ -1027,8 +1030,7 @@ impl TerminalSession {
 
     pub fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search_open = false;
-        self.search_matches.clear();
-        self.search_index = 0;
+        self.search_position = None;
         if let Some(view) = &self.terminal {
             view.update(cx, |view, cx| {
                 view.terminal().clear_search_highlights();
@@ -1040,69 +1042,32 @@ impl TerminalSession {
     }
 
     fn refresh_search(&mut self, cx: &mut Context<Self>) {
-        self.search_matches.clear();
-        self.search_index = 0;
         let Some(input) = &self.search_input else {
             return;
         };
         let query = input.read(cx).value().to_string();
-        if query.is_empty() {
-            if let Some(view) = &self.terminal {
-                view.update(cx, |view, cx| {
-                    view.terminal().clear_search_highlights();
-                    cx.notify();
-                });
-            }
-            cx.notify();
-            return;
-        }
-        if let Some(view) = &self.terminal {
-            let matches = view.read(cx).terminal().search_all(&query);
-            self.search_matches = matches;
-            if !self.search_matches.is_empty() {
-                self.search_index = self.search_matches.len() - 1;
-                self.highlight_search_match(cx);
-            } else {
-                view.update(cx, |view, cx| {
-                    view.terminal().clear_search_highlights();
-                    cx.notify();
-                });
-            }
-        }
+        self.search_position = self.terminal.as_ref().and_then(|view| {
+            view.update(cx, |view, cx| {
+                let position = view.terminal().start_search(&query);
+                cx.notify();
+                position
+            })
+        });
         cx.notify();
     }
 
     fn step_search(&mut self, backwards: bool, cx: &mut Context<Self>) {
-        let len = self.search_matches.len();
-        if len == 0 {
+        if self.search_position.is_none() {
             return;
         }
-        self.search_index = if backwards {
-            if self.search_index == 0 {
-                len - 1
-            } else {
-                self.search_index - 1
-            }
-        } else {
-            (self.search_index + 1) % len
-        };
-        self.highlight_search_match(cx);
-        cx.notify();
-    }
-
-    fn highlight_search_match(&self, cx: &mut Context<Self>) {
-        let Some(&active) = self.search_matches.get(self.search_index) else {
-            return;
-        };
-        let matches = self.search_matches.clone();
-        let active_idx = Some(self.search_index);
-        if let Some(view) = &self.terminal {
+        self.search_position = self.terminal.as_ref().and_then(|view| {
             view.update(cx, |view, cx| {
-                view.terminal().set_search_highlights(matches, active_idx);
-                view.terminal().scroll_to_line(active.line);
+                let position = view.terminal().step_search_match(backwards);
                 cx.notify();
-            });
-        }
+                position
+            })
+        });
+        cx.notify();
     }
 
     fn render_search_bar(&self, colors: Colors, cx: &Context<Self>) -> Option<impl IntoElement> {
@@ -1110,11 +1075,10 @@ impl TerminalSession {
             return None;
         }
         let input = self.search_input.as_ref()?;
-        let count_text = if self.search_matches.is_empty() {
-            "0/0".to_owned()
-        } else {
-            format!("{}/{}", self.search_index + 1, self.search_matches.len())
-        };
+        let count_text = self.search_position.map_or_else(
+            || "0/0".to_owned(),
+            |(index, count)| format!("{index}/{count}"),
+        );
         Some(
             div()
                 .absolute()

@@ -135,6 +135,16 @@ impl<T: Transport> Terminal<T> {
         self.sink.grid().lock().set_search_highlights(matches, active);
     }
 
+    /// Highlights a query and returns the one-based position and total.
+    pub fn start_search(&self, query: &str) -> Option<(usize, usize)> {
+        self.sink.grid().lock().start_search(query)
+    }
+
+    /// Selects a neighboring match without rebuilding the search results.
+    pub fn step_search_match(&self, backwards: bool) -> Option<(usize, usize)> {
+        self.sink.grid().lock().step_search_match(backwards)
+    }
+
     /// Clears active search highlights on the grid.
     pub fn clear_search_highlights(&self) {
         self.sink.grid().lock().clear_search_highlights();

@@ -16,7 +16,7 @@ struct Log {
     sizes:   Vec<GridSize>,
 }
 
-struct FakeTransport {
+pub(super) struct FakeTransport {
     log: Arc<Mutex<Log>>,
 }
 
@@ -36,13 +36,13 @@ impl Transport for FakeTransport {
     }
 }
 
-struct Harness {
-    view: Entity<TerminalView<FakeTransport>>,
+pub(super) struct Harness {
+    pub(super) view: Entity<TerminalView<FakeTransport>>,
     sink: TerminalSink,
     log:  Arc<Mutex<Log>>,
 }
 
-fn harness(cx: &mut TestAppContext) -> (Harness, VisualTestContext) {
+pub(super) fn harness(cx: &mut TestAppContext) -> (Harness, VisualTestContext) {
     cx.update(gpui_kit::init);
     let log = Arc::new(Mutex::new(Log::default()));
     let mut sink = None;

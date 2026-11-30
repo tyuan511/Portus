@@ -107,6 +107,21 @@ fn is_selected_reports_cells_within_the_selection() {
 }
 
 #[test]
+fn resolves_wrapped_word_selection_across_scrollback_rows() {
+    let mut grid = grid(8, 2);
+    grid.feed(b"abcdefghijklmnop\r\nseparate\r\n");
+    grid.scroll_display(2);
+    grid.start_word_selection(4, 1);
+
+    let selection = grid.selection_range();
+    assert_eq!(grid.selected_columns(0, selection), 0..8);
+    assert_eq!(grid.selected_columns(1, selection), 0..8);
+
+    grid.scroll_to_bottom();
+    assert!(grid.selected_columns(0, grid.selection_range()).is_empty());
+}
+
+#[test]
 fn clear_selection_removes_it() {
     let mut grid = grid(20, 5);
     grid.feed(b"hello world");
@@ -277,23 +292,85 @@ fn indexes_overlapping_highlights_in_scrollback_and_keeps_the_active_match() {
                                                   col_start: 0,
                                                   col_end:   1, }],
                                Some(1));
-    assert_eq!(grid.search_highlights_for_row(0).at_column(0),
+    assert_eq!(grid.search_highlights_for_row(0).advance_to(0),
                SearchHighlight::Match);
-    assert_eq!(grid.search_highlights_for_row(0).at_column(1),
+    assert_eq!(grid.search_highlights_for_row(0).advance_to(1),
                SearchHighlight::Active);
-    assert_eq!(grid.search_highlights_for_row(2).at_column(1),
+    assert_eq!(grid.search_highlights_for_row(2).advance_to(1),
                SearchHighlight::None);
 
     grid.feed(b"four\r\n");
     assert!(grid.scroll_to_line(-2));
-    assert_eq!(grid.search_highlights_for_row(0).at_column(1),
+    assert_eq!(grid.search_highlights_for_row(0).advance_to(1),
                SearchHighlight::Match);
-    assert_eq!(grid.search_highlights_for_row(1).at_column(1),
+    assert_eq!(grid.search_highlights_for_row(1).advance_to(1),
                SearchHighlight::Active);
-    assert_eq!(grid.search_highlights_for_row(1).at_column(3),
+    assert_eq!(grid.search_highlights_for_row(1).advance_to(3),
                SearchHighlight::None);
     grid.clear_search_highlights();
-    assert_eq!(grid.search_highlights_for_row(1).at_column(1),
+    assert_eq!(grid.search_highlights_for_row(1).advance_to(1),
+               SearchHighlight::None);
+}
+
+#[test]
+fn search_row_advances_through_nested_and_overlapping_matches() {
+    use SearchHighlight::{Active, Match, None};
+
+    let mut grid = grid(20, 1);
+    let ranges = [(12, 14), (3, 4), (2, 8), (0, 0), (7, 10)];
+    let matches = ranges.map(|(col_start, col_end)| SearchMatch { line: 0, col_start, col_end });
+    grid.set_search_highlights(matches.to_vec(), Some(1));
+
+    let mut row = grid.search_highlights_for_row(0);
+    let columns = [0, 1, 2, 4, 4, 6, 8, 9, 10, 11, 13, 15];
+    assert_eq!(columns.map(|column| row.advance_to(column)),
+               [Match, None, Match, Active, Active, Match, Match, Match, Match, None, Match, None]);
+}
+
+#[test]
+fn search_highlights_drop_expired_matches_when_history_grows_again() {
+    let mut grid = Grid::with_scrollback(GridSize { columns: 20, rows: 2 }, 10);
+    grid.feed(b"match oldest\r\nmatch newer\r\ncurrent\r\n");
+    let matches = grid.search_all("match");
+    assert_eq!(matches.len(), 2);
+    grid.set_search_highlights(matches, Some(0));
+
+    grid.set_scrollback(1);
+    grid.set_scrollback(10);
+    grid.feed(b"new output\r\n");
+    assert!(grid.scroll_to_line(-2));
+    assert_eq!(grid.row_text(0), "match newer");
+    assert_eq!(grid.search_highlights_for_row(0).advance_to(0),
+               SearchHighlight::Match);
+    assert_eq!(grid.search_highlights_for_row(1).advance_to(0),
+               SearchHighlight::None);
+    assert_eq!(grid.step_search_match(false), Some((1, 1)));
+    assert_eq!(grid.search_highlights_for_row(0).advance_to(0),
+               SearchHighlight::Active);
+}
+
+#[test]
+fn search_navigation_wraps_and_follows_matches_as_history_grows() {
+    let mut grid = grid(20, 3);
+    grid.feed(b"hit oldest\r\nhit middle\r\nhit newest\r\n");
+    assert_eq!(grid.start_search("hit"), Some((3, 3)));
+    assert_eq!(grid.search_highlights_for_row(1).advance_to(0),
+               SearchHighlight::Active);
+
+    grid.feed(b"output a\r\noutput b\r\noutput c\r\n");
+    assert_eq!(grid.step_search_match(false), Some((1, 3)));
+    assert_eq!(grid.row_text(0), "hit oldest");
+    assert_eq!(grid.search_highlights_for_row(0).advance_to(0),
+               SearchHighlight::Active);
+
+    assert_eq!(grid.step_search_match(true), Some((3, 3)));
+    assert_eq!(grid.row_text(1), "hit newest");
+    assert_eq!(grid.search_highlights_for_row(1).advance_to(0),
+               SearchHighlight::Active);
+
+    assert_eq!(grid.start_search("absent"), None);
+    assert_eq!(grid.step_search_match(false), None);
+    assert_eq!(grid.search_highlights_for_row(1).advance_to(0),
                SearchHighlight::None);
 }
 

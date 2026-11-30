@@ -791,6 +791,11 @@ impl Workspace {
                     }
                     this.sync_agent_bus(cx);
                 }
+                TerminalSessionEvent::SshConnected => {
+                    if this.active_terminal().is_some_and(|active| active == *term) {
+                        this.sync_file_drawer(window, cx);
+                    }
+                }
                 TerminalSessionEvent::StateChanged => {
                     this.sync_agent_bus(cx);
                     cx.notify();

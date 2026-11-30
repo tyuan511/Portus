@@ -11,6 +11,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and supports the host application's default background opacity.
 - Scrollback search reuses the line buffer and draws highlights using matches
   from the visible rows.
+- Terminal redraws resolve text selection boundaries once per frame.
+- The OSC scanner skips plain-text prefixes in terminal output.
+- Growing scrollback shifts search highlights without rewriting every match.
+- Moving between search matches reuses the existing results and their scrollback offset.
+- Terminal redraws scan each row's search matches once per pass, speeding up dense highlights.
+- Cursor blinks and idle redraws reuse unchanged rows without hashing the screen again.
 
 ### Fixed
 
