@@ -16,12 +16,12 @@ use gpui_kit::{
 
 use crate::icons::Icon;
 use crate::mcp::{
-    AuditVerdict, MCP_TOOLS, McpAuditSession, McpRuntime, McpSnapshot, McpToolRisk,
-    build_client_config, build_connect_prompt,
+    AuditVerdict, MCP_TOOLS, McpAuditSession, McpSnapshot, McpToolRisk, build_client_config,
+    build_connect_prompt,
 };
+use crate::mcp_bridge::McpMonitor;
 use crate::settings::{
-    HostProtocol, Language, MIN_MCP_PORT, McpGuardAction, McpGuardRule, McpHostGrant, McpTransport,
-    SettingsStore,
+    HostProtocol, Language, McpGuardAction, McpGuardRule, McpHostGrant, SettingsStore,
 };
 use crate::theme::Colors;
 
@@ -47,13 +47,12 @@ const CLIENT_CHOICES: [(&str, &str); 6] = [
 
 pub struct McpPage {
     store: Entity<SettingsStore>,
-    runtime: Arc<McpRuntime>,
+    monitor: Arc<McpMonitor>,
     sub_tab: McpSubTab,
     client_id: String,
     prompt_lang: Language,
     client_select: Entity<SelectState<Vec<SelectChoice<String>>>>,
     ttl_select: Entity<SelectState<Vec<SelectChoice<u16>>>>,
-    port_input: Entity<InputState>,
     guard_pattern_input: Entity<InputState>,
     replay_session_id: Option<String>,
     replay_step: usize,
@@ -65,13 +64,13 @@ pub struct McpPage {
 impl McpPage {
     pub fn new(
         store: Entity<SettingsStore>,
-        runtime: Arc<McpRuntime>,
+        monitor: Arc<McpMonitor>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (language, port, ttl) = {
+        let (language, ttl) = {
             let current = &store.read(cx).current;
-            (current.language, current.mcp.port, current.mcp.session_ttl_mins)
+            (current.language, current.mcp.session_ttl_mins)
         };
 
         let client_items: Vec<SelectChoice<String>> = CLIENT_CHOICES
@@ -96,11 +95,6 @@ impl McpPage {
             SelectState::new(ttl_items, Some(IndexPath::default().row(ttl_row)), window, cx)
         });
 
-        let port_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("7331")
-                .default_value(port.to_string())
-        });
         let guard_pattern_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(language.text(
                 "Add high-risk regex, e.g. kubectl delete|helm uninstall",
@@ -143,13 +137,12 @@ impl McpPage {
 
         Self {
             store,
-            runtime,
+            monitor,
             sub_tab: McpSubTab::Connect,
             client_id: "claude".to_owned(),
             prompt_lang: language,
             client_select,
             ttl_select,
-            port_input,
             guard_pattern_input,
             replay_session_id: None,
             replay_step: 0,
@@ -171,6 +164,8 @@ impl McpPage {
         self.replay_gen = self.replay_gen.wrapping_add(1);
     }
 
+    /// The switch only decides whether new stdio servers may start; the
+    /// servers themselves come and go with their AI clients.
     fn toggle_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let language = self.store.read(cx).current.language;
         let next_enabled = !self.store.read(cx).current.mcp.enabled;
@@ -183,9 +178,15 @@ impl McpPage {
             Ok(()) => {
                 crate::notify::success(
                     if next_enabled {
-                        language.text("Local MCP Server started.", "本地 MCP Server 已启动")
+                        language.text(
+                            "AI clients can now start the Portus MCP server.",
+                            "AI 客户端现在可以拉起 Portus MCP 服务。",
+                        )
                     } else {
-                        language.text("Local MCP Server stopped.", "本地 MCP Server 已停止")
+                        language.text(
+                            "AI clients can no longer start the Portus MCP server.",
+                            "AI 客户端将无法拉起 Portus MCP 服务。",
+                        )
                     },
                     window,
                     cx,
@@ -195,64 +196,10 @@ impl McpPage {
         }
     }
 
-    fn set_transport(&mut self, transport: McpTransport, window: &mut Window, cx: &mut Context<Self>) {
-        let res = self.store.update(cx, |store, cx| {
-            let r = store.update(|s| s.mcp.transport = transport);
-            cx.notify();
-            r
-        });
-        if let Err(err) = res {
-            crate::notify::error(err, window, cx);
-        }
-    }
-
-    fn apply_port(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let language = self.store.read(cx).current.language;
-        let raw = self.port_input.read(cx).value().trim().to_owned();
-        let Ok(port) = raw.parse::<u16>() else {
-            crate::notify::error(
-                language.text(
-                    "Enter a valid port between 1024 and 65535.",
-                    "请输入 1024–65535 之间的有效端口。",
-                ),
-                window,
-                cx,
-            );
-            return;
-        };
-        if port < MIN_MCP_PORT {
-            crate::notify::error(
-                language.text(
-                    "Enter a valid port between 1024 and 65535.",
-                    "请输入 1024–65535 之间的有效端口。",
-                ),
-                window,
-                cx,
-            );
-            return;
-        }
-        let res = self.store.update(cx, |store, cx| {
-            let r = store.update(|s| s.mcp.port = port);
-            cx.notify();
-            r
-        });
-        match res {
-            Ok(()) => crate::notify::success(
-                format!(
-                    "{} 127.0.0.1:{port}",
-                    language.text("MCP port updated to", "MCP 本地监听端口已更新为")
-                ),
-                window,
-                cx,
-            ),
-            Err(err) => crate::notify::error(err, window, cx),
-        }
-    }
-
     fn copy_client_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (cfg, language) = {
             let cur = &self.store.read(cx).current;
-            (build_client_config(&cur.mcp, &self.client_id), cur.language)
+            (build_client_config(&self.client_id), cur.language)
         };
         cx.write_to_clipboard(ClipboardItem::new_string(cfg));
         crate::notify::success(
@@ -414,7 +361,7 @@ impl McpPage {
         let language = self.store.read(cx).current.language;
         self.sub_tab = McpSubTab::Sessions;
         self.stop_replay();
-        self.runtime.simulate_approval(language);
+        self.monitor.simulate_approval(language);
         cx.notify();
     }
 
@@ -426,7 +373,7 @@ impl McpPage {
         cx: &mut Context<Self>,
     ) {
         let language = self.store.read(cx).current.language;
-        if let Some(req) = self.runtime.resolve_approval(id, approved) {
+        if let Some(req) = self.monitor.resolve_approval(id, approved) {
             let msg = if approved {
                 format!(
                     "{} {} ({})",
@@ -448,11 +395,15 @@ impl McpPage {
 
     fn kill_session(&mut self, session_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let language = self.store.read(cx).current.language;
-        if self.runtime.kill_session(session_id) {
+        if self.monitor.kill_session(session_id) {
             crate::notify::info(
                 format!(
-                    "{} {session_id}",
-                    language.text("Terminated MCP session", "已强制断开 MCP 会话")
+                    "{} {session_id}. {}",
+                    language.text("Revoked MCP session", "已吊销 MCP 会话"),
+                    language.text(
+                        "It closes when the AI client next uses it.",
+                        "AI 客户端下次调用时即断开。"
+                    )
                 ),
                 window,
                 cx,
@@ -529,14 +480,9 @@ impl Render for McpPage {
         let settings = self.store.read(cx).current.clone();
         let colors = settings.theme.colors_for(settings.opacity);
         let language = settings.language;
-        let snap = self.runtime.snapshot();
+        let snap = self.monitor.snapshot();
         let pending_count = snap.pending_approvals.len();
-
-        let endpoint = if settings.mcp.transport == McpTransport::Http {
-            format!("http://127.0.0.1:{}/mcp", settings.mcp.port)
-        } else {
-            "portus --mcp-stdio".to_owned()
-        };
+        let enabled = settings.mcp.enabled;
 
         let enabled_tools = MCP_TOOLS
             .iter()
@@ -640,7 +586,7 @@ impl Render for McpPage {
                                     .size(px(8.))
                                     .rounded_full()
                                     .flex_shrink_0()
-                                    .bg(rgb(if snap.running {
+                                    .bg(rgb(if enabled {
                                         colors.success
                                     } else {
                                         colors.muted
@@ -662,15 +608,15 @@ impl Render for McpPage {
                                                     .text_size(px(12.5))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(rgb(colors.foreground))
-                                                    .child(if snap.running {
+                                                    .child(if enabled {
                                                         language.text(
-                                                            "Local MCP Server Running",
-                                                            "本地 MCP Server 运行中",
+                                                            "MCP stdio server ready",
+                                                            "MCP stdio 服务已就绪",
                                                         )
                                                     } else {
                                                         language.text(
-                                                            "Local MCP Server Stopped",
-                                                            "本地 MCP Server 已停止",
+                                                            "MCP server disabled",
+                                                            "MCP 服务已禁用",
                                                         )
                                                     }),
                                             )
@@ -684,20 +630,14 @@ impl Render for McpPage {
                                                     .border_color(colors.hairline())
                                                     .text_size(px(11.))
                                                     .text_color(rgb(colors.secondary))
-                                                    .child(endpoint),
+                                                    .child("stdio · on demand"),
                                             ),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(11.))
-                                            .text_color(rgb(if snap.bind_error.is_some() {
-                                                colors.danger
-                                            } else {
-                                                colors.secondary
-                                            }))
-                                            .child(if let Some(err) = &snap.bind_error {
-                                                err.clone()
-                                            } else if language == Language::English {
+                                            .text_color(rgb(colors.secondary))
+                                            .child(if language == Language::English {
                                                 format!(
                                                     "{enabled_tools}/{} tools enabled · {} active sessions · {pending_count} pending approvals",
                                                     MCP_TOOLS.len(),
@@ -718,33 +658,6 @@ impl Render for McpPage {
                             .flex()
                             .items_center()
                             .gap(px(10.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .p(px(2.))
-                                    .rounded(px(7.))
-                                    .bg(colors.surface_glass())
-                                    .border_1()
-                                    .border_color(colors.hairline())
-                                    .child(self.seg_btn(
-                                        "mcp-tr-http",
-                                        "Streamable HTTP",
-                                        settings.mcp.transport == McpTransport::Http,
-                                        colors,
-                                        cx.listener(|this, _, window, cx| {
-                                            this.set_transport(McpTransport::Http, window, cx);
-                                        }),
-                                    ))
-                                    .child(self.seg_btn(
-                                        "mcp-tr-stdio",
-                                        "Stdio",
-                                        settings.mcp.transport == McpTransport::Stdio,
-                                        colors,
-                                        cx.listener(|this, _, window, cx| {
-                                            this.set_transport(McpTransport::Stdio, window, cx);
-                                        }),
-                                    )),
-                            )
                             .child(
                                 toggle_switch("mcp-server-toggle", settings.mcp.enabled, colors)
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -819,8 +732,8 @@ impl Render for McpPage {
                             .text_size(px(11.))
                             .text_color(rgb(colors.muted))
                             .child(language.text(
-                                "Localhost-only · Tamper-evident audit chain",
-                                "仅监听本机回环地址 · 全程防篡改审计链",
+                                "stdio · launched on demand, no listening port · Tamper-evident audit chain",
+                                "stdio 按需拉起，无监听端口 · 全程防篡改审计链",
                             )),
                     ),
             )
@@ -918,7 +831,7 @@ impl McpPage {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let language = settings.language;
-        let cfg = build_client_config(&settings.mcp, &self.client_id);
+        let cfg = build_client_config(&self.client_id);
         let prompt = build_connect_prompt(&settings.mcp, self.prompt_lang);
         let enabled_count = MCP_TOOLS
             .iter()
@@ -963,8 +876,8 @@ impl McpPage {
                                             .text_size(px(11.5))
                                             .text_color(rgb(colors.secondary))
                                             .child(language.text(
-                                                "Binds strictly to 127.0.0.1 loopback without API keys",
-                                                "仅绑定本机回环地址（127.0.0.1），无需密钥，外部网络无法访问",
+                                                "The AI client launches Portus over stdio when needed; nothing listens on a port",
+                                                "由 AI 客户端按需通过 stdio 拉起 Portus，不占用任何监听端口",
                                             )),
                                     ),
                             )
@@ -1005,67 +918,6 @@ impl McpPage {
                                     ),
                             ),
                     )
-                    .children((settings.mcp.transport == McpTransport::Http).then(|| {
-                        div()
-                            .px(px(14.))
-                            .py(px(11.))
-                            .border_t_1()
-                            .border_color(colors.hairline())
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(12.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.))
-                                    .child(
-                                        div()
-                                            .text_size(px(13.))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(colors.foreground))
-                                            .child(language.text("Local Listen Port", "本机监听端口")),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.5))
-                                            .text_color(rgb(colors.secondary))
-                                            .child(language.text(
-                                                "Listens on 127.0.0.1 only; LAN and public connections are rejected",
-                                                "固定监听 127.0.0.1（localhost），拒绝来自局域网与公网的连接，免密钥直连",
-                                            )),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .child(
-                                        div()
-                                            .text_size(px(12.))
-                                            .text_color(rgb(colors.secondary))
-                                            .child("127.0.0.1 :"),
-                                    )
-                                    .child(
-                                        div()
-                                            .w(px(76.))
-                                            .child(input_field(&self.port_input, None, colors)),
-                                    )
-                                    .child(
-                                        secondary_button(
-                                            "mcp-apply-port",
-                                            None,
-                                            language.text("Apply", "应用"),
-                                            colors,
-                                        )
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.apply_port(window, cx);
-                                        })),
-                                    ),
-                            )
-                    })),
             )
             .child(self.section_title(
                 language.text(

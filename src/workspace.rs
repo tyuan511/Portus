@@ -20,7 +20,8 @@ use gpui_terminal::TerminalProgress;
 use crate::agent_bus::{AgentBus, AgentControlCommand, AgentSessionSnapshot};
 use crate::file_drawer::{FileDrawer, FileDrawerEvent};
 use crate::icons::Icon;
-use crate::mcp::{McpRuntime, McpUiEvent};
+use crate::mcp::McpUiEvent;
+use crate::mcp_bridge::McpMonitor;
 use crate::platform::{apply_window_style, drag_window, hide_traffic_lights};
 use crate::preferences::{
     HostsEvent, HostsPage, KeychainPage, Preferences, PreferencesEvent, SnippetsEvent, SnippetsPage,
@@ -164,7 +165,7 @@ pub struct Workspace {
     keychain: Option<Entity<KeychainPage>>,
     snippets: Option<Entity<SnippetsPage>>,
     tunnels: Option<Entity<TunnelsPage>>,
-    mcp_runtime: Arc<McpRuntime>,
+    mcp_monitor: Arc<McpMonitor>,
     agent_bus: Arc<AgentBus>,
     updater: Arc<UpdateManager>,
     sync_manager: Arc<SyncManager>,
@@ -222,7 +223,6 @@ impl Workspace {
         });
         let settings_updates = cx.observe_in(&settings, window, |this, settings, window, cx| {
             let saved = settings.read(cx).current.clone();
-            this.mcp_runtime.sync_settings(saved.clone());
             let next_terminal_config = TerminalConfig::from_settings(&saved);
             let (theme, font_family, language, opacity) = (
                 saved.theme,
@@ -280,10 +280,11 @@ impl Workspace {
         });
 
         let (agent_cmd_tx, agent_cmd_rx) = async_channel::unbounded::<AgentControlCommand>();
-        let agent_bus = AgentBus::start(agent_cmd_tx);
+        // Stdio MCP servers reach the app through the agent socket: approvals,
+        // audit mirroring and the workspace tools all arrive there.
         let (mcp_tx, mcp_rx) = async_channel::unbounded::<McpUiEvent>();
-        let mcp_runtime = McpRuntime::new(settings.read(cx).current.clone(), Some(mcp_tx));
-        mcp_runtime.attach_agent_bus(Arc::clone(&agent_bus));
+        let mcp_monitor = McpMonitor::new(Some(mcp_tx));
+        let agent_bus = AgentBus::start(agent_cmd_tx, Arc::clone(&mcp_monitor));
 
         cx.spawn_in(window, async move |ws, cx| {
             while let Ok(cmd) = agent_cmd_rx.recv().await {
@@ -311,9 +312,6 @@ impl Workspace {
                                     window,
                                     cx,
                                 );
-                            }
-                            McpUiEvent::ServerError(err) => {
-                                crate::notify::error(err, window, cx);
                             }
                         }
                         if let Some(preferences) = &this.preferences {
@@ -618,7 +616,7 @@ impl Workspace {
             keychain: None,
             snippets: None,
             tunnels: None,
-            mcp_runtime,
+            mcp_monitor,
             agent_bus,
             updater,
             sync_manager,
@@ -1285,7 +1283,7 @@ impl Workspace {
         let preferences = cx.new(|cx| {
             Preferences::new(
                 self.settings.clone(),
-                Arc::clone(&self.mcp_runtime),
+                Arc::clone(&self.mcp_monitor),
                 Arc::clone(&self.updater),
                 Arc::clone(&self.sync_manager),
                 window,

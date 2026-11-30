@@ -1,14 +1,19 @@
 //! Bidirectional Agent Control Bus: Unix domain socket server, CLI (`Portus ctl`),
 //! and shared session snapshot registry so AI agent CLIs (Claude Code hooks, Codex,
 //! Gemini CLI, OpenCode, or MCP tools) can report status/progress, trigger Portus
-//! notification rings, open splits, or inspect active terminal sessions.
+//! notification rings, open splits, or inspect active terminal sessions. The
+//! stdio MCP server uses the same socket to reach the desktop app (see
+//! `mcp_bridge`).
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_channel::Sender;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+use crate::mcp_bridge::McpMonitor;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AgentSessionSnapshot {
@@ -60,24 +65,37 @@ struct BusRequest {
 pub struct AgentBus {
     sessions: Arc<Mutex<Vec<AgentSessionSnapshot>>>,
     commands: Sender<AgentControlCommand>,
+    mcp: Arc<McpMonitor>,
 }
 
 impl AgentBus {
-    pub fn start(commands: Sender<AgentControlCommand>) -> Arc<Self> {
-        let socket_path = default_socket_path();
-        let bus = Arc::new(Self {
-            sessions: Arc::new(Mutex::new(Vec::new())),
-            commands,
-        });
+    pub fn start(commands: Sender<AgentControlCommand>, mcp: Arc<McpMonitor>) -> Arc<Self> {
+        let socket_path = socket_path();
+        let bus = Self::new(commands, mcp);
         #[cfg(unix)]
         {
             let bus_bg = Arc::clone(&bus);
             std::thread::Builder::new()
                 .name("portus-agent-bus".into())
-                .spawn(move || run_unix_server(bus_bg, &socket_path))
+                .spawn(move || bus_bg.serve(&socket_path))
                 .ok();
         }
         bus
+    }
+
+    pub fn new(commands: Sender<AgentControlCommand>, mcp: Arc<McpMonitor>) -> Arc<Self> {
+        Arc::new(Self {
+            sessions: Arc::new(Mutex::new(Vec::new())),
+            commands,
+            mcp,
+        })
+    }
+
+    /// Accepts connections until the process exits. One thread per connection;
+    /// MCP approval requests park their thread until the user answers.
+    #[cfg(unix)]
+    pub fn serve(self: Arc<Self>, path: &Path) {
+        run_unix_server(self, path);
     }
 
     pub fn update_sessions(&self, next: Vec<AgentSessionSnapshot>) {
@@ -100,9 +118,16 @@ impl AgentBus {
     }
 
     fn handle_request_json(&self, line: &str) -> Value {
-        let req: BusRequest = match serde_json::from_str(line.trim()) {
-            Ok(req) => req,
+        let value: Value = match serde_json::from_str(line.trim()) {
+            Ok(value) => value,
             Err(err) => return json!({ "ok": false, "error": format!("Invalid JSON: {err}") }),
+        };
+        if let Some(reply) = self.mcp.handle_bus_request(&value) {
+            return reply;
+        }
+        let req: BusRequest = match serde_json::from_value(value) {
+            Ok(req) => req,
+            Err(err) => return json!({ "ok": false, "error": format!("Invalid request: {err}") }),
         };
 
         match req.op.as_str() {
@@ -164,6 +189,16 @@ pub fn default_socket_path() -> PathBuf {
         return dir.join("agent.sock");
     }
     std::env::temp_dir().join("portus-agent.sock")
+}
+
+/// Where the desktop app listens: `$PORTUS_SOCKET` inside its terminals, the
+/// config directory's `agent.sock` everywhere else.
+pub fn socket_path() -> PathBuf {
+    std::env::var("PORTUS_SOCKET")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(default_socket_path)
 }
 
 #[cfg(unix)]
@@ -309,13 +344,9 @@ pub fn run_cli_subcommand(args: &[String]) -> i32 {
         }
     };
 
-    let socket = std::env::var("PORTUS_SOCKET")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(default_socket_path);
+    let socket = socket_path();
 
-    match send_socket_request(&socket, &payload) {
+    match send_socket_request(&socket, &payload, None) {
         Ok(reply) => {
             println!("{reply}");
             0
@@ -327,13 +358,20 @@ pub fn run_cli_subcommand(args: &[String]) -> i32 {
     }
 }
 
+/// One request line in, one reply line out. `timeout` bounds the wait for the
+/// reply; the CLI waits forever, the MCP bridge uses short deadlines.
 #[cfg(unix)]
-fn send_socket_request(socket: &Path, payload: &Value) -> Result<String, String> {
+pub(crate) fn send_socket_request(
+    socket: &Path,
+    payload: &Value,
+    timeout: Option<Duration>,
+) -> Result<String, String> {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixStream;
 
     let mut stream = UnixStream::connect(socket)
         .map_err(|e| format!("Could not connect to {}: {e}", socket.display()))?;
+    stream.set_read_timeout(timeout).map_err(|e| e.to_string())?;
     let serialized = serde_json::to_string(payload).map_err(|e| e.to_string())?;
     writeln!(stream, "{serialized}").map_err(|e| e.to_string())?;
     let mut reader = BufReader::new(stream);
@@ -343,7 +381,11 @@ fn send_socket_request(socket: &Path, payload: &Value) -> Result<String, String>
 }
 
 #[cfg(not(unix))]
-fn send_socket_request(_socket: &Path, _payload: &Value) -> Result<String, String> {
+fn send_socket_request(
+    _socket: &Path,
+    _payload: &Value,
+    _timeout: Option<Duration>,
+) -> Result<String, String> {
     Err("Unix socket agent bus is only supported on Unix platforms.".to_owned())
 }
 
@@ -368,8 +410,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("agent-test.sock");
         let (tx, rx) = async_channel::unbounded();
-        let bus = Arc::new(AgentBus {
-            sessions: Arc::new(Mutex::new(vec![AgentSessionSnapshot {
+        let bus = AgentBus::new(tx, McpMonitor::new(None));
+        bus.sessions
+            .lock()
+            .unwrap()
+            .push(AgentSessionSnapshot {
                 session_id: "sess-1".into(),
                 title: "portus".into(),
                 is_ssh: false,
@@ -379,9 +424,7 @@ mod tests {
                 progress: Some(42),
                 attention_message: None,
                 unread: false,
-            }])),
-            commands: tx,
-        });
+            });
 
         let bus_srv = Arc::clone(&bus);
         let sock_srv = sock.clone();
@@ -394,7 +437,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
 
-        let list_reply = send_socket_request(&sock, &json!({ "op": "list" })).unwrap();
+        let list_reply = send_socket_request(&sock, &json!({ "op": "list" }), None).unwrap();
         let list_val: Value = serde_json::from_str(&list_reply).unwrap();
         assert_eq!(list_val["ok"], true);
         assert_eq!(list_val["sessions"][0]["session_id"], "sess-1");
@@ -402,6 +445,7 @@ mod tests {
         let notify_reply = send_socket_request(
             &sock,
             &json!({ "op": "notify", "session_id": "sess-1", "title": "Claude", "body": "Approve?" }),
+            None,
         )
         .unwrap();
         let notify_val: Value = serde_json::from_str(&notify_reply).unwrap();

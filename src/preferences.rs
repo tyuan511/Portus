@@ -24,7 +24,7 @@ use gpui_kit::{
 };
 
 use crate::icons::Icon;
-use crate::mcp::McpRuntime;
+use crate::mcp_bridge::McpMonitor;
 use crate::settings::{
     BellMode, CursorStyle, DEFAULT_FONT_SIZE, HostKeyPolicy, Language, LineHeightPreset,
     MAX_FONT_SIZE, MIN_FONT_SIZE, MIN_OPACITY, ScrollbackLimit, Settings, SettingsStore,
@@ -228,7 +228,7 @@ pub struct Preferences {
     auto_lock_select: Entity<SelectState<Vec<SelectChoice<u16>>>>,
     login_shell: bool,
     recording_shortcut_id: Option<String>,
-    mcp_runtime: Arc<McpRuntime>,
+    mcp_monitor: Arc<McpMonitor>,
     updater: Arc<UpdateManager>,
     mcp_page: Entity<McpPage>,
     sync_page: Entity<SyncPage>,
@@ -246,7 +246,7 @@ impl Focusable for Preferences {
 impl Preferences {
     pub fn new(
         store: Entity<SettingsStore>,
-        mcp_runtime: Arc<McpRuntime>,
+        mcp_monitor: Arc<McpMonitor>,
         updater: Arc<UpdateManager>,
         sync_manager: Arc<SyncManager>,
         window: &mut Window,
@@ -448,7 +448,7 @@ impl Preferences {
             crate::notify::error(msg.to_owned(), window, cx);
         }
 
-        let mcp_page = cx.new(|cx| McpPage::new(store.clone(), Arc::clone(&mcp_runtime), window, cx));
+        let mcp_page = cx.new(|cx| McpPage::new(store.clone(), Arc::clone(&mcp_monitor), window, cx));
         let sync_page = cx.new(|cx| SyncPage::new(store.clone(), sync_manager, window, cx));
 
         Self {
@@ -471,7 +471,7 @@ impl Preferences {
             auto_lock_select,
             login_shell,
             recording_shortcut_id: None,
-            mcp_runtime,
+            mcp_monitor,
             updater,
             mcp_page,
             sync_page,
@@ -1012,7 +1012,7 @@ impl Render for Preferences {
                             .child(tab.label(language)),
                     )
                     .children((tab == SettingsTab::Mcp).then(|| {
-                        let pending = self.mcp_runtime.pending_count();
+                        let pending = self.mcp_monitor.pending_count();
                         (pending > 0).then(|| {
                             div()
                                 .px(px(6.))

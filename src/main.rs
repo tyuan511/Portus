@@ -5,6 +5,7 @@ mod file_drawer;
 mod file_icons;
 mod icons;
 mod mcp;
+mod mcp_bridge;
 mod notify;
 mod platform;
 mod preferences;

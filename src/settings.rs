@@ -499,17 +499,6 @@ impl Snippet {
     }
 }
 
-pub const DEFAULT_MCP_PORT: u16 = 7331;
-pub const MIN_MCP_PORT: u16 = 1024;
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum McpTransport {
-    #[default]
-    Http,
-    Stdio,
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum McpHostGrant {
@@ -605,12 +594,13 @@ pub fn default_mcp_disabled_tools() -> Vec<String> {
     vec!["sftp_write".to_owned()]
 }
 
+/// MCP is only served over stdio: AI clients spawn `Portus --mcp-stdio` on
+/// demand, so there is no transport or port to configure. Older settings files
+/// may still carry `"transport"` and `"port"`; serde drops unknown fields.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct McpSettings {
     pub enabled: bool,
-    pub transport: McpTransport,
-    pub port: u16,
     pub session_ttl_mins: u16,
     pub mask_secrets: bool,
     pub disabled_tools: Vec<String>,
@@ -623,8 +613,6 @@ impl Default for McpSettings {
     fn default() -> Self {
         Self {
             enabled: true,
-            transport: McpTransport::Http,
-            port: DEFAULT_MCP_PORT,
             session_ttl_mins: 30,
             mask_secrets: true,
             disabled_tools: default_mcp_disabled_tools(),
@@ -875,9 +863,6 @@ impl Settings {
         self.opacity = self.opacity.clamp(MIN_OPACITY, 100);
         self.font_size = self.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
         self.sidebar_width = clamp_sidebar_width(self.sidebar_width);
-        if self.mcp.port < MIN_MCP_PORT {
-            self.mcp.port = DEFAULT_MCP_PORT;
-        }
     }
     pub fn resolve_host_auth(&self, host: &HostProfile) -> HostProfile {
         let mut resolved = host.clone();
@@ -981,7 +966,7 @@ impl SettingsStore {
         }
     }
 
-    fn load(path: PathBuf) -> io::Result<Self> {
+    pub(crate) fn load(path: PathBuf) -> io::Result<Self> {
         let (mut current, had_next_snippet_id): (Settings, bool) = match File::open(&path) {
             Ok(file) => {
                 let document: serde_json::Value = serde_json::from_reader(BufReader::new(file))?;

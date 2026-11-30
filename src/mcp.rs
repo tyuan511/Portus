@@ -1,25 +1,26 @@
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use async_channel::Sender;
 use rand::Rng as _;
 use russh::{ChannelMsg, Disconnect, client};
 use russh_sftp::client::SftpSession;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, oneshot};
 
+use crate::agent_bus::socket_path;
+use crate::mcp_bridge as bridge;
 use crate::settings::{
     HostProfile, HostProtocol, Language, McpGuardAction, McpGuardRule, McpHostGrant, McpSettings,
-    McpTransport, Settings, SettingsStore,
+    Settings, SettingsStore,
 };
 use crate::ssh::{ClientHandler, SshUiEvent, connect_target, runtime as ssh_runtime};
 
 const MAX_READ_BYTES: usize = 256 * 1024;
-const APPROVAL_TIMEOUT_SECS: u64 = 180;
-const MAX_AUDIT_SESSIONS: usize = 64;
+pub(crate) const APPROVAL_TIMEOUT_SECS: u64 = 180;
+pub(crate) const MAX_AUDIT_SESSIONS: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum McpToolRisk {
@@ -133,7 +134,7 @@ pub const MCP_TOOLS: [McpToolSpec; 13] = [
     },
 ];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AuditVerdict {
     Allow,
     Approved,
@@ -161,7 +162,7 @@ impl AuditVerdict {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct McpAuditEvent {
     pub ts: String,
     pub tool: String,
@@ -170,7 +171,7 @@ pub struct McpAuditEvent {
     pub output: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct McpAuditSession {
     pub id: String,
     pub client: String,
@@ -182,20 +183,19 @@ pub struct McpAuditSession {
     pub audit_hash: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct McpPendingApprovalView {
     pub id: u64,
     pub client: String,
     pub host: String,
     pub session_id: String,
-    #[allow(dead_code)]
     pub tool: String,
     pub cmd: String,
     pub reason: String,
     pub time: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct McpActiveSessionView {
     pub id: String,
     pub client: String,
@@ -203,16 +203,13 @@ pub struct McpActiveSessionView {
     pub grant: McpHostGrant,
     pub ttl_left_secs: u64,
     pub cmds: u32,
-    #[allow(dead_code)]
     pub started: String,
 }
 
-#[derive(Clone, Debug)]
+/// What the desktop app shows on its MCP page: the mirror of what the stdio
+/// servers are doing, kept current over the agent socket.
+#[derive(Clone, Debug, Default)]
 pub struct McpSnapshot {
-    pub running: bool,
-    pub bind_error: Option<String>,
-    #[allow(dead_code)]
-    pub listening_port: u16,
     pub pending_approvals: Vec<McpPendingApprovalView>,
     pub active_sessions: Vec<McpActiveSessionView>,
     pub audit_sessions: Vec<McpAuditSession>,
@@ -226,12 +223,6 @@ pub enum McpUiEvent {
         host: String,
         cmd: String,
     },
-    ServerError(String),
-}
-
-struct PendingApprovalEntry {
-    view: McpPendingApprovalView,
-    responder: Option<oneshot::Sender<bool>>,
 }
 
 struct ActiveSessionEntry {
@@ -239,379 +230,132 @@ struct ActiveSessionEntry {
     client: String,
     host_id: u64,
     host_name: String,
-    grant: McpHostGrant,
     expires_at: Instant,
     cmds: u32,
     started: String,
     ssh: Arc<client::Handle<ClientHandler>>,
 }
 
-struct McpInner {
+struct ServerInner {
     settings: Settings,
-    running: bool,
-    bind_error: Option<String>,
-    listening_port: u16,
-    server_stop: Option<Arc<Notify>>,
-    next_approval_id: u64,
-    pending_approvals: Vec<PendingApprovalEntry>,
+    client_name: String,
     active_sessions: HashMap<String, ActiveSessionEntry>,
     audit_sessions: Vec<McpAuditSession>,
-    client_names: HashMap<String, String>,
-    agent_bus: Option<Arc<crate::agent_bus::AgentBus>>,
 }
 
-pub struct McpRuntime {
-    inner: Mutex<McpInner>,
-    events: Option<Sender<McpUiEvent>>,
+/// The stdio MCP server: one per AI client process, gone when the client
+/// disconnects. It reaches the desktop app only through the agent socket.
+pub struct McpServer {
+    inner: Mutex<ServerInner>,
+    settings_path: Option<PathBuf>,
+    socket: PathBuf,
 }
 
-impl McpRuntime {
-    pub fn new(settings: Settings, events: Option<Sender<McpUiEvent>>) -> Arc<Self> {
-        let port = settings.mcp.port;
-        let should_start = settings.mcp.enabled && settings.mcp.transport == McpTransport::Http;
-        let runtime = Arc::new(Self {
-            inner: Mutex::new(McpInner {
+impl McpServer {
+    /// `settings_path` lets the server re-read settings before every request,
+    /// so grants, guard rules and tool switches changed in the app apply at
+    /// once; tests pass `None` to keep the settings they constructed.
+    pub fn new(settings: Settings, settings_path: Option<PathBuf>, socket: PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(ServerInner {
                 settings,
-                running: false,
-                bind_error: None,
-                listening_port: port,
-                server_stop: None,
-                next_approval_id: 1,
-                pending_approvals: Vec::new(),
+                client_name: "MCP Client".to_owned(),
                 active_sessions: HashMap::new(),
                 audit_sessions: Vec::new(),
-                client_names: HashMap::new(),
-                agent_bus: None,
             }),
-            events,
-        });
-        if should_start {
-            runtime.start_http_server();
+            settings_path,
+            socket,
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ServerInner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn reload_settings(&self) -> Settings {
+        let mut inner = self.lock();
+        if let Some(path) = &self.settings_path
+            && let Ok(store) = SettingsStore::load(path.clone())
+        {
+            inner.settings = store.current;
         }
-        runtime
+        inner.settings.clone()
     }
 
-    pub fn attach_agent_bus(&self, bus: Arc<crate::agent_bus::AgentBus>) {
-        if let Ok(mut inner) = self.inner.lock() {
-            inner.agent_bus = Some(bus);
-        }
+    /// Every socket call runs on the blocking pool: the SSH runtime only has a
+    /// couple of worker threads and approvals can wait minutes.
+    async fn over_socket<T: Send + 'static>(
+        &self,
+        call: impl FnOnce(&Path) -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
+        let socket = self.socket.clone();
+        tokio::task::spawn_blocking(move || call(&socket))
+            .await
+            .map_err(|error| error.to_string())?
     }
 
-    pub fn sync_settings(self: &Arc<Self>, settings: Settings) {
-        let (want_http, want_port, was_running, old_port) = {
-            let mut inner = self.inner.lock().unwrap();
-            let was_running = inner.running;
-            let old_port = inner.listening_port;
-            let want_http = settings.mcp.enabled && settings.mcp.transport == McpTransport::Http;
-            let want_port = settings.mcp.port;
-            inner.settings = settings;
-            (want_http, want_port, was_running, old_port)
-        };
-
-        if !want_http {
-            if was_running {
-                self.stop_http_server();
-            } else {
-                self.emit(McpUiEvent::Changed);
-            }
-        } else if !was_running || old_port != want_port {
-            self.stop_http_server();
-            self.start_http_server();
-        } else {
-            self.emit(McpUiEvent::Changed);
-        }
-    }
-
-    pub fn start_http_server(self: &Arc<Self>) {
-        let (port, stop) = {
-            let mut inner = self.inner.lock().unwrap();
-            if let Some(old) = inner.server_stop.take() {
-                old.notify_waiters();
-            }
-            let stop = Arc::new(Notify::new());
-            let port = inner.settings.mcp.port;
-            inner.listening_port = port;
-            inner.bind_error = None;
-            inner.running = true;
-            inner.server_stop = Some(Arc::clone(&stop));
-            (port, stop)
-        };
-        self.emit(McpUiEvent::Changed);
-
-        let rt = Arc::clone(self);
-        ssh_runtime().spawn(async move {
-            let addr = format!("127.0.0.1:{port}");
-            let listener = match TcpListener::bind(&addr).await {
-                Ok(l) => l,
-                Err(err) => {
-                    let msg = format!("Failed to bind {addr}: {err}");
-                    {
-                        let mut inner = rt.inner.lock().unwrap();
-                        inner.running = false;
-                        inner.bind_error = Some(msg.clone());
-                        inner.server_stop = None;
-                    }
-                    rt.emit(McpUiEvent::ServerError(msg));
-                    rt.emit(McpUiEvent::Changed);
-                    return;
-                }
-            };
-
-            let mut sweep = tokio::time::interval(Duration::from_secs(15));
-            loop {
-                tokio::select! {
-                    _ = stop.notified() => {
-                        break;
-                    }
-                    _ = sweep.tick() => {
-                        rt.reap_expired_sessions();
-                    }
-                    accept = listener.accept() => {
-                        match accept {
-                            Ok((stream, _)) => {
-                                let rt_conn = Arc::clone(&rt);
-                                tokio::spawn(async move {
-                                    handle_http_connection(rt_conn, stream).await;
-                                });
-                            }
-                            Err(_) => {
-                                tokio::time::sleep(Duration::from_millis(50)).await;
-                            }
-                        }
-                    }
-                }
-            }
-        });
-    }
-
-    pub fn stop_http_server(&self) {
-        let mut inner = self.inner.lock().unwrap();
-        if let Some(stop) = inner.server_stop.take() {
-            stop.notify_waiters();
-        }
-        inner.running = false;
-        inner.bind_error = None;
-        drop(inner);
-        self.emit(McpUiEvent::Changed);
-    }
-
-    pub fn snapshot(&self) -> McpSnapshot {
-        self.reap_expired_sessions();
-        let inner = self.inner.lock().unwrap();
-        let now = Instant::now();
-        let mut active_sessions: Vec<McpActiveSessionView> = inner
-            .active_sessions
-            .values()
-            .map(|s| McpActiveSessionView {
-                id: s.id.clone(),
-                client: s.client.clone(),
-                host: s.host_name.clone(),
-                grant: s.grant,
-                ttl_left_secs: s.expires_at.saturating_duration_since(now).as_secs(),
-                cmds: s.cmds,
-                started: s.started.clone(),
-            })
-            .collect();
-        active_sessions.sort_by(|a, b| a.id.cmp(&b.id));
-
-        let pending_approvals = inner
-            .pending_approvals
+    /// Sends the audit session as it stands now to the desktop app, which
+    /// mirrors it for the Audit & Replay tab. Fire-and-forget: the app may be
+    /// closed, in which case only this process holds the trail.
+    fn publish_audit(&self, session_id: &str) {
+        let session = self
+            .lock()
+            .audit_sessions
             .iter()
-            .map(|p| p.view.clone())
-            .collect();
-
-        McpSnapshot {
-            running: inner.running
-                || (inner.settings.mcp.enabled
-                    && inner.settings.mcp.transport == McpTransport::Stdio),
-            bind_error: inner.bind_error.clone(),
-            listening_port: inner.listening_port,
-            pending_approvals,
-            active_sessions,
-            audit_sessions: inner.audit_sessions.clone(),
+            .find(|s| s.id == session_id)
+            .cloned();
+        if let Some(session) = session {
+            bridge::publish_audit(&self.socket, &session);
         }
     }
 
-    pub fn pending_count(&self) -> usize {
-        self.inner.lock().unwrap().pending_approvals.len()
-    }
-
-    pub fn simulate_approval(&self, language: Language) {
-        let (client, host, cmd, reason, session_id) = {
-            let mut inner = self.inner.lock().unwrap();
-            let host_name = inner
-                .settings
-                .hosts
-                .first()
-                .map(|h| h.name.clone())
-                .unwrap_or_else(|| "prod-api-01".to_owned());
-            let samples = [
-                (
-                    "Claude Code",
-                    "sudo nginx -t && sudo systemctl reload nginx",
-                    language.text(
-                        "Matched rule: Service stop/restart/reload",
-                        "命中规则：服务启停与重载",
-                    ),
-                ),
-                (
-                    "Antigravity",
-                    "docker compose -f /var/www/api/docker-compose.yml restart api-gateway",
-                    language.text(
-                        "Matched rule: Service stop/restart/reload",
-                        "命中规则：服务启停与重载",
-                    ),
-                ),
-                (
-                    "Cursor",
-                    "chmod 777 /var/log/portus",
-                    language.text(
-                        "Matched rule: Broad permission change",
-                        "命中规则：大范围权限变更",
-                    ),
-                ),
-            ];
-            let idx = (inner.next_approval_id as usize) % samples.len();
-            let (client, cmd, reason) = samples[idx];
-            let id = inner.next_approval_id;
-            inner.next_approval_id += 1;
-            let session_id = gen_session_id();
-            let now_ts = format_hms_now();
-
-            inner.pending_approvals.insert(
-                0,
-                PendingApprovalEntry {
-                    view: McpPendingApprovalView {
-                        id,
-                        client: client.to_owned(),
-                        host: host_name.clone(),
-                        session_id: session_id.clone(),
-                        tool: "execute_command".to_owned(),
-                        cmd: cmd.to_owned(),
-                        reason: reason.to_owned(),
-                        time: now_ts.clone(),
-                    },
-                    responder: None,
-                },
-            );
-
-            push_audit_event_locked(
-                &mut inner.audit_sessions,
-                &session_id,
-                client,
-                &host_name,
-                true,
-                McpAuditEvent {
-                    ts: now_ts,
-                    tool: "execute_command".to_owned(),
-                    summary: cmd.to_owned(),
-                    verdict: AuditVerdict::Pending,
-                    output: format!("等待人工审批：{reason}"),
-                },
-            );
-
-            (
-                client.to_owned(),
-                host_name,
-                cmd.to_owned(),
-                reason.to_owned(),
-                session_id,
-            )
-        };
-
-        let _ = (reason, session_id);
-        self.emit(McpUiEvent::ApprovalRequested { client, host, cmd });
-        self.emit(McpUiEvent::Changed);
-    }
-
-    pub fn resolve_approval(&self, id: u64, approved: bool) -> Option<McpPendingApprovalView> {
-        let entry = {
-            let mut inner = self.inner.lock().unwrap();
-            let pos = inner.pending_approvals.iter().position(|p| p.view.id == id)?;
-            let entry = inner.pending_approvals.remove(pos);
-
-            // If this was a simulated request (no live responder), update audit directly.
-            if entry.responder.is_none() {
-                let verdict = if approved {
-                    AuditVerdict::Approved
-                } else {
-                    AuditVerdict::Denied
-                };
-                let output = if approved {
-                    "✓ 已由用户人工批准并执行完成 (exit 0)".to_owned()
-                } else {
-                    "✗ 已被用户拒绝执行".to_owned()
-                };
-                resolve_pending_audit_locked(
-                    &mut inner.audit_sessions,
-                    &entry.view.session_id,
-                    verdict,
-                    output,
-                );
-            }
-            entry
-        };
-
-        if let Some(tx) = entry.responder {
-            let _ = tx.send(approved);
-        }
-        self.emit(McpUiEvent::Changed);
-        Some(entry.view)
-    }
-
-    pub fn kill_session(&self, session_id: &str) -> bool {
-        let removed = {
-            let mut inner = self.inner.lock().unwrap();
-            let removed = inner.active_sessions.remove(session_id);
-            if let Some(sess) = &removed {
-                push_audit_event_locked(
-                    &mut inner.audit_sessions,
-                    session_id,
-                    &sess.client,
-                    &sess.host_name,
-                    false,
-                    McpAuditEvent {
-                        ts: format_hms_now(),
-                        tool: "close_host_session".to_owned(),
-                        summary: "管理员在控制台强制断开会话".to_owned(),
-                        verdict: AuditVerdict::Allow,
-                        output: "session terminated by user · audit hash verified".to_owned(),
-                    },
-                );
-            }
-            removed
-        };
-
-        if let Some(sess) = removed {
-            ssh_runtime().spawn(async move {
-                let _ = sess
-                    .ssh
-                    .disconnect(Disconnect::ByApplication, "", "en")
-                    .await;
-            });
-            self.emit(McpUiEvent::Changed);
-            true
-        } else {
-            false
+    fn publish_session(&self, session_id: &str) {
+        if let Some(view) = self.active_session_view(session_id) {
+            bridge::publish_session(&self.socket, &view);
         }
     }
 
+    fn active_session_view(&self, session_id: &str) -> Option<McpActiveSessionView> {
+        let inner = self.lock();
+        let sess = inner.active_sessions.get(session_id)?;
+        Some(McpActiveSessionView {
+            id: sess.id.clone(),
+            client: sess.client.clone(),
+            host: sess.host_name.clone(),
+            grant: inner.settings.mcp.host_grant(sess.host_id),
+            ttl_left_secs: sess
+                .expires_at
+                .saturating_duration_since(Instant::now())
+                .as_secs(),
+            cmds: sess.cmds,
+            started: sess.started.clone(),
+        })
+    }
+
+    fn close_session(&self, session_id: &str) {
+        self.lock().active_sessions.remove(session_id);
+        self.publish_audit(session_id);
+        bridge::publish_session_closed(&self.socket, session_id);
+    }
+
+    /// Drops sessions past their TTL, exactly as the desktop app's mirror
+    /// does on its own timer.
     fn reap_expired_sessions(&self) {
         let now = Instant::now();
         let expired: Vec<ActiveSessionEntry> = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.lock();
             let expired_ids: Vec<String> = inner
                 .active_sessions
                 .iter()
                 .filter(|(_, s)| s.expires_at <= now)
                 .map(|(k, _)| k.clone())
                 .collect();
-            if expired_ids.is_empty() {
-                return;
-            }
-            let mut removed = Vec::with_capacity(expired_ids.len());
-            for id in expired_ids {
-                if let Some(sess) = inner.active_sessions.remove(&id) {
+            expired_ids
+                .into_iter()
+                .filter_map(|id| {
+                    let sess = inner.active_sessions.remove(&id)?;
                     push_audit_event_locked(
                         &mut inner.audit_sessions,
                         &sess.id,
@@ -626,61 +370,104 @@ impl McpRuntime {
                             output: "session expired and reclaimed".to_owned(),
                         },
                     );
-                    removed.push(sess);
-                }
-            }
-            removed
+                    Some(sess)
+                })
+                .collect()
         };
-
         for sess in expired {
+            self.close_session(&sess.id);
+            let ssh = sess.ssh;
             ssh_runtime().spawn(async move {
-                let _ = sess
-                    .ssh
-                    .disconnect(Disconnect::ByApplication, "", "en")
-                    .await;
+                let _ = ssh.disconnect(Disconnect::ByApplication, "", "en").await;
             });
         }
-        self.emit(McpUiEvent::Changed);
     }
 
-    fn emit(&self, event: McpUiEvent) {
-        if let Some(tx) = &self.events {
-            let _ = tx.try_send(event);
+    /// The client hung up: close every session it still held so the desktop
+    /// app's mirror does not keep showing them until their TTL runs out.
+    async fn shutdown(&self) {
+        let sessions: Vec<ActiveSessionEntry> = {
+            let mut inner = self.lock();
+            std::mem::take(&mut inner.active_sessions)
+                .into_values()
+                .map(|sess| {
+                    push_audit_event_locked(
+                        &mut inner.audit_sessions,
+                        &sess.id,
+                        &sess.client,
+                        &sess.host_name,
+                        false,
+                        McpAuditEvent {
+                            ts: format_hms_now(),
+                            tool: "close_host_session".to_owned(),
+                            summary: "AI 客户端断开，自动回收会话".to_owned(),
+                            verdict: AuditVerdict::Allow,
+                            output: "client disconnected · session reclaimed".to_owned(),
+                        },
+                    );
+                    sess
+                })
+                .collect()
+        };
+        for sess in sessions {
+            let _ = sess
+                .ssh
+                .disconnect(Disconnect::ByApplication, "", "en")
+                .await;
+            self.close_session(&sess.id);
         }
     }
 
-    pub async fn handle_jsonrpc(
-        self: &Arc<Self>,
-        payload: Value,
-        http_session_id: Option<&str>,
-        header_client: Option<&str>,
-    ) -> Option<Value> {
+    /// The user hit "Disconnect" in the app: tear the session down here too.
+    fn revoke_session(&self, session_id: &str) {
+        let ssh = {
+            let mut inner = self.lock();
+            let sess = inner.active_sessions.remove(session_id);
+            if let Some(sess) = &sess {
+                push_audit_event_locked(
+                    &mut inner.audit_sessions,
+                    session_id,
+                    &sess.client,
+                    &sess.host_name,
+                    false,
+                    McpAuditEvent {
+                        ts: format_hms_now(),
+                        tool: "close_host_session".to_owned(),
+                        summary: "管理员在控制台强制断开会话".to_owned(),
+                        verdict: AuditVerdict::Denied,
+                        output: "session revoked by user · audit hash verified".to_owned(),
+                    },
+                );
+            }
+            sess.map(|sess| sess.ssh)
+        };
+        self.close_session(session_id);
+        if let Some(ssh) = ssh {
+            ssh_runtime().spawn(async move {
+                let _ = ssh.disconnect(Disconnect::ByApplication, "", "en").await;
+            });
+        }
+    }
+
+    /// Handles one JSON-RPC request. Settings are re-read first so changes made
+    /// in the app apply without restarting the client.
+    pub async fn handle_jsonrpc(self: &Arc<Self>, payload: Value) -> Option<Value> {
         let method = payload.get("method").and_then(Value::as_str).unwrap_or("");
         let id = payload.get("id").cloned();
         let params = payload.get("params").cloned().unwrap_or(json!({}));
 
         // Notifications have no `id` and expect no JSON-RPC response body.
-        if id.is_none() {
-            return None;
-        }
-        let id = id.unwrap();
+        let id = id?;
 
         match method {
             "initialize" => {
-                let client_name = params
-                    .get("clientInfo")
-                    .and_then(|c| c.get("name"))
-                    .and_then(Value::as_str)
-                    .or(header_client)
+                let client_name = params["clientInfo"]["name"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
                     .unwrap_or("MCP Client")
                     .to_owned();
-                if let Some(sid) = http_session_id {
-                    self.inner
-                        .lock()
-                        .unwrap()
-                        .client_names
-                        .insert(sid.to_owned(), client_name);
-                }
+                self.lock().client_name = client_name;
                 Some(json!({
                     "jsonrpc": "2.0",
                     "id": id,
@@ -701,58 +488,48 @@ impl McpRuntime {
                 "id": id,
                 "result": {}
             })),
-            "tools/list" => {
-                let mcp_cfg = self.inner.lock().unwrap().settings.mcp.clone();
-                let tools: Vec<Value> = MCP_TOOLS
-                    .iter()
-                    .filter(|t| mcp_cfg.is_tool_enabled(t.id))
-                    .map(|t| tool_json_schema(t.id))
-                    .collect();
+            "tools/list" | "tools/call" => {
+                let settings = self.reload_settings();
+                if !settings.mcp.enabled {
+                    return Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": -32001,
+                            "message": "MCP access is disabled in Portus preferences."
+                        }
+                    }));
+                }
+                if method == "tools/list" {
+                    let tools: Vec<Value> = MCP_TOOLS
+                        .iter()
+                        .filter(|t| settings.mcp.is_tool_enabled(t.id))
+                        .map(|t| tool_json_schema(t.id))
+                        .collect();
+                    return Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "tools": tools }
+                    }));
+                }
+
+                let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
+                let arguments = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                let result = self
+                    .call_tool(&settings, tool_name, arguments, &self.client_name())
+                    .await;
+                let (text, is_error) = match result {
+                    Ok(text) => (text, false),
+                    Err(err) => (err, true),
+                };
                 Some(json!({
                     "jsonrpc": "2.0",
                     "id": id,
-                    "result": { "tools": tools }
+                    "result": {
+                        "content": [{ "type": "text", "text": text }],
+                        "isError": is_error
+                    }
                 }))
-            }
-            "tools/call" => {
-                let tool_name = params
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let arguments = params
-                    .get("arguments")
-                    .cloned()
-                    .unwrap_or_else(|| json!({}));
-
-                let client_name = {
-                    let inner = self.inner.lock().unwrap();
-                    http_session_id
-                        .and_then(|sid| inner.client_names.get(sid).cloned())
-                        .or_else(|| header_client.map(str::to_owned))
-                        .unwrap_or_else(|| "MCP Client".to_owned())
-                };
-
-                let result = self
-                    .call_tool(tool_name, arguments, &client_name)
-                    .await;
-                match result {
-                    Ok(text) => Some(json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
-                            "content": [{ "type": "text", "text": text }],
-                            "isError": false
-                        }
-                    })),
-                    Err(err) => Some(json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
-                            "content": [{ "type": "text", "text": err }],
-                            "isError": true
-                        }
-                    })),
-                }
             }
             _ => Some(json!({
                 "jsonrpc": "2.0",
@@ -765,60 +542,53 @@ impl McpRuntime {
         }
     }
 
+    fn client_name(&self) -> String {
+        self.lock().client_name.clone()
+    }
+
     async fn call_tool(
         self: &Arc<Self>,
+        settings: &Settings,
         tool_name: &str,
         args: Value,
         client_name: &str,
     ) -> Result<String, String> {
-        let settings = self.inner.lock().unwrap().settings.clone();
         if !settings.mcp.is_tool_enabled(tool_name) {
             return Err(format!("Tool '{tool_name}' is disabled in Portus MCP settings."));
         }
 
         match tool_name {
-            "list_hosts" => self.tool_list_hosts(&settings),
-            "list_snippets" => self.tool_list_snippets(&settings, args),
-            "open_host_session" => self.tool_open_host_session(&settings, args, client_name).await,
+            "list_hosts" => self.tool_list_hosts(settings),
+            "list_snippets" => self.tool_list_snippets(settings, args),
+            "open_host_session" => self.tool_open_host_session(settings, args, client_name).await,
             "close_host_session" => self.tool_close_host_session(args).await,
-            "execute_command" => self.tool_execute_command(&settings, args, client_name).await,
-            "run_snippet" => self.tool_run_snippet(&settings, args, client_name).await,
-            "sftp_list" => self.tool_sftp_list(&settings, args).await,
-            "sftp_read" => self.tool_sftp_read(&settings, args).await,
-            "sftp_write" => self.tool_sftp_write(&settings, args, client_name).await,
-            "list_terminal_sessions" => self.tool_list_terminal_sessions(),
-            "notify_session" => self.tool_notify_session(args),
-            "set_session_status" => self.tool_set_session_status(args),
-            "open_split_pane" => self.tool_open_split_pane(args),
+            "execute_command" => self.tool_execute_command(settings, args, client_name).await,
+            "run_snippet" => self.tool_run_snippet(settings, args, client_name).await,
+            "sftp_list" => self.tool_sftp_list(settings, args).await,
+            "sftp_read" => self.tool_sftp_read(settings, args).await,
+            "sftp_write" => self.tool_sftp_write(settings, args, client_name).await,
+            "list_terminal_sessions" => self.tool_list_terminal_sessions().await,
+            "notify_session" => self.tool_notify_session(args).await,
+            "set_session_status" => self.tool_set_session_status(args).await,
+            "open_split_pane" => self.tool_open_split_pane(args).await,
             _ => Err(format!("Unknown tool: {tool_name}")),
         }
     }
 
-    fn tool_list_terminal_sessions(&self) -> Result<String, String> {
-        let bus = self
-            .inner
-            .lock()
-            .unwrap()
-            .agent_bus
-            .clone()
-            .ok_or_else(|| "Workspace agent bus is unavailable in stdio mode.".to_owned())?;
-        let sessions = bus.sessions_snapshot();
+    // Workspace tools are served by the running desktop app over the agent
+    // socket, the same way `Portus ctl` talks to it.
+
+    async fn tool_list_terminal_sessions(&self) -> Result<String, String> {
+        let sessions = self
+            .over_socket(bridge::list_terminal_sessions)
+            .await
+            .map_err(|error| format!("Portus desktop app unreachable: {error}"))?;
         serde_json::to_string_pretty(&json!({ "sessions": sessions }))
             .map_err(|e| format!("Serialization error: {e}"))
     }
 
-    fn tool_notify_session(&self, args: Value) -> Result<String, String> {
-        let bus = self
-            .inner
-            .lock()
-            .unwrap()
-            .agent_bus
-            .clone()
-            .ok_or_else(|| "Workspace agent bus is unavailable in stdio mode.".to_owned())?;
-        let session_id = args
-            .get("session_id")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
+    async fn tool_notify_session(&self, args: Value) -> Result<String, String> {
+        let session_id = args.get("session_id").and_then(Value::as_str).map(str::to_owned);
         let title = args.get("title").and_then(Value::as_str).map(str::to_owned);
         let body = args
             .get("body")
@@ -826,58 +596,38 @@ impl McpRuntime {
             .and_then(Value::as_str)
             .unwrap_or("Agent needs attention")
             .to_owned();
-        bus.send_command(crate::agent_bus::AgentControlCommand::Notify {
-            session_id,
-            title,
-            body,
-        })?;
+        self.over_socket(move |socket| {
+            bridge::notify_session(socket, session_id.as_deref(), title.as_deref(), &body)
+        })
+        .await
+            .map_err(|error| format!("Portus desktop app unreachable: {error}"))?;
         Ok(r#"{"ok":true}"#.to_owned())
     }
 
-    fn tool_set_session_status(&self, args: Value) -> Result<String, String> {
-        let bus = self
-            .inner
-            .lock()
-            .unwrap()
-            .agent_bus
-            .clone()
-            .ok_or_else(|| "Workspace agent bus is unavailable in stdio mode.".to_owned())?;
-        let session_id = args
-            .get("session_id")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let state = args
-            .get("state")
-            .and_then(Value::as_str)
-            .unwrap_or("running")
-            .to_owned();
-        let message = args
-            .get("message")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let progress = args
-            .get("progress")
-            .and_then(Value::as_u64)
-            .map(|v| v.min(100) as u8);
-        bus.send_command(crate::agent_bus::AgentControlCommand::SetStatus {
-            session_id,
-            state,
-            message,
-            progress,
-        })?;
+    async fn tool_set_session_status(&self, args: Value) -> Result<String, String> {
+        let session_id = args.get("session_id").and_then(Value::as_str).map(str::to_owned);
+        let state = args.get("state").and_then(Value::as_str).unwrap_or("running").to_owned();
+        let message = args.get("message").and_then(Value::as_str).map(str::to_owned);
+        let progress = args.get("progress").and_then(Value::as_u64).map(|v| v.min(100) as u8);
+        self.over_socket(move |socket| {
+            bridge::set_session_status(
+                socket,
+                session_id.as_deref(),
+                &state,
+                message.as_deref(),
+                progress,
+            )
+        })
+        .await
+        .map_err(|error| format!("Portus desktop app unreachable: {error}"))?;
         Ok(r#"{"ok":true}"#.to_owned())
     }
 
-    fn tool_open_split_pane(&self, args: Value) -> Result<String, String> {
-        let bus = self
-            .inner
-            .lock()
-            .unwrap()
-            .agent_bus
-            .clone()
-            .ok_or_else(|| "Workspace agent bus is unavailable in stdio mode.".to_owned())?;
+    async fn tool_open_split_pane(&self, args: Value) -> Result<String, String> {
         let cwd = args.get("cwd").and_then(Value::as_str).map(str::to_owned);
-        bus.send_command(crate::agent_bus::AgentControlCommand::SplitPane { cwd })?;
+        self.over_socket(move |socket| bridge::open_split_pane(socket, cwd.as_deref()))
+            .await
+            .map_err(|error| format!("Portus desktop app unreachable: {error}"))?;
         Ok(r#"{"ok":true}"#.to_owned())
     }
 
@@ -989,7 +739,7 @@ impl McpRuntime {
         let ts = format_hms_now();
 
         {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.lock();
             inner.active_sessions.insert(
                 session_id.clone(),
                 ActiveSessionEntry {
@@ -997,7 +747,6 @@ impl McpRuntime {
                     client: client_name.to_owned(),
                     host_id: host.id,
                     host_name: host.name.clone(),
-                    grant,
                     expires_at: Instant::now() + Duration::from_secs(u64::from(ttl_mins) * 60),
                     cmds: 0,
                     started: started.clone(),
@@ -1023,7 +772,8 @@ impl McpRuntime {
                 },
             );
         }
-        self.emit(McpUiEvent::Changed);
+        self.publish_audit(&session_id);
+        self.publish_session(&session_id);
 
         serde_json::to_string_pretty(&json!({
             "session_id": session_id,
@@ -1041,7 +791,7 @@ impl McpRuntime {
             .ok_or_else(|| "Missing required argument: session_id".to_owned())?;
 
         let removed = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.lock();
             let removed = inner.active_sessions.remove(session_id);
             if let Some(sess) = &removed {
                 push_audit_event_locked(
@@ -1066,11 +816,11 @@ impl McpRuntime {
             return Err(format!("Session not found: {session_id}"));
         };
 
+        self.close_session(session_id);
         let _ = sess
             .ssh
             .disconnect(Disconnect::ByApplication, "", "en")
             .await;
-        self.emit(McpUiEvent::Changed);
         Ok(format!("Session {session_id} closed."))
     }
 
@@ -1141,7 +891,7 @@ impl McpRuntime {
         command: &str,
         client_name: &str,
     ) -> Result<String, String> {
-        let (ssh, host_name, grant) = self.lookup_active_session(session_id)?;
+        let (ssh, host_name, grant) = self.lookup_active_session(session_id).await?;
 
         // 1. Check guard rules first
         if let Some(rule) = find_matching_guard_rule(&settings.mcp.guard_rules, command) {
@@ -1161,12 +911,8 @@ impl McpRuntime {
                 }
                 McpGuardAction::Approval => {
                     let reason = format!("命中规则：{}", rule.label);
-                    let approved = self
-                        .request_approval(client_name, &host_name, session_id, tool_name, command, &reason)
-                        .await;
-                    if !approved {
-                        return Err(format!("Execution denied by user ({reason})."));
-                    }
+                    self.require_approval(session_id, tool_name, command, client_name, &host_name, &reason)
+                        .await?;
                     return self
                         .run_ssh_exec_and_audit(
                             settings,
@@ -1217,12 +963,8 @@ impl McpRuntime {
             }
             McpHostGrant::Approval => {
                 let reason = format!("{host_name} 设为「需审批」");
-                let approved = self
-                    .request_approval(client_name, &host_name, session_id, tool_name, command, &reason)
-                    .await;
-                if !approved {
-                    return Err(format!("Execution denied by user ({reason})."));
-                }
+                self.require_approval(session_id, tool_name, command, client_name, &host_name, &reason)
+                    .await?;
                 return self
                     .run_ssh_exec_and_audit(
                         settings,
@@ -1314,7 +1056,7 @@ impl McpRuntime {
         };
 
         {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.lock();
             if let Some(sess) = inner.active_sessions.get_mut(session_id) {
                 sess.cmds += 1;
             }
@@ -1342,7 +1084,8 @@ impl McpRuntime {
                 );
             }
         }
-        self.emit(McpUiEvent::Changed);
+        self.publish_audit(session_id);
+        self.publish_session(session_id);
 
         serde_json::to_string_pretty(&json!({
             "exit_code": exit_code,
@@ -1361,7 +1104,7 @@ impl McpRuntime {
             .and_then(Value::as_str)
             .ok_or_else(|| "Missing required argument: session_id".to_owned())?;
         let path = args.get("path").and_then(Value::as_str).unwrap_or(".");
-        let (ssh, host_name, _) = self.lookup_active_session(session_id)?;
+        let (ssh, host_name, _) = self.lookup_active_session(session_id).await?;
         let client_name = self.session_client(session_id);
 
         let sftp = open_sftp_session(&ssh).await?;
@@ -1413,7 +1156,7 @@ impl McpRuntime {
             .get("path")
             .and_then(Value::as_str)
             .ok_or_else(|| "Missing required argument: path".to_owned())?;
-        let (ssh, host_name, _) = self.lookup_active_session(session_id)?;
+        let (ssh, host_name, _) = self.lookup_active_session(session_id).await?;
         let client_name = self.session_client(session_id);
 
         let sftp = open_sftp_session(&ssh).await?;
@@ -1469,7 +1212,7 @@ impl McpRuntime {
             .get("content")
             .and_then(Value::as_str)
             .ok_or_else(|| "Missing required argument: content".to_owned())?;
-        let (ssh, host_name, grant) = self.lookup_active_session(session_id)?;
+        let (ssh, host_name, grant) = self.lookup_active_session(session_id).await?;
 
         if matches!(grant, McpHostGrant::Deny | McpHostGrant::Readonly) {
             let msg = format!("BLOCKED: 主机 '{host_name}' 不允许 SFTP 写入操作");
@@ -1488,19 +1231,8 @@ impl McpRuntime {
         let verdict = if grant == McpHostGrant::Approval {
             let summary = format!("write {} ({} bytes)", path, content.len());
             let reason = format!("sftp_write 写入远程文件（{host_name}）");
-            let approved = self
-                .request_approval(
-                    client_name,
-                    &host_name,
-                    session_id,
-                    "sftp_write",
-                    &summary,
-                    &reason,
-                )
-                .await;
-            if !approved {
-                return Err("sftp_write denied by user.".to_owned());
-            }
+            self.require_approval(session_id, "sftp_write", &summary, client_name, &host_name, &reason)
+                .await?;
             AuditVerdict::Approved
         } else {
             AuditVerdict::Allow
@@ -1520,10 +1252,10 @@ impl McpRuntime {
 
         let msg = format!("Wrote {} bytes to {path}", content.len());
         if verdict == AuditVerdict::Approved {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.lock();
             resolve_pending_audit_locked(&mut inner.audit_sessions, session_id, verdict, msg.clone());
             drop(inner);
-            self.emit(McpUiEvent::Changed);
+            self.publish_audit(session_id);
         } else {
             self.record_audit(
                 session_id,
@@ -1538,31 +1270,53 @@ impl McpRuntime {
         Ok(msg)
     }
 
-    fn lookup_active_session(
+    async fn lookup_active_session(
         &self,
         session_id: &str,
     ) -> Result<(Arc<client::Handle<ClientHandler>>, String, McpHostGrant), String> {
         self.reap_expired_sessions();
-        let inner = self.inner.lock().unwrap();
-        let sess = inner
-            .active_sessions
-            .get(session_id)
-            .ok_or_else(|| format!("Invalid or expired session_id: {session_id}"))?;
+        let (ssh, host_id, host_name) = {
+            let inner = self.lock();
+            let sess = inner
+                .active_sessions
+                .get(session_id)
+                .ok_or_else(|| format!("Invalid or expired session_id: {session_id}"))?;
+            (
+                Arc::clone(&sess.ssh),
+                sess.host_id,
+                sess.host_name.clone(),
+            )
+        };
+        // The user may have hit "Disconnect" in the app since the session opened.
+        let revoked = self
+            .over_socket({
+                let session_id = session_id.to_owned();
+                move |socket| Ok(bridge::session_revoked(socket, &session_id))
+            })
+            .await
+            .unwrap_or(false);
+        if revoked {
+            self.revoke_session(session_id);
+            return Err(format!(
+                "Session {session_id} was revoked by the user in Portus. Open a new session."
+            ));
+        }
         // Re-check latest host grant in case user lowered permissions dynamically.
-        let latest_grant = inner.settings.mcp.host_grant(sess.host_id);
-        Ok((Arc::clone(&sess.ssh), sess.host_name.clone(), latest_grant))
+        let latest_grant = self.lock().settings.mcp.host_grant(host_id);
+        Ok((ssh, host_name, latest_grant))
     }
 
     fn session_client(&self, session_id: &str) -> String {
-        self.inner
-            .lock()
-            .unwrap()
+        self.lock()
             .active_sessions
             .get(session_id)
             .map(|s| s.client.clone())
             .unwrap_or_else(|| "MCP Client".to_owned())
     }
 
+    /// Asks the desktop app for a human decision, blocking until the user
+    /// answers or the app times the request out. `Err` when no app is
+    /// reachable; the audit trail records both outcomes.
     async fn request_approval(
         &self,
         client_name: &str,
@@ -1571,43 +1325,20 @@ impl McpRuntime {
         tool_name: &str,
         cmd: &str,
         reason: &str,
-    ) -> bool {
-        // Headless stdio mode has no GUI approver -> deny safely.
-        if self.events.is_none() {
-            self.record_audit(
-                session_id,
-                client_name,
-                host_name,
-                tool_name,
-                cmd,
-                AuditVerdict::Denied,
-                "BLOCKED: Stdio headless 模式无法执行人工审批，已自动拒绝",
-            );
-            return false;
-        }
-
-        let (tx, rx) = oneshot::channel::<bool>();
-        let id = {
-            let mut inner = self.inner.lock().unwrap();
-            let id = inner.next_approval_id;
-            inner.next_approval_id += 1;
-            let now_ts = format_hms_now();
-            inner.pending_approvals.insert(
-                0,
-                PendingApprovalEntry {
-                    view: McpPendingApprovalView {
-                        id,
-                        client: client_name.to_owned(),
-                        host: host_name.to_owned(),
-                        session_id: session_id.to_owned(),
-                        tool: tool_name.to_owned(),
-                        cmd: cmd.to_owned(),
-                        reason: reason.to_owned(),
-                        time: now_ts.clone(),
-                    },
-                    responder: Some(tx),
-                },
-            );
+    ) -> Result<bool, String> {
+        let request = McpPendingApprovalView {
+            // The app assigns the ID it shows to the user.
+            id: 0,
+            client: client_name.to_owned(),
+            host: host_name.to_owned(),
+            session_id: session_id.to_owned(),
+            tool: tool_name.to_owned(),
+            cmd: cmd.to_owned(),
+            reason: reason.to_owned(),
+            time: format_hms_now(),
+        };
+        {
+            let mut inner = self.lock();
             push_audit_event_locked(
                 &mut inner.audit_sessions,
                 session_id,
@@ -1615,39 +1346,59 @@ impl McpRuntime {
                 host_name,
                 true,
                 McpAuditEvent {
-                    ts: now_ts,
+                    ts: request.time.clone(),
                     tool: tool_name.to_owned(),
                     summary: cmd.to_owned(),
                     verdict: AuditVerdict::Pending,
                     output: format!("等待人工审批：{reason}"),
                 },
             );
-            id
-        };
+        }
+        self.publish_audit(session_id);
 
-        self.emit(McpUiEvent::ApprovalRequested {
-            client: client_name.to_owned(),
-            host: host_name.to_owned(),
-            cmd: cmd.to_owned(),
-        });
-        self.emit(McpUiEvent::Changed);
-
-        let approved = match tokio::time::timeout(Duration::from_secs(APPROVAL_TIMEOUT_SECS), rx).await {
-            Ok(Ok(true)) => true,
-            _ => {
-                let mut inner = self.inner.lock().unwrap();
-                inner.pending_approvals.retain(|p| p.view.id != id);
-                resolve_pending_audit_locked(
-                    &mut inner.audit_sessions,
-                    session_id,
-                    AuditVerdict::Denied,
-                    "✗ 已被用户拒绝或审批超时".to_owned(),
-                );
-                false
-            }
+        let decision = self
+            .over_socket({
+                let request = request.clone();
+                move |socket| bridge::request_approval(socket, &request)
+            })
+            .await;
+        let denial = match &decision {
+            Ok(true) => None,
+            Ok(false) => Some("✗ 已被用户拒绝或审批超时"),
+            Err(_) => Some("BLOCKED: 需要人工审批，但 Portus 桌面端未运行，已自动拒绝"),
         };
-        self.emit(McpUiEvent::Changed);
-        approved
+        if let Some(output) = denial {
+            let mut inner = self.lock();
+            resolve_pending_audit_locked(
+                &mut inner.audit_sessions,
+                session_id,
+                AuditVerdict::Denied,
+                output.to_owned(),
+            );
+        }
+        self.publish_audit(session_id);
+        decision
+    }
+
+    async fn require_approval(
+        &self,
+        session_id: &str,
+        tool_name: &str,
+        cmd: &str,
+        client_name: &str,
+        host_name: &str,
+        reason: &str,
+    ) -> Result<(), String> {
+        match self
+            .request_approval(client_name, host_name, session_id, tool_name, cmd, reason)
+            .await
+        {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(format!("Denied by user ({reason}).")),
+            Err(_) => Err(format!(
+                "Approval required ({reason}), but the Portus desktop app is not running. Start Portus and retry."
+            )),
+        }
     }
 
     fn record_audit(
@@ -1661,7 +1412,7 @@ impl McpRuntime {
         output: &str,
     ) {
         {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.lock();
             push_audit_event_locked(
                 &mut inner.audit_sessions,
                 session_id,
@@ -1677,7 +1428,7 @@ impl McpRuntime {
                 },
             );
         }
-        self.emit(McpUiEvent::Changed);
+        self.publish_audit(session_id);
     }
 }
 
@@ -1792,7 +1543,7 @@ fn gen_session_id() -> String {
     format!("sess_{:02x}{:02x}{:02x}", bytes[0], bytes[1], bytes[2])
 }
 
-fn format_hms_now() -> String {
+pub(crate) fn format_hms_now() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -2177,188 +1928,56 @@ fn tool_json_schema(id: &str) -> Value {
     }
 }
 
-async fn handle_http_connection(rt: Arc<McpRuntime>, mut stream: TcpStream) {
-    let mut reader = BufReader::new(&mut stream);
-    let mut request_line = String::new();
-    if reader.read_line(&mut request_line).await.unwrap_or(0) == 0 {
-        return;
+/// Entry point of `Portus --mcp-stdio`: one process per AI client, alive only
+/// while that client keeps stdin open.
+pub fn run_stdio_server() {
+    let store = SettingsStore::open();
+    let Some(settings_path) = store.settings_path().map(Path::to_path_buf) else {
+        eprintln!(
+            "Portus MCP server could not read its settings. {}",
+            store.load_error().unwrap_or("Unknown error")
+        );
+        std::process::exit(1);
+    };
+    if !store.current.mcp.enabled {
+        eprintln!("MCP access is disabled in Portus preferences.");
+        std::process::exit(1);
     }
-    let parts: Vec<&str> = request_line.split_whitespace().collect();
-    if parts.len() < 2 {
-        return;
+    let server = McpServer::new(store.current, Some(settings_path), socket_path());
+    if let Err(error) = ssh_runtime().block_on(serve_stdio(server)) {
+        eprintln!("Portus MCP server stopped: {error}");
     }
-    let method = parts[0];
-    let path = parts[1];
+}
 
-    let mut content_length = 0usize;
-    let mut mcp_session_id: Option<String> = None;
-    let mut user_agent: Option<String> = None;
-
-    loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
-            break;
-        }
+/// Line-delimited JSON-RPC over stdin/stdout (the MCP stdio transport).
+/// Requests are handled one at a time; the process ends with stdin.
+async fn serve_stdio(server: Arc<McpServer>) -> std::io::Result<()> {
+    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    let mut stdout = tokio::io::stdout();
+    while let Some(line) = lines.next_line().await? {
         let trimmed = line.trim();
         if trimmed.is_empty() {
-            break;
+            continue;
         }
-        if let Some((k, v)) = trimmed.split_once(':') {
-            let k_lower = k.trim().to_ascii_lowercase();
-            let v = v.trim();
-            match k_lower.as_str() {
-                "content-length" => {
-                    content_length = v.parse().unwrap_or(0);
-                }
-                "mcp-session-id" => {
-                    mcp_session_id = Some(v.to_owned());
-                }
-                "user-agent" => {
-                    user_agent = Some(v.to_owned());
-                }
-                _ => {}
-            }
-        }
-    }
-
-    let mut body = vec![0u8; content_length.min(4 * 1024 * 1024)];
-    if !body.is_empty() && reader.read_exact(&mut body).await.is_err() {
-        return;
-    }
-
-    if method == "OPTIONS" {
-        let _ = write_http_response(&mut stream, 204, "No Content", None, &[]).await;
-        return;
-    }
-
-    if !path.starts_with("/mcp") {
-        let _ = write_http_response(
-            &mut stream,
-            404,
-            "Not Found",
-            None,
-            br#"{"error":"Not found. Use /mcp"}"#,
-        )
-        .await;
-        return;
-    }
-
-    if method == "GET" {
-        let info = json!({
-            "name": "portus-mcp",
-            "status": "running",
-            "transport": "streamable-http",
-        });
-        let bytes = serde_json::to_vec(&info).unwrap_or_default();
-        let _ = write_http_response(&mut stream, 200, "OK", None, &bytes).await;
-        return;
-    }
-
-    if method == "DELETE" {
-        let _ = write_http_response(&mut stream, 204, "No Content", None, &[]).await;
-        return;
-    }
-
-    if method != "POST" {
-        let _ = write_http_response(&mut stream, 405, "Method Not Allowed", None, &[]).await;
-        return;
-    }
-
-    let payload: Value = match serde_json::from_slice(&body) {
-        Ok(v) => v,
-        Err(err) => {
-            let resp = json!({
+        let response = match serde_json::from_str::<Value>(trimmed) {
+            Ok(payload) => server.handle_jsonrpc(payload).await,
+            Err(error) => Some(json!({
                 "jsonrpc": "2.0",
                 "id": null,
-                "error": { "code": -32700, "message": format!("Parse error: {err}") }
-            });
-            let bytes = serde_json::to_vec(&resp).unwrap_or_default();
-            let _ = write_http_response(&mut stream, 400, "Bad Request", None, &bytes).await;
-            return;
-        }
-    };
-
-    let sid = mcp_session_id.unwrap_or_else(gen_session_id);
-    match rt
-        .handle_jsonrpc(payload, Some(&sid), user_agent.as_deref())
-        .await
-    {
-        Some(resp) => {
-            let bytes = serde_json::to_vec(&resp).unwrap_or_default();
-            let _ = write_http_response(&mut stream, 200, "OK", Some(&sid), &bytes).await;
-        }
-        None => {
-            let _ = write_http_response(&mut stream, 202, "Accepted", Some(&sid), &[]).await;
-        }
-    }
-}
-
-async fn write_http_response(
-    stream: &mut TcpStream,
-    status: u16,
-    reason: &str,
-    session_id: Option<&str>,
-    body: &[u8],
-) -> std::io::Result<()> {
-    let mut header = format!(
-        "HTTP/1.1 {status} {reason}\r\n\
-         Content-Type: application/json\r\n\
-         Content-Length: {}\r\n\
-         Access-Control-Allow-Origin: *\r\n\
-         Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n\
-         Access-Control-Allow-Headers: Content-Type, Accept, Mcp-Session-Id\r\n\
-         Connection: close\r\n",
-        body.len()
-    );
-    if let Some(sid) = session_id {
-        header.push_str(&format!("Mcp-Session-Id: {sid}\r\n"));
-    }
-    header.push_str("\r\n");
-    stream.write_all(header.as_bytes()).await?;
-    if !body.is_empty() {
-        stream.write_all(body).await?;
-    }
-    stream.flush().await
-}
-
-pub fn run_stdio_server() {
-    use std::io::{BufRead as _, Write as _};
-
-    let store = SettingsStore::open();
-    let mut settings = store.current;
-    settings.mcp.enabled = true;
-    settings.mcp.transport = McpTransport::Stdio;
-    let runtime = McpRuntime::new(settings, None);
-
-    let stdin = std::io::stdin();
-    let mut stdout = std::io::stdout();
-    let rt = ssh_runtime();
-
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else {
-            break;
+                "error": { "code": -32700, "message": format!("Parse error: {error}") }
+            })),
         };
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(payload) = serde_json::from_str::<Value>(trimmed) else {
+        let Some(response) = response else {
             continue;
         };
-        if let Some(resp) = rt.block_on(runtime.handle_jsonrpc(
-            payload,
-            Some("stdio"),
-            Some("Stdio Client"),
-        )) {
-            if let Ok(mut out) = serde_json::to_string(&resp) {
-                out.push('\n');
-                let _ = stdout.write_all(out.as_bytes());
-                let _ = stdout.flush();
-            }
-        }
+        let mut out = serde_json::to_string(&response).unwrap_or_default();
+        out.push('\n');
+        stdout.write_all(out.as_bytes()).await?;
+        stdout.flush().await?;
     }
+    server.shutdown().await;
+    Ok(())
 }
-
 fn stdio_executable() -> String {
     std::env::current_exe()
         .ok()
@@ -2372,49 +1991,22 @@ fn stdio_executable() -> String {
         })
 }
 
-pub fn build_client_config(mcp: &McpSettings, client_id: &str) -> String {
-    if mcp.transport == McpTransport::Stdio {
-        let executable = stdio_executable();
-        return match client_id {
-            "claude" => format!(
-                "claude mcp add portus -- {} --mcp-stdio",
-                shell_words::quote(&executable)
-            ),
-            "codex" => {
-                let command = json!(executable);
-                format!("[mcp_servers.portus]\ncommand = {command}\nargs = [\"--mcp-stdio\"]")
-            }
-            "opencode" => serde_json::to_string_pretty(&json!({
-                "mcp": {
-                    "portus": {
-                        "type": "local",
-                        "command": [executable, "--mcp-stdio"],
-                        "enabled": true
-                    }
-                }
-            }))
-            .unwrap_or_default(),
-            _ => serde_json::to_string_pretty(&json!({
-                "mcpServers": {
-                    "portus": {
-                        "command": executable,
-                        "args": ["--mcp-stdio"]
-                    }
-                }
-            }))
-            .unwrap_or_default(),
-        };
-    }
-
-    let url = format!("http://127.0.0.1:{}/mcp", mcp.port);
+pub fn build_client_config(client_id: &str) -> String {
+    let executable = stdio_executable();
     match client_id {
-        "claude" => format!("claude mcp add --transport http portus {url}"),
-        "codex" => format!("[mcp_servers.portus]\nurl = \"{url}\""),
+        "claude" => format!(
+            "claude mcp add portus -- {} --mcp-stdio",
+            shell_words::quote(&executable)
+        ),
+        "codex" => {
+            let command = json!(executable);
+            format!("[mcp_servers.portus]\ncommand = {command}\nargs = [\"--mcp-stdio\"]")
+        }
         "opencode" => serde_json::to_string_pretty(&json!({
             "mcp": {
                 "portus": {
-                    "type": "remote",
-                    "url": url,
+                    "type": "local",
+                    "command": [executable, "--mcp-stdio"],
                     "enabled": true
                 }
             }
@@ -2423,7 +2015,8 @@ pub fn build_client_config(mcp: &McpSettings, client_id: &str) -> String {
         _ => serde_json::to_string_pretty(&json!({
             "mcpServers": {
                 "portus": {
-                    "url": url
+                    "command": executable,
+                    "args": ["--mcp-stdio"]
                 }
             }
         }))
@@ -2432,42 +2025,34 @@ pub fn build_client_config(mcp: &McpSettings, client_id: &str) -> String {
 }
 
 pub fn build_connect_prompt(mcp: &McpSettings, prompt_lang: Language) -> String {
-    let url = format!("http://127.0.0.1:{}/mcp", mcp.port);
     let enabled_tools = MCP_TOOLS
         .iter()
         .filter(|t| mcp.is_tool_enabled(t.id))
         .map(|t| t.id)
         .collect::<Vec<_>>()
         .join(", ");
-
     let executable = stdio_executable();
     let exe_cmd = shell_words::quote(&executable);
 
     match prompt_lang {
-        Language::English => {
-            let conn_line = if mcp.transport == McpTransport::Http {
-                format!(
-                    "- Transport: Streamable HTTP\n- URL: {url} (localhost-only, no API key / token required)"
-                )
-            } else {
-                format!("- Transport: stdio\n- Command: {exe_cmd} --mcp-stdio")
-            };
-            format!(
-                "Please configure and connect to my local Portus MCP Server so you can manage authorized SSH hosts and SFTP files:\n\n{conn_line}\n- Available tools: {enabled_tools}\n\nSteps:\n1. Add this \"portus\" server to your MCP configuration and reload tools.\n2. Call `list_hosts` to verify connectivity and inspect authorized hosts.\n3. Always open a session with `open_host_session` before calling `execute_command`, and call `close_host_session` when finished."
-            )
-        }
-        Language::ChineseSimplified => {
-            let conn_line = if mcp.transport == McpTransport::Http {
-                format!(
-                    "- 传输协议：Streamable HTTP\n- 服务地址：{url}（仅监听本机回环地址，无需密钥）"
-                )
-            } else {
-                format!("- 传输协议：Stdio\n- 启动命令：{exe_cmd} --mcp-stdio")
-            };
-            format!(
-                "请帮我接入本地 Portus MCP Server，用于安全受控地访问已授权的 SSH 主机与 SFTP 文件：\n\n{conn_line}\n- 已启用工具：{enabled_tools}\n\n接入与使用要求：\n1. 将名为 \"portus\" 的 MCP 服务写入你的客户端配置并刷新工具列表。\n2. 调用 `list_hosts` 验证连通性并查看当前可访问的主机。\n3. 执行命令前须先通过 `open_host_session` 创建受控会话，任务完成后调用 `close_host_session` 关闭会话。"
-            )
-        }
+        Language::English => format!(
+            "Please configure and connect to my local Portus MCP Server so you can manage authorized SSH hosts and SFTP files:\n\n\
+             - Transport: stdio\n- Command: {exe_cmd} --mcp-stdio\n- Available tools: {enabled_tools}\n\n\
+             Steps:\n\
+             1. Add this \"portus\" server to your MCP configuration and reload tools.\n\
+             2. Call `list_hosts` to verify connectivity and inspect authorized hosts.\n\
+             3. Always open a session with `open_host_session` before calling `execute_command`, and call `close_host_session` when finished.\n\
+             4. Commands that need approval are shown in the Portus desktop app; keep Portus open so I can approve them."
+        ),
+        Language::ChineseSimplified => format!(
+            "请帮我接入本地 Portus MCP Server，用于安全受控地访问已授权的 SSH 主机与 SFTP 文件：\n\n\
+             - 传输协议：Stdio\n- 启动命令：{exe_cmd} --mcp-stdio\n- 已启用工具：{enabled_tools}\n\n\
+             接入与使用要求：\n\
+             1. 将名为 \"portus\" 的 MCP 服务写入你的客户端配置并刷新工具列表。\n\
+             2. 调用 `list_hosts` 验证连通性并查看当前可访问的主机。\n\
+             3. 执行命令前须先通过 `open_host_session` 创建受控会话，任务完成后调用 `close_host_session` 关闭会话。\n\
+             4. 需要审批的命令会显示在 Portus 桌面端，请保持 Portus 运行以便我批准。"
+        ),
     }
 }
 
@@ -2510,10 +2095,13 @@ mod tests {
         assert!(masked.contains("[REDACTED: PRIVATE KEY]"));
     }
 
+    fn test_server(settings: Settings) -> Arc<McpServer> {
+        McpServer::new(settings, None, PathBuf::from("/nonexistent/portus-agent-test.sock"))
+    }
+
     #[test]
-    fn jsonrpc_initialize_tools_and_list_hosts() {
+    fn stdio_server_serves_initialize_tools_and_list_hosts() {
         let mut settings = Settings::default();
-        settings.mcp.enabled = false; // avoid binding port in unit test
         settings.hosts.push(HostProfile {
             id: 1,
             name: "prod-api-01".into(),
@@ -2537,31 +2125,34 @@ mod tests {
         });
         settings.mcp.host_grants.insert(1, McpHostGrant::Approval);
 
-        let rt = McpRuntime::new(settings, None);
+        let server = test_server(settings);
         ssh_runtime().block_on(async {
-            let init = rt
+            let init = server
                 .handle_jsonrpc(
                     json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"Claude Code"}}}),
-                    Some("s1"),
-                    None,
                 )
                 .await
                 .unwrap();
             assert_eq!(init["result"]["serverInfo"]["name"], "portus-mcp");
+            assert_eq!(server.client_name(), "Claude Code");
 
-            let tools = rt
-                .handle_jsonrpc(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}), Some("s1"), None)
+            // Notifications get no response.
+            assert!(server
+                .handle_jsonrpc(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+                .await
+                .is_none());
+
+            let tools = server
+                .handle_jsonrpc(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}))
                 .await
                 .unwrap();
             let list = tools["result"]["tools"].as_array().unwrap();
             assert_eq!(list.len(), 12); // sftp_write disabled by default; 4 workspace agent tools included
             assert!(list.iter().any(|t| t["name"] == "list_terminal_sessions"));
 
-            let snippets = rt
+            let snippets = server
                 .handle_jsonrpc(
                     json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_snippets","arguments":{}}}),
-                    Some("s1"),
-                    None,
                 )
                 .await
                 .unwrap();
@@ -2571,17 +2162,71 @@ mod tests {
             assert!(snippets_text.contains("Docker resource usage"));
             assert!(snippets_text.contains("docker stats"));
 
-            let hosts = rt
+            let hosts = server
                 .handle_jsonrpc(
                     json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"list_hosts","arguments":{}}}),
-                    Some("s1"),
-                    None,
                 )
                 .await
                 .unwrap();
             let text = hosts["result"]["content"][0]["text"].as_str().unwrap();
             assert!(text.contains("prod-api-01"));
             assert!(!text.contains("secret"));
+            assert_eq!(hosts["result"]["isError"], false);
         });
+    }
+
+    #[test]
+    fn workspace_tools_report_when_the_app_is_not_running() {
+        let server = test_server(Settings::default());
+        ssh_runtime().block_on(async {
+            let reply = server
+                .handle_jsonrpc(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_terminal_sessions","arguments":{}}}))
+                .await
+                .unwrap();
+            assert_eq!(reply["result"]["isError"], true);
+            let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains("Portus desktop app unreachable"), "{text}");
+
+            let reply = server
+                .handle_jsonrpc(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"execute_command","arguments":{"session_id":"sess_x","command":"uptime"}}}))
+                .await
+                .unwrap();
+            assert_eq!(reply["result"]["isError"], true);
+            assert!(reply["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Invalid or expired session_id"));
+        });
+    }
+
+    #[test]
+    fn disabled_servers_refuse_tools() {
+        let mut settings = Settings::default();
+        settings.mcp.enabled = false;
+        let server = test_server(settings);
+        ssh_runtime().block_on(async {
+            let reply = server
+                .handle_jsonrpc(json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))
+                .await
+                .unwrap();
+            assert_eq!(reply["error"]["code"], -32001);
+            assert!(server
+                .handle_jsonrpc(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_hosts"}}))
+                .await
+                .unwrap()["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("disabled"));
+        });
+    }
+
+    #[test]
+    fn client_configs_launch_the_stdio_server() {
+        assert!(build_client_config("claude").contains("--mcp-stdio"));
+        assert!(build_client_config("codex").contains("args = [\"--mcp-stdio\"]"));
+        let cursor: Value = serde_json::from_str(&build_client_config("cursor")).unwrap();
+        assert_eq!(cursor["mcpServers"]["portus"]["args"][0], "--mcp-stdio");
+        let prompt = build_connect_prompt(&McpSettings::default(), Language::English);
+        assert!(prompt.contains("--mcp-stdio") && !prompt.contains("http://"));
     }
 }
