@@ -12,15 +12,13 @@
 
 ![Portus 原型中的 SSH 终端和 SFTP 文件抽屉](assets/screenshots/ssh-terminal.png)
 
-| 主机工作台 | 双栏 SFTP |
-| --- | --- |
-| [![按分组展示主机的 Portus 工作台](assets/screenshots/hosts.png)](assets/screenshots/hosts.png) | [![并排展示本地和远程文件的 SFTP 界面](assets/screenshots/sftp.png)](assets/screenshots/sftp.png) |
+![按分组展示主机的 Portus 工作台](assets/screenshots/hosts.png)
 
 ## 功能
 
 - **终端工作区**支持本地 PTY、多标签、分屏、终端搜索和中文输入。
 - **SSH 主机管理**支持快速连接、导入 `~/.ssh/config`、复用密钥或密码，以及通过多级跳板连接。也支持 Telnet、串口和 Mosh。使用 Mosh 时，本机需要有可执行的 `mosh` 命令。
-- **SFTP 文件传输**支持在终端侧边栏中浏览远程文件，也可以在双栏视图中上传和下载。
+- **SFTP 文件传输**支持在终端右侧的文件抽屉中浏览远程目录、上传和下载文件。
 - **端口转发和命令片段**支持本地、远程和 SOCKS 动态转发，并可将常用命令从片段库发送到当前终端。
 - **本地 MCP 服务**支持按主机授权、按工具启停，以及在桌面端审批请求、查看会话审计和回放。
 

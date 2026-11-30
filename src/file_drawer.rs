@@ -1,6 +1,7 @@
 use std::fs;
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use gpui_kit::{
     AppContext as _, ClickEvent, Context, Entity, EventEmitter, FontWeight,
@@ -11,22 +12,23 @@ use gpui_kit::{
         button::{Button, ButtonVariants as _},
         input::{Input, InputEvent, InputState},
     },
-    div, px, rgb, transparent_black,
+    div, px, rgb, transparent_black, uniform_list,
 };
 
 use crate::file_icons::classify_file;
 use crate::icons::Icon;
 use crate::settings::{HostProfile, SettingsStore};
 use crate::sftp::{
-    RemoteEntry, SftpClient, SftpEvent, SftpRequest, join_remote_path, parent_remote_path,
+    FileEntry, SftpClient, SftpEvent, SftpRequest, join_remote_path, parent_remote_path,
 };
-use crate::sftp_view::format_size;
 use crate::terminal::TerminalSession;
 use crate::theme::Colors;
 
+const MAX_DIFF_LINES: usize = 180;
+const MAX_DIFF_BYTES: u64 = 64 * 1024;
+
 pub enum FileDrawerEvent {
     InsertPath(String),
-    OpenFullSftp(HostProfile),
     Close,
 }
 
@@ -50,20 +52,13 @@ enum Mode {
     },
 }
 
-#[derive(Clone)]
-struct FileItem {
-    name: String,
-    path: String,
-    is_dir: bool,
-    is_parent: bool,
-    size: u64,
-}
-
 #[derive(Clone, Debug)]
 struct GitChangeItem {
     status: String,
     path: String,
 }
+
+type GitStatus = (Option<String>, Vec<GitChangeItem>);
 
 pub struct FileDrawer {
     store: Entity<SettingsStore>,
@@ -73,9 +68,8 @@ pub struct FileDrawer {
     client: Option<SftpClient>,
     sftp_events: Option<Task<()>>,
     connected: bool,
-    local_entries: Vec<FileItem>,
+    entries: Vec<FileEntry>,
     local_scan_seq: u64,
-    remote_entries: Vec<RemoteEntry>,
     selected_path: Option<String>,
     mkdir_input: Entity<InputState>,
     mkdir_open: bool,
@@ -119,9 +113,8 @@ impl FileDrawer {
             client: None,
             sftp_events: None,
             connected: true,
-            local_entries: Vec::new(),
+            entries: Vec::new(),
             local_scan_seq: 0,
-            remote_entries: Vec::new(),
             selected_path: None,
             mkdir_input,
             mkdir_open: false,
@@ -149,16 +142,12 @@ impl FileDrawer {
         self.local_scan_seq = self.local_scan_seq.wrapping_add(1);
         let seq = self.local_scan_seq;
         let dir = root.clone();
-        let bg = cx.background_executor().spawn(async move {
-            let mut items = Vec::new();
-            collect_local_dir(&dir, &mut items);
-            items
-        });
+        let bg = cx.background_executor().spawn(async move { collect_local_dir(&dir) });
         cx.spawn(async move |view, cx| {
             let items = bg.await;
             let _ = view.update(cx, |this, cx| {
                 if this.local_scan_seq == seq {
-                    this.local_entries = items;
+                    this.entries = items;
                     cx.notify();
                 }
             });
@@ -177,9 +166,7 @@ impl FileDrawer {
         self.ssh_session = ssh_session;
         match (host, &mut self.mode) {
             (Some(target), Mode::Remote { host: current, root })
-                if current.address == target.address
-                    && current.port == target.port
-                    && current.username == target.username =>
+                if current == target =>
             {
                 if let Some(dir) = cwd.filter(|d| !d.is_empty() && *d != root.as_str()) {
                     *root = dir.to_owned();
@@ -213,13 +200,19 @@ impl FileDrawer {
         }
 
         self.shutdown_sftp();
-        self.remote_entries.clear();
+        self.local_scan_seq = self.local_scan_seq.wrapping_add(1);
+        self.entries.clear();
         self.selected_path = None;
         self.mkdir_open = false;
+        self.git_seq = self.git_seq.wrapping_add(1);
         self.git_branch = None;
         self.git_changes.clear();
+        self.git_loading = false;
+        self.git_error = None;
+        self.diff_seq = self.diff_seq.wrapping_add(1);
         self.selected_diff_file = None;
         self.diff_content.clear();
+        self.diff_loading = false;
 
         if let Some(host) = host {
             let initial_root = cwd
@@ -345,14 +338,14 @@ impl FileDrawer {
                 if let Mode::Remote { root, .. } = &mut self.mode {
                     *root = path;
                 }
-                self.remote_entries = entries;
+                self.entries = entries;
             }
             SftpEvent::Listed { path, entries } => {
                 self.selected_path = None;
                 if let Mode::Remote { root, .. } = &mut self.mode {
                     *root = path;
                 }
-                self.remote_entries = entries;
+                self.entries = entries;
             }
             SftpEvent::Status(msg) => {
                 crate::notify::success(msg, window, cx);
@@ -413,13 +406,14 @@ impl FileDrawer {
         self.git_loading = true;
         self.git_error = None;
 
-        match &self.mode {
+        let background = cx.background_executor();
+        let status = match &self.mode {
             Mode::Local { root } => {
                 let dir = root.clone();
-                let bg = cx.background_executor().spawn(async move {
+                background.spawn(async move {
                     let output = Command::new("git")
                         .arg("-C")
-                        .arg(&dir)
+                        .arg(dir)
                         .args(["status", "--porcelain=v1", "-b"])
                         .output()
                         .map_err(|e| format!("Failed to run git: {e}"))?;
@@ -431,18 +425,8 @@ impl FileDrawer {
                             stderr
                         });
                     }
-                    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-                });
-                cx.spawn(async move |view, cx| {
-                    let result = bg.await;
-                    let _ = view.update(cx, |this, cx| {
-                        if this.git_seq != seq {
-                            return;
-                        }
-                        this.apply_git_status_result(result, cx);
-                    });
+                    parse_git_status(&String::from_utf8_lossy(&output.stdout))
                 })
-                .detach();
             }
             Mode::Remote { root, .. } => {
                 let Some(session) = &self.ssh_session else {
@@ -461,41 +445,39 @@ impl FileDrawer {
                     cx.notify();
                     return;
                 };
-                cx.spawn(async move |view, cx| {
-                    let result = rx
-                        .await
-                        .unwrap_or_else(|_| Err("SSH session closed.".to_owned()));
-                    let _ = view.update(cx, |this, cx| {
-                        if this.git_seq != seq {
-                            return;
-                        }
-                        this.apply_git_status_result(result, cx);
-                    });
+                background.spawn(async move {
+                    let stdout = rx.await.map_err(|_| "SSH session closed.".to_owned())??;
+                    parse_git_status(&stdout)
                 })
-                .detach();
             }
-        }
+        };
+        cx.spawn(async move |view, cx| {
+            let result = status.await;
+            let _ = view.update(cx, |this, cx| {
+                if this.git_seq == seq {
+                    this.apply_git_status_result(result, cx);
+                }
+            });
+        })
+        .detach();
         cx.notify();
     }
 
-    fn apply_git_status_result(&mut self, result: Result<String, String>, cx: &mut Context<Self>) {
+    fn apply_git_status_result(
+        &mut self,
+        result: Result<GitStatus, String>,
+        cx: &mut Context<Self>,
+    ) {
         self.git_loading = false;
         match result {
-            Ok(stdout) => {
-                if stdout.contains("fatal: not a git repository") {
-                    self.git_branch = None;
-                    self.git_changes.clear();
-                    self.git_error = Some("Not a Git repository.".to_owned());
-                } else {
-                    let (branch, items) = parse_git_porcelain(&stdout);
-                    self.git_branch = branch;
-                    self.git_changes = items;
-                    self.git_error = None;
-                    if let Some(first) = self.git_changes.first().cloned()
-                        && self.selected_diff_file.is_none()
-                    {
-                        self.load_file_diff(first.path, first.status == "??", cx);
-                    }
+            Ok((branch, items)) => {
+                self.git_branch = branch;
+                self.git_changes = items;
+                self.git_error = None;
+                if self.selected_diff_file.is_none()
+                    && let Some(first) = self.git_changes.first()
+                {
+                    self.load_file_diff(first.path.clone(), first.status == "??", cx);
                 }
             }
             Err(err) => {
@@ -519,32 +501,21 @@ impl FileDrawer {
                 let dir = root.clone();
                 let bg = cx.background_executor().spawn(async move {
                     if is_untracked {
-                        let full = dir.join(&rel_path);
-                        let raw = fs::read_to_string(&full)
-                            .unwrap_or_else(|_| "(binary or unreadable file)".to_owned());
-                        let formatted = raw
-                            .lines()
-                            .take(200)
-                            .map(|l| format!("+{l}"))
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        return Ok(formatted);
+                        return Ok(read_untracked_preview(&dir.join(&rel_path)));
                     }
-                    let output = Command::new("git")
-                        .arg("-C")
-                        .arg(&dir)
-                        .args(["diff", "HEAD", "--", &rel_path])
-                        .output()
-                        .map_err(|e| e.to_string())?;
-                    let text = String::from_utf8_lossy(&output.stdout).into_owned();
-                    if text.trim().is_empty() {
-                        let unstaged = Command::new("git")
+                    let diff = |args: &[&str]| {
+                        let mut command = Command::new("git");
+                        command
                             .arg("-C")
                             .arg(&dir)
-                            .args(["diff", "--", &rel_path])
-                            .output()
-                            .map_err(|e| e.to_string())?;
-                        Ok(String::from_utf8_lossy(&unstaged.stdout).into_owned())
+                            .args(args)
+                            .arg("--")
+                            .arg(&rel_path);
+                        read_git_diff_preview(command).map_err(|error| error.to_string())
+                    };
+                    let text = diff(&["diff", "HEAD"])?;
+                    if text.trim().is_empty() {
+                        diff(&["diff"])
                     } else {
                         Ok(text)
                     }
@@ -569,7 +540,7 @@ impl FileDrawer {
                 };
                 let cmd = if is_untracked {
                     format!(
-                        "head -n 200 -- {} 2>&1 | sed 's/^/+/'",
+                        "head -c {MAX_DIFF_BYTES} -- {} 2>&1 | sed 's/^/+/'",
                         shell_words::quote(&join_remote_path(root, &rel_path))
                     )
                 } else {
@@ -579,6 +550,7 @@ impl FileDrawer {
                         shell_words::quote(&rel_path)
                     )
                 };
+                let cmd = format!("{cmd} | head -c {MAX_DIFF_BYTES} | head -n {MAX_DIFF_LINES}");
                 let Some(rx) = session.read(cx).exec_remote_command(cmd) else {
                     self.diff_loading = false;
                     return;
@@ -660,88 +632,269 @@ impl FileDrawer {
         if !self.connected {
             return;
         }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
         let remote_dir = root.clone();
         let language = self.store.read(cx).current.language;
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: true,
-            prompt: Some(language.text("Upload files to server", "选择要上传的文件").into()),
+            prompt: Some(
+                language
+                    .text("Upload files to server", "选择要上传的文件")
+                    .into(),
+            ),
         });
-        cx.spawn(async move |view, cx| {
+        cx.spawn(async move |_, _| {
             if let Ok(Ok(Some(paths))) = receiver.await {
-                let _ = view.update(cx, |this, _| {
-                    if let Some(client) = &this.client {
-                        for local in paths {
-                            let name = local
-                                .file_name()
-                                .unwrap_or_default()
-                                .to_string_lossy()
-                                .into_owned();
-                            let remote = join_remote_path(&remote_dir, &name);
-                            client.send(SftpRequest::Upload { local, remote });
-                        }
-                    }
-                });
+                for local in paths {
+                    let name = local.file_name().unwrap_or_default().to_string_lossy();
+                    let remote = join_remote_path(&remote_dir, &name);
+                    client.send(SftpRequest::Upload { local, remote });
+                }
             }
         })
         .detach();
     }
 
     fn download_remote_file(&mut self, remote: String, name: String, cx: &mut Context<Self>) {
-        let default_dir = dirs::download_dir()
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let configured = crate::ssh::expand_tilde(&self.store.read(cx).current.sftp_download_dir);
+        let default_dir = Some(configured)
+            .filter(|dir| dir.is_dir())
+            .or_else(dirs::download_dir)
             .or_else(dirs::home_dir)
             .unwrap_or_else(|| PathBuf::from("."));
         let receiver = cx.prompt_for_new_path(&default_dir, Some(&name));
-        cx.spawn(async move |view, cx| {
+        cx.spawn(async move |_, _| {
             if let Ok(Ok(Some(local))) = receiver.await {
-                let _ = view.update(cx, |this, _| {
-                    if let Some(client) = &this.client {
-                        client.send(SftpRequest::Download { remote, local });
-                    }
-                });
+                client.send(SftpRequest::Download { remote, local });
             }
         })
         .detach();
     }
 
-    fn visible_items(&self) -> Vec<FileItem> {
-        let mut items = Vec::new();
-        match &self.mode {
-            Mode::Local { root } => {
-                if let Some(parent) = root.parent() {
-                    items.push(FileItem {
-                        name: "..".into(),
-                        path: parent.to_string_lossy().into_owned(),
-                        is_dir: true,
-                        is_parent: true,
-                        size: 0,
-                    });
+    pub fn show_files(&mut self, cx: &mut Context<Self>) {
+        self.tab = DrawerTab::Files;
+        cx.notify();
+    }
+
+    fn file_row(
+        &self,
+        ix: usize,
+        item: &FileEntry,
+        is_parent: bool,
+        colors: Colors,
+        mono_font: &str,
+        cx: &Context<Self>,
+    ) -> gpui_kit::Div {
+        let is_remote = matches!(self.mode, Mode::Remote { .. });
+        let icon = classify_file(&item.name, item.is_dir, false);
+        let path = item.path.clone();
+        let is_dir = item.is_dir;
+        let is_selected = self.selected_path.as_deref() == Some(item.path.as_str());
+        let display_name = if is_dir && !is_parent {
+            format!("{}/", item.name)
+        } else {
+            item.name.clone()
+        };
+        let size_label = if is_parent {
+            String::new()
+        } else if is_dir {
+            "dir".to_owned()
+        } else {
+            format_size(item.size)
+        };
+        let row_group = format!("drawer-file-row-{ix}");
+        let mono = mono_font.to_owned();
+
+        div()
+            .group(row_group.clone())
+            .flex_shrink_0()
+            .h(px(28.))
+            .px(px(8.))
+            .rounded(px(6.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .bg(if is_selected {
+                colors.accent_soft()
+            } else {
+                transparent_black().into()
+            })
+            .hover(move |s| {
+                if is_selected {
+                    s.bg(colors.accent_soft())
+                } else {
+                    s.bg(colors.surface_hover_glass())
                 }
-                items.extend(self.local_entries.iter().cloned());
-            }
-            Mode::Remote { root, .. } => {
-                if root != "/" {
-                    items.push(FileItem {
-                        name: "..".into(),
-                        path: parent_remote_path(root),
-                        is_dir: true,
-                        is_parent: true,
-                        size: 0,
-                    });
-                }
-                for entry in &self.remote_entries {
-                    items.push(FileItem {
-                        name: entry.name.clone(),
-                        path: entry.path.clone(),
-                        is_dir: entry.is_dir,
-                        is_parent: false,
-                        size: entry.size,
-                    });
-                }
-            }
-        }
-        items
+            })
+            .child(
+                div()
+                    .id(("file-row", ix))
+                    .flex()
+                    .items_center()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .gap(px(8.))
+                    .cursor_pointer()
+                    .child(icon.render(px(15.)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.))
+                            .text_color(rgb(if is_parent {
+                                colors.secondary
+                            } else {
+                                colors.foreground
+                            }))
+                            .child(display_name),
+                    )
+                    .children((!size_label.is_empty()).then(|| {
+                        div()
+                            .flex_shrink_0()
+                            .font_family(mono)
+                            .text_size(px(10.5))
+                            .text_color(rgb(colors.muted))
+                            .child(size_label)
+                    }))
+                    .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                        this.selected_path = Some(path.clone());
+                        if is_dir && event.click_count() >= 2 {
+                            if is_parent {
+                                this.go_up(cx);
+                            } else {
+                                this.enter_dir(path.clone(), cx);
+                            }
+                        } else {
+                            if !is_dir {
+                                cx.emit(FileDrawerEvent::InsertPath(path.clone()));
+                            }
+                            cx.notify();
+                        }
+                    })),
+            )
+            .children((!is_dir && is_remote).then(|| {
+                let dl_path = item.path.clone();
+                let dl_name = item.name.clone();
+                div()
+                    .id(("file-dl", ix))
+                    .size(px(20.))
+                    .rounded(px(4.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .opacity(if is_selected { 0.9 } else { 0.0 })
+                    .group_hover(row_group.clone(), |s| s.opacity(1.0))
+                    .hover(|s| s.bg(colors.accent_soft()))
+                    .child(Icon::Import.render(px(12.), colors.accent))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.download_remote_file(dl_path.clone(), dl_name.clone(), cx)
+                    }))
+            }))
+            .children((is_remote && !is_parent).then(|| {
+                let remove_path = item.path.clone();
+                div()
+                    .id(("file-remove", ix))
+                    .size(px(20.))
+                    .rounded(px(4.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .opacity(if is_selected { 0.75 } else { 0.0 })
+                    .group_hover(row_group, |s| s.opacity(1.0))
+                    .hover(|s| s.bg(colors.danger_soft()))
+                    .child(Icon::Trash.render(px(12.), colors.danger))
+                    .on_click(cx.listener(move |this, _, _, _| {
+                        if let Some(client) = &this.client {
+                            client.send(SftpRequest::Remove {
+                                path: remove_path.clone(),
+                                is_dir,
+                            });
+                        }
+                    }))
+            }))
+    }
+
+    fn git_change_row(
+        &self,
+        ix: usize,
+        colors: Colors,
+        language: crate::settings::Language,
+        mono_font: &str,
+        cx: &Context<Self>,
+    ) -> gpui_kit::Stateful<gpui_kit::Div> {
+        let item = &self.git_changes[ix];
+        let is_selected = self.selected_diff_file.as_deref() == Some(item.path.as_str());
+        let status_color = match item.status.trim() {
+            "??" | "A" => colors.success,
+            "D" => colors.danger,
+            _ => colors.warning(),
+        };
+        let click_path = item.path.clone();
+        let untracked = item.status == "??";
+        let insert_path = item.path.clone();
+        let mono = mono_font.to_owned();
+        div()
+            .id(("git-change-row", ix))
+            .flex_shrink_0()
+            .h(px(26.))
+            .px(px(7.))
+            .rounded(px(5.))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .bg(if is_selected {
+                colors.accent_soft()
+            } else {
+                transparent_black().into()
+            })
+            .hover(|s| s.bg(colors.surface_hover_glass()))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.load_file_diff(click_path.clone(), untracked, cx);
+            }))
+            .child(
+                div()
+                    .w(px(18.))
+                    .flex_shrink_0()
+                    .font_family(mono)
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(status_color))
+                    .child(item.status.clone()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(11.5))
+                    .text_color(rgb(colors.foreground))
+                    .child(item.path.clone()),
+            )
+            .child(
+                Button::new(("git-insert-path", ix))
+                    .ghost()
+                    .xsmall()
+                    .icon(Icon::Terminal)
+                    .tooltip(language.text("Insert path", "插入路径到终端"))
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.stop_propagation();
+                        cx.emit(FileDrawerEvent::InsertPath(insert_path.clone()));
+                    })),
+            )
     }
 
     fn render_changes_body(
@@ -757,11 +910,11 @@ impl FileDrawer {
             .unwrap_or(language.text("Git Changes", "Git 变更"))
             .to_owned();
         let selected_file = self.selected_diff_file.clone();
-        let changes = self.git_changes.clone();
+        let change_count = self.git_changes.len();
         let diff_lines: Vec<String> = self
             .diff_content
             .lines()
-            .take(180)
+            .take(MAX_DIFF_LINES)
             .map(str::to_owned)
             .collect();
 
@@ -797,7 +950,7 @@ impl FileDrawer {
                             .text_color(rgb(colors.muted))
                             .child(format!(
                                 "{} {}",
-                                changes.len(),
+                                change_count,
                                 language.text("changed", "项变更")
                             )),
                     ),
@@ -811,7 +964,7 @@ impl FileDrawer {
                     .text_color(rgb(colors.muted))
                     .child(err.clone())
             }))
-            .children((self.git_error.is_none() && !self.git_loading && changes.is_empty()).then(
+            .children((self.git_error.is_none() && !self.git_loading && change_count == 0).then(
                 || {
                     div()
                         .py(px(20.))
@@ -821,76 +974,23 @@ impl FileDrawer {
                         .child(language.text("Working tree clean", "工作区干净，暂无变更"))
                 },
             ))
-            .children((!changes.is_empty()).then(|| {
-                div()
-                    .id("git-changes-list")
-                    .flex_shrink_0()
-                    .max_h(px(190.))
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .children(changes.into_iter().enumerate().map(|(ix, item)| {
-                        let is_selected = selected_file.as_deref() == Some(item.path.as_str());
-                        let status_color = match item.status.trim() {
-                            "??" | "A" => colors.success,
-                            "D" => colors.danger,
-                            _ => colors.warning(),
-                        };
-                        let click_path = item.path.clone();
-                        let untracked = item.status == "??";
-                        let insert_path = item.path.clone();
-                        let mono = mono_font.clone();
-                        div()
-                            .id(("git-change-row", ix))
-                            .flex_shrink_0()
-                            .h(px(26.))
-                            .px(px(7.))
-                            .rounded(px(5.))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .bg(if is_selected {
-                                colors.accent_soft()
-                            } else {
-                                transparent_black().into()
+            .children((change_count > 0).then(|| {
+                let mono = mono_font.clone();
+                uniform_list(
+                    "git-changes-list",
+                    change_count,
+                    cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                        range
+                            .map(|ix| {
+                                div().h(px(28.)).child(
+                                    this.git_change_row(ix, colors, language, &mono, cx)
+                                )
                             })
-                            .hover(|s| s.bg(colors.surface_hover_glass()))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.load_file_diff(click_path.clone(), untracked, cx);
-                            }))
-                            .child(
-                                div()
-                                    .w(px(18.))
-                                    .flex_shrink_0()
-                                    .font_family(mono)
-                                    .text_size(px(10.5))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(status_color))
-                                    .child(item.status),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(11.5))
-                                    .text_color(rgb(colors.foreground))
-                                    .child(item.path),
-                            )
-                            .child(
-                                Button::new(("git-insert-path", ix))
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(Icon::Terminal)
-                                    .tooltip(language.text("Insert path", "插入路径到终端"))
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        cx.stop_propagation();
-                                        cx.emit(FileDrawerEvent::InsertPath(insert_path.clone()));
-                                    })),
-                            )
-                    }))
+                            .collect()
+                    }),
+                )
+                .h(px((change_count as f32 * 28. - 2.).min(190.)))
+                .flex_shrink_0()
             }))
             .children(selected_file.map(|file| {
                 let mono = mono_font.clone();
@@ -1019,16 +1119,10 @@ impl Render for FileDrawer {
             Mode::Local { root } => root.display().to_string(),
             Mode::Remote { root, .. } => root.clone(),
         };
-        let remote_host = match &self.mode {
-            Mode::Remote { host, .. } => Some(host.clone()),
-            Mode::Local { .. } => None,
-        };
         let drawer_title = match &self.mode {
             Mode::Remote { host, .. } => format!("{} · {}", language.text("Files", "文件"), host.name),
             Mode::Local { .. } => language.text("Files", "文件").to_owned(),
         };
-        let items = self.visible_items();
-        let selected_path = self.selected_path.clone();
 
         let header = div()
             .h(px(38.))
@@ -1079,19 +1173,6 @@ impl Render for FileDrawer {
                             .icon(Icon::Refresh)
                             .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
                     )
-                    .children(remote_host.map(|host| {
-                        Button::new("drawer-open-sftp")
-                            .ghost()
-                            .xsmall()
-                            .tooltip(language.text(
-                                "Open dual-pane SFTP",
-                                "升级为双栏全屏 SFTP",
-                            ))
-                            .icon(Icon::Expand)
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                cx.emit(FileDrawerEvent::OpenFullSftp(host.clone()))
-                            }))
-                    }))
                     .child(
                         Button::new("drawer-files-close")
                             .ghost()
@@ -1163,132 +1244,36 @@ impl Render for FileDrawer {
             self.render_changes_body(colors, language, mono_font.clone(), cx)
                 .into_any_element()
         } else {
-            let file_list = div()
-                .id("file-drawer-list")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .children(items.into_iter().enumerate().map(|(ix, item)| {
-                    let icon = classify_file(&item.name, item.is_dir, false);
-                    let path = item.path.clone();
-                    let dl_path = item.path.clone();
-                    let dl_name = item.name.clone();
-                    let insert_path = item.path.clone();
-                    let is_dir = item.is_dir;
-                    let is_parent = item.is_parent;
-                    let is_selected = selected_path.as_deref() == Some(item.path.as_str());
-                    let display_name = if is_dir && !is_parent {
-                        format!("{}/", item.name)
-                    } else {
-                        item.name.clone()
-                    };
-                    let size_label = if is_parent {
-                        String::new()
-                    } else if is_dir {
-                        "dir".to_owned()
-                    } else {
-                        format_size(item.size)
-                    };
-                    let row_group = format!("drawer-file-row-{ix}");
-                    let mono = mono_font.clone();
-
-                    div()
-                        .group(row_group.clone())
-                        .flex_shrink_0()
-                        .h(px(28.))
-                        .px(px(8.))
-                        .rounded(px(6.))
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .bg(if is_selected {
-                            colors.accent_soft()
-                        } else {
-                            transparent_black().into()
+            let parent = match &self.mode {
+                Mode::Local { root } => root.parent().map(|p| p.to_string_lossy().into_owned()),
+                Mode::Remote { root, .. } => (root != "/").then(|| parent_remote_path(root)),
+            }
+            .map(|path| FileEntry {
+                name: "..".into(),
+                path,
+                is_dir: true,
+                size: 0,
+            });
+            let parent_count = usize::from(parent.is_some());
+            let list_font = mono_font.clone();
+            let file_list = uniform_list(
+                "file-drawer-list",
+                self.entries.len() + parent_count,
+                cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                    range
+                        .map(|ix| {
+                            let (item, is_parent) = match (&parent, ix) {
+                                (Some(parent), 0) => (parent, true),
+                                _ => (&this.entries[ix - parent_count], false),
+                            };
+                            let row = this.file_row(ix, item, is_parent, colors, &list_font, cx);
+                            div().h(px(30.)).child(row)
                         })
-                        .hover(move |s| {
-                            if is_selected {
-                                s.bg(colors.accent_soft())
-                            } else {
-                                s.bg(colors.surface_hover_glass())
-                            }
-                        })
-                        .child(
-                            div()
-                                .id(("file-row", ix))
-                                .flex()
-                                .items_center()
-                                .flex_1()
-                                .min_w_0()
-                                .h_full()
-                                .gap(px(8.))
-                                .cursor_pointer()
-                                .child(icon.render(px(15.)))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(px(12.))
-                                        .text_color(rgb(if is_parent {
-                                            colors.secondary
-                                        } else {
-                                            colors.foreground
-                                        }))
-                                        .child(display_name),
-                                )
-                                .children((!size_label.is_empty()).then(|| {
-                                    div()
-                                        .flex_shrink_0()
-                                        .font_family(mono)
-                                        .text_size(px(10.5))
-                                        .text_color(rgb(colors.muted))
-                                        .child(size_label)
-                                }))
-                                .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                                    if is_parent {
-                                        this.selected_path = Some(path.clone());
-                                        if event.click_count() >= 2 {
-                                            this.go_up(cx);
-                                        } else {
-                                            cx.notify();
-                                        }
-                                    } else if is_dir {
-                                        this.selected_path = Some(path.clone());
-                                        if event.click_count() >= 2 {
-                                            this.enter_dir(path.clone(), cx);
-                                        } else {
-                                            cx.notify();
-                                        }
-                                    } else {
-                                        this.selected_path = Some(path.clone());
-                                        cx.emit(FileDrawerEvent::InsertPath(insert_path.clone()));
-                                        cx.notify();
-                                    }
-                                })),
-                        )
-                        .children((!is_dir && is_remote).then(|| {
-                            div()
-                                .id(("file-dl", ix))
-                                .size(px(20.))
-                                .rounded(px(4.))
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .opacity(if is_selected { 0.9 } else { 0.0 })
-                                .group_hover(row_group, |s| s.opacity(1.0))
-                                .hover(|s| s.bg(colors.accent_soft()))
-                                .child(Icon::Import.render(px(12.), colors.accent))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.download_remote_file(dl_path.clone(), dl_name.clone(), cx)
-                                }))
-                        }))
-                }));
+                        .collect()
+                }),
+            )
+            .flex_1()
+            .min_h_0();
 
             let drop_zone = (is_remote && self.connected).then(|| {
                 div()
@@ -1395,7 +1380,62 @@ impl Render for FileDrawer {
     }
 }
 
-fn parse_git_porcelain(output: &str) -> (Option<String>, Vec<GitChangeItem>) {
+fn read_preview(source: impl Read) -> io::Result<(Vec<u8>, bool)> {
+    let mut reader = BufReader::new(source.take(MAX_DIFF_BYTES));
+    let mut preview = Vec::new();
+    for _ in 0..MAX_DIFF_LINES {
+        if reader.read_until(b'\n', &mut preview)? == 0 {
+            return Ok((preview, reader.get_ref().limit() == 0));
+        }
+    }
+    Ok((preview, true))
+}
+
+fn read_untracked_preview(path: &Path) -> String {
+    let result = fs::File::open(path).and_then(read_preview);
+    if let Ok((bytes, clipped)) = result {
+        let text = match std::str::from_utf8(&bytes) {
+            Ok(text) => Some(text),
+            // The byte limit can land inside a multibyte character.
+            Err(error) if clipped && error.error_len().is_none() => {
+                std::str::from_utf8(&bytes[..error.valid_up_to()]).ok()
+            }
+            Err(_) => None,
+        };
+        if let Some(text) = text {
+            return text
+                .lines()
+                .map(|line| format!("+{line}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+    }
+    "+(binary or unreadable file)".into()
+}
+
+fn read_git_diff_preview(mut command: Command) -> io::Result<String> {
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let preview = read_preview(child.stdout.take().expect("Git stdout is piped"));
+    if !matches!(&preview, Ok((_, false))) {
+        let _ = child.kill();
+    }
+    child.wait()?;
+    let (bytes, _) = preview?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn parse_git_status(output: &str) -> Result<GitStatus, String> {
+    if output.contains("fatal: not a git repository") {
+        Err("Not a Git repository.".into())
+    } else {
+        Ok(parse_git_porcelain(output))
+    }
+}
+
+fn parse_git_porcelain(output: &str) -> GitStatus {
     let mut branch = None;
     let mut items = Vec::new();
     for line in output.lines() {
@@ -1406,7 +1446,7 @@ fn parse_git_porcelain(output: &str) -> (Option<String>, Vec<GitChangeItem>) {
             }
             continue;
         }
-        if line.len() < 4 {
+        if line.len() < 4 || !line.is_char_boundary(2) || !line.is_char_boundary(3) {
             continue;
         }
         let status = line[..2].trim().to_owned();
@@ -1427,37 +1467,74 @@ fn parse_git_porcelain(output: &str) -> (Option<String>, Vec<GitChangeItem>) {
     (branch, items)
 }
 
-fn collect_local_dir(dir: &Path, out: &mut Vec<FileItem>) {
+fn collect_local_dir(dir: &Path) -> Vec<FileEntry> {
     let Ok(read_dir) = fs::read_dir(dir) else {
-        return;
+        return Vec::new();
     };
-    let mut items: Vec<(String, PathBuf, bool, u64)> = read_dir
-        .filter_map(|r| r.ok())
-        .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
+    let mut entries: Vec<_> = read_dir
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
             if name.starts_with('.') {
                 return None;
             }
-            let meta = e.metadata().ok()?;
-            Some((name, e.path(), meta.is_dir(), meta.len()))
+            let meta = entry.metadata().ok()?;
+            Some(FileEntry {
+                name,
+                path: entry.path().to_string_lossy().into_owned(),
+                is_dir: meta.is_dir(),
+                size: meta.len(),
+            })
         })
         .collect();
-    items.sort_by_cached_key(|a| (!a.2, a.0.to_lowercase()));
+    FileEntry::sort(&mut entries);
+    entries
+}
 
-    for (name, path, is_dir, size) in items {
-        out.push(FileItem {
-            name,
-            path: path.to_string_lossy().into_owned(),
-            is_dir,
-            is_parent: false,
-            size,
-        });
+fn format_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else if bytes < 1024 * 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{:.1} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::parse_git_porcelain;
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn diff_preview_stops_at_the_line_or_byte_limit() {
+        let many_lines = b"x\n".repeat(MAX_DIFF_LINES + 20);
+        let (bytes, clipped) = read_preview(Cursor::new(many_lines)).unwrap();
+        assert!(clipped);
+        assert_eq!(bytes, b"x\n".repeat(MAX_DIFF_LINES));
+
+        let long_line = vec![b'a'; MAX_DIFF_BYTES as usize + 20];
+        let (bytes, clipped) = read_preview(Cursor::new(long_line)).unwrap();
+        assert!(clipped);
+        assert_eq!(bytes.len(), MAX_DIFF_BYTES as usize);
+
+        let (bytes, clipped) = read_preview(Cursor::new("two\nlines")).unwrap();
+        assert!(!clipped);
+        assert_eq!(bytes, b"two\nlines");
+    }
+
+    #[test]
+    fn untracked_preview_keeps_text_when_a_character_crosses_the_byte_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("unicode.txt");
+        let prefix = "a".repeat(MAX_DIFF_BYTES as usize - 1);
+        fs::write(&file, format!("{prefix}你\n")).unwrap();
+        assert_eq!(read_untracked_preview(&file), format!("+{prefix}"));
+        fs::write(&file, [0xff]).unwrap();
+        assert_eq!(read_untracked_preview(&file), "+(binary or unreadable file)");
+    }
 
     #[test]
     fn parses_git_porcelain_branch_and_changes() {

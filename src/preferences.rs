@@ -1938,8 +1938,8 @@ impl Preferences {
                     .child(row_text(
                         language.text("Default Download Directory", "默认本地下载目录"),
                         language.text(
-                            "Target folder when downloading from SFTP drawer or dual-pane view",
-                            "在 SFTP 抽屉或双栏面板直接下载文件时的目标目录",
+                            "Default folder for downloads from the file drawer",
+                            "从文件抽屉下载文件时的默认目录",
                         ),
                         colors,
                     ))

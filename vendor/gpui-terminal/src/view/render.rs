@@ -322,6 +322,7 @@ fn hash_row(
 ) -> u64 {
     let mut hash: u64 = 0xcbf29ce484222325;
     let solid_cursor = cursor_render == CursorRender::SolidBlock;
+    let search = grid.search_highlights_for_row(row);
     for (column, cell) in grid.row_cells(row).enumerate() {
         if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
             continue;
@@ -329,7 +330,7 @@ fn hash_row(
         let inverse = cell.flags.contains(Flags::INVERSE);
         let is_solid_cursor = solid_cursor && row_cursor_col == Some(column);
         let selected = grid.is_selected(column, row);
-        let search_hl = grid.search_highlight_at(column, row);
+        let search_hl = search.at_column(column);
         let has_hyperlink = cell.hyperlink().is_some();
         let (mut foreground, mut background) = cell_colors(
             palette::resolve(cell.fg, true, colors),
@@ -391,6 +392,7 @@ fn shape_row(
     window: &Window,
 ) -> Option<Arc<ShapedLine>> {
     let solid_cursor = cursor_render == CursorRender::SolidBlock;
+    let search = grid.search_highlights_for_row(row);
     let mut text = String::new();
     let mut runs: Vec<(RunStyle, usize)> = Vec::new();
     let mut last_visible_byte = 0usize;
@@ -402,7 +404,7 @@ fn shape_row(
         let inverse = cell.flags.contains(Flags::INVERSE);
         let is_solid_cursor = solid_cursor && row_cursor_col == Some(column);
         let selected = grid.is_selected(column, row);
-        let search_hl = grid.search_highlight_at(column, row);
+        let search_hl = search.at_column(column);
         let has_hyperlink = cell.hyperlink().is_some();
         let (mut foreground, mut background) = cell_colors(
             palette::resolve(cell.fg, true, colors),

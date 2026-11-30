@@ -13,7 +13,9 @@ use gpui_kit::{
 };
 
 use crate::icons::Icon;
-use crate::settings::{HostIcon, HostProfile, HostProtocol, Language, SettingsStore, Snippet};
+use crate::settings::{
+    HostIcon, HostProfile, HostProtocol, Language, Settings, SettingsStore, Snippet,
+};
 use crate::theme::Colors;
 
 pub enum QuickConnectEvent {
@@ -35,102 +37,96 @@ enum PaletteItem {
     OpenSettings,
 }
 
-pub struct QuickConnectPalette {
-    store: Entity<SettingsStore>,
-    query: Entity<InputState>,
-    selected: usize,
-    _sub: Subscription,
+struct HostSearchEntry {
+    index: usize,
+    name: String,
+    endpoint: String,
+    group: String,
+    tags: Vec<String>,
 }
 
-impl EventEmitter<QuickConnectEvent> for QuickConnectPalette {}
+struct PaletteSearch {
+    revision: u64,
+    hosts: Vec<HostSearchEntry>,
+    snippets: Vec<[String; 3]>,
+    last_query: Option<String>,
+    results: Vec<PaletteItem>,
+}
 
-impl QuickConnectPalette {
-    pub fn new(store: Entity<SettingsStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let language = store.read(cx).current.language;
-        let query = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(language.text(
-                "Search hosts, user@host:port, or commands…",
-                "搜索主机、输入 user@host:port 直连，或执行命令…",
-            ))
+impl PaletteSearch {
+    fn new(revision: u64, saved: &Settings) -> Self {
+        let mut hosts: Vec<_> = saved
+            .hosts
+            .iter()
+            .enumerate()
+            .map(|(index, host)| HostSearchEntry {
+                index,
+                name: host.name.to_lowercase(),
+                endpoint: host.endpoint().to_lowercase(),
+                group: host.group.to_lowercase(),
+                tags: host.tags.iter().map(|tag| tag.to_lowercase()).collect(),
+            })
+            .collect();
+        hosts.sort_by(|a, b| {
+            saved.hosts[b.index]
+                .last_connected
+                .cmp(&saved.hosts[a.index].last_connected)
+                .then_with(|| a.name.cmp(&b.name))
         });
-        let sub = cx.subscribe(&query, |this, _, event, cx| match event {
-            InputEvent::Change => {
-                this.selected = 0;
-                cx.notify();
-            }
-            InputEvent::PressEnter { .. } => {
-                this.activate_selected(cx);
-            }
-            _ => {}
-        });
+        let snippets = saved
+            .snippets
+            .iter()
+            .map(|snippet| {
+                [
+                    snippet.name.to_lowercase(),
+                    snippet.command.to_lowercase(),
+                    snippet.group.to_lowercase(),
+                ]
+            })
+            .collect();
         Self {
-            store,
-            query,
-            selected: 0,
-            _sub: sub,
+            revision,
+            hosts,
+            snippets,
+            last_query: None,
+            results: Vec::new(),
         }
     }
 
-    pub fn focus_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.selected = 0;
-        self.query.update(cx, |input, cx| {
-            input.set_value("", window, cx);
-            input.focus(window, cx);
-        });
-        cx.notify();
-    }
-
-    fn items(&self, cx: &App) -> Vec<PaletteItem> {
-        let raw = self.query.read(cx).value().trim().to_owned();
+    fn items(&mut self, raw: &str, saved: &Settings) -> &[PaletteItem] {
+        if self.last_query.as_deref() == Some(raw) {
+            return &self.results;
+        }
+        self.last_query = Some(raw.to_owned());
         let needle = raw.to_lowercase();
-        let hosts = &self.store.read(cx).current.hosts;
+        let terms: Vec<_> = needle.split_whitespace().collect();
         let mut items = Vec::new();
-
-        let mut matching_hosts: Vec<_> = hosts
-            .iter()
-            .filter(|host| {
-                if needle.is_empty() {
-                    return true;
-                }
-                let name = host.name.to_lowercase();
-                let endpoint = host.endpoint().to_lowercase();
-                let group = host.group.to_lowercase();
-                needle.split_whitespace().all(|term| {
-                    name.contains(term)
-                        || endpoint.contains(term)
-                        || group.contains(term)
-                        || host.tags.iter().any(|t| t.to_lowercase().contains(term))
+        items.extend(
+            self.hosts
+                .iter()
+                .filter(|host| {
+                    terms.iter().all(|&term| {
+                        host.name.contains(term)
+                            || host.endpoint.contains(term)
+                            || host.group.contains(term)
+                            || host.tags.iter().any(|tag| tag.contains(term))
+                    })
                 })
-            })
-            .cloned()
-            .collect();
-        matching_hosts.sort_by(|a, b| {
-            b.last_connected
-                .cmp(&a.last_connected)
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-        });
+                .take(8)
+                .map(|host| PaletteItem::SavedHost(saved.hosts[host.index].clone())),
+        );
+        items.extend(
+            self.snippets
+                .iter()
+                .zip(&saved.snippets)
+                .filter(|(text, _)| {
+                    needle.is_empty() || text.iter().any(|field| field.contains(&needle))
+                })
+                .take(5)
+                .map(|(_, snippet)| PaletteItem::Snippet(snippet.clone())),
+        );
 
-        for host in matching_hosts.into_iter().take(8) {
-            items.push(PaletteItem::SavedHost(host));
-        }
-
-        let snippets = &self.store.read(cx).current.snippets;
-        let matching_snippets: Vec<_> = snippets
-            .iter()
-            .filter(|s| {
-                needle.is_empty()
-                    || s.name.to_lowercase().contains(&needle)
-                    || s.command.to_lowercase().contains(&needle)
-                    || s.group.to_lowercase().contains(&needle)
-            })
-            .take(5)
-            .cloned()
-            .collect();
-        for snippet in matching_snippets {
-            items.push(PaletteItem::Snippet(snippet));
-        }
-
-        if let Some(direct) = parse_quick_ssh(&raw) {
+        if let Some(direct) = parse_quick_ssh(raw) {
             items.push(PaletteItem::DirectSsh(direct));
         }
 
@@ -144,12 +140,85 @@ impl QuickConnectPalette {
             items.push(PaletteItem::OpenSettings);
         }
 
-        items
+        self.results = items;
+        &self.results
+    }
+}
+
+pub struct QuickConnectPalette {
+    store: Entity<SettingsStore>,
+    query: Entity<InputState>,
+    selected: usize,
+    search: Option<PaletteSearch>,
+    _input_events: Subscription,
+    _settings_updates: Subscription,
+}
+
+impl EventEmitter<QuickConnectEvent> for QuickConnectPalette {}
+
+impl QuickConnectPalette {
+    pub fn new(store: Entity<SettingsStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let language = store.read(cx).current.language;
+        let query = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(language.text(
+                "Search hosts, user@host:port, or commands…",
+                "搜索主机、输入 user@host:port 直连，或执行命令…",
+            ))
+        });
+        let input_events = cx.subscribe(&query, |this, _, event, cx| match event {
+            InputEvent::Change => {
+                this.selected = 0;
+                cx.notify();
+            }
+            InputEvent::PressEnter { .. } => {
+                this.activate_selected(cx);
+            }
+            _ => {}
+        });
+        let settings_updates = cx.observe(&store, |_, _, cx| cx.notify());
+        Self {
+            store,
+            query,
+            selected: 0,
+            search: None,
+            _input_events: input_events,
+            _settings_updates: settings_updates,
+        }
+    }
+
+    pub fn focus_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.selected = 0;
+        self.query.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn items(&mut self, cx: &App) -> &[PaletteItem] {
+        let store = self.store.read(cx);
+        let revision = store.revision();
+        if self
+            .search
+            .as_ref()
+            .is_some_and(|search| search.revision != revision)
+        {
+            self.search = None;
+        }
+        let search = self
+            .search
+            .get_or_insert_with(|| PaletteSearch::new(revision, &store.current));
+        let value = self.query.read(cx).value();
+        search.items(value.trim(), &store.current)
     }
 
     fn activate_selected(&mut self, cx: &mut Context<Self>) {
+        let selected = self.selected;
         let items = self.items(cx);
-        if let Some(item) = items.get(self.selected).cloned() {
+        if let Some(item) = items
+            .get(selected.min(items.len().saturating_sub(1)))
+            .cloned()
+        {
             self.activate_item(item, cx);
         }
     }
@@ -175,10 +244,11 @@ impl QuickConnectPalette {
             "up" => {
                 let count = self.items(cx).len();
                 if count > 0 {
-                    self.selected = if self.selected == 0 {
+                    let selected = self.selected.min(count - 1);
+                    self.selected = if selected == 0 {
                         count - 1
                     } else {
-                        self.selected - 1
+                        selected - 1
                     };
                     cx.notify();
                 }
@@ -187,7 +257,7 @@ impl QuickConnectPalette {
             "down" => {
                 let count = self.items(cx).len();
                 if count > 0 {
-                    self.selected = (self.selected + 1) % count;
+                    self.selected = (self.selected.min(count - 1) + 1) % count;
                     cx.notify();
                 }
                 cx.stop_propagation();
@@ -202,7 +272,7 @@ impl Render for QuickConnectPalette {
         let saved = &self.store.read(cx).current;
         let colors: Colors = saved.theme.colors_for(saved.opacity);
         let language: Language = saved.language;
-        let items = self.items(cx);
+        let items = self.items(cx).to_vec();
         let selected = self.selected.min(items.len().saturating_sub(1));
 
         let mut list = div()
@@ -540,6 +610,43 @@ pub fn parse_quick_ssh(raw: &str) -> Option<HostProfile> {
 #[cfg(test)]
 mod tests {
     use super::parse_quick_ssh;
+
+    #[test]
+    fn indexed_search_keeps_stable_ranking_and_matches_across_fields() {
+        use super::{PaletteItem, PaletteSearch, Settings};
+
+        let template = parse_quick_ssh("ops@host.example").unwrap();
+        let settings = Settings {
+            hosts: (1..=12)
+                .map(|id| {
+                    let mut host = template.clone();
+                    host.id = id;
+                    host.name = "Édge".into();
+                    host.group = "Production".into();
+                    host.tags = vec!["Bastion".into()];
+                    host.last_connected = (id >= 10).then_some(25);
+                    host
+                })
+                .collect(),
+            ..Settings::default()
+        };
+        let mut search = PaletteSearch::new(0, &settings);
+        let hosts = |items: &[PaletteItem]| {
+            items
+                .iter()
+                .filter_map(|item| match item {
+                    PaletteItem::SavedHost(host) => Some(host.id),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let query = "ÉDGE HOST.EXAMPLE PROD BASTION";
+        let expected = [10, 11, 12, 1, 2, 3, 4, 5];
+        assert_eq!(hosts(search.items(query, &settings)), expected);
+        assert_eq!(hosts(search.items(query, &settings)), expected);
+        assert!(hosts(search.items("production unknown", &settings)).is_empty());
+        assert_eq!(hosts(search.items("", &settings)), expected);
+    }
 
     #[test]
     fn parses_quick_ssh_targets() {

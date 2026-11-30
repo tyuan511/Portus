@@ -4,7 +4,7 @@ use std::process::Command;
 use std::sync::Arc;
 
 use gpui_kit::{
-    AppContext as _, ClipboardItem, Context, DragMoveEvent, ElementId, Entity, FocusHandle,
+    App, AppContext as _, ClipboardItem, Context, DragMoveEvent, ElementId, Entity, FocusHandle,
     FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
     ParentElement as _, Pixels, Point, Render, ScrollHandle, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window,
@@ -29,10 +29,9 @@ use crate::preferences::{
 use crate::quick_connect::{QuickConnectEvent, QuickConnectPalette};
 use crate::settings::{
     HostProfile, HostProtocol, Language, SavedHostRef, SavedPane, SavedSession, SavedTab,
-    SettingsStore, Snippet,
+    SessionWriter, SettingsStore, Snippet,
 };
-use crate::sftp_view::{SftpView, SftpViewEvent};
-use crate::ssh::{ServerTelemetry, supports_sftp};
+use crate::ssh::{ServerTelemetry, SshRoute, supports_sftp};
 use crate::sync::{SyncManager, SyncUiEvent, apply_remote_settings, compute_snapshot_hash};
 use crate::terminal::{AgentActivity, TerminalConfig, TerminalSession, TerminalSessionEvent};
 use crate::theme::{Colors, Theme};
@@ -91,22 +90,10 @@ struct TerminalPane {
     _events: Subscription,
 }
 
-enum TabKind {
-    Terminal {
-        panes: Vec<TerminalPane>,
-        active_pane: usize,
-    },
-    Sftp {
-        view: Entity<SftpView>,
-        host_name: String,
-        _updates: Subscription,
-        _events: Subscription,
-    },
-}
-
 struct Tab {
     id: u64,
-    kind: TabKind,
+    panes: Vec<TerminalPane>,
+    active_pane: usize,
 }
 
 #[derive(Clone)]
@@ -172,6 +159,7 @@ pub struct Workspace {
     dragging_tab_id: Option<u64>,
     tab_drop_target: Option<TabDropTarget>,
     settings: Entity<SettingsStore>,
+    session_writer: Option<SessionWriter>,
     hosts: Option<Entity<HostsPage>>,
     keychain: Option<Entity<KeychainPage>>,
     snippets: Option<Entity<SnippetsPage>>,
@@ -195,12 +183,14 @@ pub struct Workspace {
     docker_filter: DockerFilter,
     docker_logs: Option<DockerLogsState>,
     telemetry_open: bool,
+    monitored_terminal: Option<Entity<TerminalSession>>,
     theme: Theme,
     font_family: String,
     language: Language,
     opacity: u8,
     terminal_config: TerminalConfig,
     _settings_updates: Subscription,
+    _session_shutdown: Subscription,
     _hosts_events: Option<Subscription>,
     _snippets_events: Option<Subscription>,
     _preferences_events: Option<Subscription>,
@@ -247,20 +237,9 @@ impl Workspace {
             this.language = language;
             if this.terminal_config != next_terminal_config {
                 this.terminal_config = next_terminal_config.clone();
-                let terminals: Vec<_> = this
-                    .tabs
-                    .iter()
-                    .flat_map(|tab| match &tab.kind {
-                        TabKind::Terminal { panes, .. } => {
-                            panes.iter().map(|p| p.terminal.clone()).collect::<Vec<_>>()
-                        }
-                        TabKind::Sftp { .. } => Vec::new(),
-                    })
-                    .collect();
-                for terminal in terminals {
-                    let cfg = next_terminal_config.clone();
-                    terminal.update(cx, |terminal, cx| {
-                        terminal.set_config(cfg, cx);
+                for pane in this.tabs.iter().flat_map(|tab| &tab.panes) {
+                    pane.terminal.update(cx, |terminal, cx| {
+                        terminal.set_config(next_terminal_config.clone(), cx);
                     });
                 }
             }
@@ -613,6 +592,15 @@ impl Workspace {
             .detach();
         }
 
+        let session_writer = settings
+            .read(cx)
+            .config_dir()
+            .map(|dir| SessionWriter::start(dir.to_owned()));
+        let session_shutdown = cx.on_app_quit(|this, cx| {
+            this.finish_session(cx);
+            std::future::ready(())
+        });
+
         let mut this = Self {
             focus: cx.focus_handle(),
             in_vault: true,
@@ -625,6 +613,7 @@ impl Workspace {
             dragging_tab_id: None,
             tab_drop_target: None,
             settings,
+            session_writer,
             hosts: None,
             keychain: None,
             snippets: None,
@@ -648,12 +637,14 @@ impl Workspace {
             docker_filter: DockerFilter::All,
             docker_logs: None,
             telemetry_open: false,
+            monitored_terminal: None,
             theme,
             font_family,
             language,
             opacity,
             terminal_config,
             _settings_updates: settings_updates,
+            _session_shutdown: session_shutdown,
             _hosts_events: None,
             _snippets_events: None,
             _preferences_events: None,
@@ -670,29 +661,18 @@ impl Workspace {
         let tabs = self
             .tabs
             .iter()
-            .filter_map(|tab| match &tab.kind {
-                TabKind::Terminal { panes, active_pane } => {
-                    let saved_panes: Vec<SavedPane> = panes
-                        .iter()
-                        .map(|pane| match pane.terminal.read(cx).host_profile() {
-                            Some(host) => SavedPane::Host {
-                                host: SavedHostRef::from_host(host),
-                            },
-                            None => SavedPane::Local,
-                        })
-                        .collect();
-                    if saved_panes.is_empty() {
-                        None
-                    } else {
-                        Some(SavedTab::Terminal {
-                            panes: saved_panes,
-                            active_pane: *active_pane,
-                        })
-                    }
-                }
-                TabKind::Sftp { view, .. } => Some(SavedTab::Sftp {
-                    host: SavedHostRef::from_host(view.read(cx).host_profile()),
-                }),
+            .map(|tab| SavedTab::Terminal {
+                panes: tab
+                    .panes
+                    .iter()
+                    .map(|pane| match pane.terminal.read(cx).host_profile() {
+                        Some(host) => SavedPane::Host {
+                            host: SavedHostRef::from_host(host),
+                        },
+                        None => SavedPane::Local,
+                    })
+                    .collect(),
+                active_pane: tab.active_pane,
             })
             .collect();
         SavedSession {
@@ -703,16 +683,23 @@ impl Workspace {
     }
 
     fn save_session(&self, cx: &Context<Self>) {
-        let Some(dir) = self.settings.read(cx).config_dir().map(std::path::Path::to_path_buf)
-        else {
-            return;
-        };
-        let session = self.snapshot_session(cx);
-        let _ = session.save_to_dir(&dir);
+        if let Some(writer) = &self.session_writer {
+            writer.queue(self.snapshot_session(cx));
+        }
+    }
+
+    fn finish_session(&mut self, cx: &Context<Self>) {
+        if let Some(writer) = self.session_writer.take() {
+            writer.finish(self.snapshot_session(cx));
+        }
     }
 
     fn restore_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(dir) = self.settings.read(cx).config_dir().map(std::path::Path::to_path_buf)
+        let Some(dir) = self
+            .settings
+            .read(cx)
+            .config_dir()
+            .map(std::path::Path::to_path_buf)
         else {
             return;
         };
@@ -723,83 +710,41 @@ impl Workspace {
             return;
         }
 
-        let settings_snapshot = self.settings.read(cx).current.clone();
-        let all_hosts: Vec<HostProfile> = settings_snapshot
-            .hosts
-            .iter()
-            .map(|h| settings_snapshot.resolve_host_auth(h))
-            .collect();
         let terminal_config = self.terminal_config.clone();
 
         for tab in saved.tabs {
-            match tab {
-                SavedTab::Terminal { panes, active_pane } => {
-                    let mut restored_panes = Vec::new();
-                    for pane in panes {
-                        let terminal = match pane {
-                            SavedPane::Local => {
-                                let cfg = terminal_config.clone();
-                                let shell = settings_snapshot.shell.clone();
-                                cx.new(|cx| TerminalSession::local(cfg, &shell, cx))
-                            }
-                            SavedPane::Host { host } => {
-                                let Some(host_profile) = host.resolve(&settings_snapshot.hosts)
-                                else {
-                                    continue;
-                                };
-                                let resolved = settings_snapshot.resolve_host_auth(&host_profile);
-                                let cfg = terminal_config.clone();
-                                let hosts_for_term = all_hosts.clone();
-                                cx.new(|cx| {
-                                    TerminalSession::ssh(cfg, resolved, hosts_for_term, window, cx)
-                                })
-                            }
+            let SavedTab::Terminal { panes, active_pane } = tab else {
+                continue;
+            };
+            let mut restored_panes = Vec::new();
+            for pane in panes {
+                let terminal = match pane {
+                    SavedPane::Local => {
+                        let cfg = terminal_config.clone();
+                        let shell = self.settings.read(cx).current.shell.clone();
+                        cx.new(|cx| TerminalSession::local(cfg, &shell, cx))
+                    }
+                    SavedPane::Host { host } => {
+                        let settings = &self.settings.read(cx).current;
+                        let Some(host_profile) = host.resolve(&settings.hosts) else {
+                            continue;
                         };
-                        let pane_entry = self.make_pane(terminal, window, cx);
-                        restored_panes.push(pane_entry);
+                        let (host, route) = SshRoute::prepare(&host_profile, settings);
+                        let cfg = terminal_config.clone();
+                        cx.new(|cx| TerminalSession::ssh(cfg, host, route, window, cx))
                     }
-                    if !restored_panes.is_empty() {
-                        let id = self.alloc_tab_id();
-                        let active_pane = active_pane.min(restored_panes.len() - 1);
-                        self.tabs.push(Tab {
-                            id,
-                            kind: TabKind::Terminal {
-                                panes: restored_panes,
-                                active_pane,
-                            },
-                        });
-                    }
-                }
-                SavedTab::Sftp { host } => {
-                    let Some(host_profile) = host.resolve(&settings_snapshot.hosts) else {
-                        continue;
-                    };
-                    if !supports_sftp(&host_profile, &settings_snapshot.hosts) {
-                        continue;
-                    }
-                    let resolved = settings_snapshot.resolve_host_auth(&host_profile);
-                    let host_name = resolved.name.clone();
-                    let view =
-                        cx.new(|cx| SftpView::new(self.settings.clone(), resolved, window, cx));
-                    let updates = cx.observe(&view, |_, _, cx| cx.notify());
-                    let events = cx.subscribe_in(&view, window, |this, _, event, window, cx| {
-                        match event {
-                            SftpViewEvent::ReturnToTerminal(host) => {
-                                this.return_to_terminal(host.clone(), window, cx);
-                            }
-                        }
-                    });
-                    let id = self.alloc_tab_id();
-                    self.tabs.push(Tab {
-                        id,
-                        kind: TabKind::Sftp {
-                            view,
-                            host_name,
-                            _updates: updates,
-                            _events: events,
-                        },
-                    });
-                }
+                };
+                let pane_entry = self.make_pane(terminal, window, cx);
+                restored_panes.push(pane_entry);
+            }
+            if !restored_panes.is_empty() {
+                let id = self.alloc_tab_id();
+                let active_pane = active_pane.min(restored_panes.len() - 1);
+                self.tabs.push(Tab {
+                    id,
+                    panes: restored_panes,
+                    active_pane,
+                });
             }
         }
 
@@ -821,12 +766,11 @@ impl Workspace {
     }
 
     fn active_terminal(&self) -> Option<Entity<TerminalSession>> {
-        match &self.tabs.get(self.active)?.kind {
-            TabKind::Terminal { panes, active_pane } => {
-                panes.get(*active_pane).or_else(|| panes.first()).map(|p| p.terminal.clone())
-            }
-            TabKind::Sftp { .. } => None,
-        }
+        let tab = self.tabs.get(self.active)?;
+        tab.panes
+            .get(tab.active_pane)
+            .or_else(|| tab.panes.first())
+            .map(|p| p.terminal.clone())
     }
 
     fn make_pane(
@@ -902,10 +846,8 @@ impl Workspace {
     fn sync_agent_bus(&self, cx: &Context<Self>) {
         let mut snapshots: Vec<AgentSessionSnapshot> = Vec::new();
         for tab in &self.tabs {
-            if let TabKind::Terminal { panes, .. } = &tab.kind {
-                for pane in panes {
-                    snapshots.push(pane.terminal.read(cx).snapshot());
-                }
+            for pane in &tab.panes {
+                snapshots.push(pane.terminal.read(cx).snapshot());
             }
         }
         self.agent_bus.update_sessions(snapshots);
@@ -918,11 +860,9 @@ impl Workspace {
     ) -> Option<Entity<TerminalSession>> {
         if let Some(id) = session_id {
             for tab in &self.tabs {
-                if let TabKind::Terminal { panes, .. } = &tab.kind {
-                    for pane in panes {
-                        if pane.terminal.read(cx).session_id() == id {
-                            return Some(pane.terminal.clone());
-                        }
+                for pane in &tab.panes {
+                    if pane.terminal.read(cx).session_id() == id {
+                        return Some(pane.terminal.clone());
                     }
                 }
             }
@@ -981,14 +921,9 @@ impl Workspace {
     fn unread_attention_count(&self, cx: &Context<Self>) -> usize {
         self.tabs
             .iter()
-            .map(|tab| match &tab.kind {
-                TabKind::Terminal { panes, .. } => panes
-                    .iter()
-                    .filter(|p| p.terminal.read(cx).unread_attention())
-                    .count(),
-                TabKind::Sftp { .. } => 0,
-            })
-            .sum()
+            .flat_map(|tab| &tab.panes)
+            .filter(|pane| pane.terminal.read(cx).unread_attention())
+            .count()
     }
 
     fn jump_next_attention(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -999,29 +934,20 @@ impl Workspace {
         let start = if self.in_vault { 0 } else { self.active };
         for offset in 0..total {
             let idx = (start + offset) % total;
-            if let TabKind::Terminal { panes, .. } = &self.tabs[idx].kind
-                && let Some(pidx) = panes
-                    .iter()
-                    .position(|p| p.terminal.read(cx).unread_attention())
+            let tab = &mut self.tabs[idx];
+            if let Some(pidx) = tab
+                .panes
+                .iter()
+                .position(|p| p.terminal.read(cx).unread_attention())
             {
                 self.active = idx;
                 self.in_vault = false;
                 self.telemetry_open = false;
-                let term = if let TabKind::Terminal { panes, active_pane } =
-                    &mut self.tabs[idx].kind
-                {
-                    *active_pane = pidx;
-                    panes.get(pidx).map(|p| p.terminal.clone())
-                } else {
-                    None
-                };
-                if let Some(term) = term {
-                    term.update(cx, |t, cx| {
-                        t.clear_attention(cx);
-                        t.focus_handle().focus(window, cx);
-                    });
-                }
-                self.sync_telemetry_active(cx);
+                tab.active_pane = pidx;
+                tab.panes[pidx].terminal.update(cx, |t, cx| {
+                    t.clear_attention(cx);
+                    t.focus_handle().focus(window, cx);
+                });
                 self.sync_file_drawer(window, cx);
                 self.sync_agent_bus(cx);
                 self.save_session(cx);
@@ -1045,10 +971,8 @@ impl Workspace {
         let id = self.alloc_tab_id();
         self.tabs.push(Tab {
             id,
-            kind: TabKind::Terminal {
-                panes: vec![pane],
-                active_pane: 0,
-            },
+            panes: vec![pane],
+            active_pane: 0,
         });
         if activate {
             self.active = self.tabs.len() - 1;
@@ -1071,15 +995,7 @@ impl Workspace {
     }
 
     fn connect_host(&mut self, host: HostProfile, window: &mut Window, cx: &mut Context<Self>) {
-        let resolved = self.settings.read(cx).current.resolve_host_auth(&host);
-        let all_hosts: Vec<HostProfile> = self
-            .settings
-            .read(cx)
-            .current
-            .hosts
-            .iter()
-            .map(|h| self.settings.read(cx).current.resolve_host_auth(h))
-            .collect();
+        let (resolved, route) = SshRoute::prepare(&host, &self.settings.read(cx).current);
         if host.id > 0 {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1096,15 +1012,13 @@ impl Workspace {
             });
         }
         let cfg = self.terminal_config.clone();
-        let terminal = cx.new(|cx| TerminalSession::ssh(cfg, resolved, all_hosts, window, cx));
+        let terminal = cx.new(|cx| TerminalSession::ssh(cfg, resolved, route, window, cx));
         let pane = self.make_pane(terminal.clone(), window, cx);
         let id = self.alloc_tab_id();
         self.tabs.push(Tab {
             id,
-            kind: TabKind::Terminal {
-                panes: vec![pane],
-                active_pane: 0,
-            },
+            panes: vec![pane],
+            active_pane: 0,
         });
         self.active = self.tabs.len() - 1;
         self.in_vault = false;
@@ -1128,9 +1042,7 @@ impl Workspace {
         let Some(tab) = self.tabs.get(self.active) else {
             return;
         };
-        let TabKind::Terminal { panes, .. } = &tab.kind else {
-            return;
-        };
+        let panes = &tab.panes;
         if panes.len() >= 2 {
             return;
         }
@@ -1144,16 +1056,8 @@ impl Workspace {
         let cfg = self.terminal_config.clone();
 
         let new_term = if let Some(host) = host_opt {
-            let resolved = self.settings.read(cx).current.resolve_host_auth(&host);
-            let all_hosts: Vec<HostProfile> = self
-                .settings
-                .read(cx)
-                .current
-                .hosts
-                .iter()
-                .map(|h| self.settings.read(cx).current.resolve_host_auth(h))
-                .collect();
-            cx.new(|cx| TerminalSession::ssh(cfg, resolved, all_hosts, window, cx))
+            let (resolved, route) = SshRoute::prepare(&host, &self.settings.read(cx).current);
+            cx.new(|cx| TerminalSession::ssh(cfg, resolved, route, window, cx))
         } else {
             let shell = self.settings.read(cx).current.shell.clone();
             let cwd = preferred_cwd.or(inherited_cwd);
@@ -1161,8 +1065,7 @@ impl Workspace {
         };
         let pane = self.make_pane(new_term.clone(), window, cx);
         if let Some(Tab {
-            kind: TabKind::Terminal { panes, active_pane },
-            ..
+            panes, active_pane, ..
         }) = self.tabs.get_mut(self.active)
         {
             panes.push(pane);
@@ -1181,9 +1084,9 @@ impl Workspace {
         let Some(tab) = self.tabs.get_mut(self.active) else {
             return;
         };
-        let TabKind::Terminal { panes, active_pane } = &mut tab.kind else {
-            return;
-        };
+        let Tab {
+            panes, active_pane, ..
+        } = tab;
         if panes.len() >= 2 {
             let removed = panes.pop();
             if let Some(pane) = removed {
@@ -1214,53 +1117,39 @@ impl Workspace {
             );
             return;
         }
-        let resolved = self.settings.read(cx).current.resolve_host_auth(&host);
-        let host_name = resolved.name.clone();
-        let view = cx.new(|cx| SftpView::new(self.settings.clone(), resolved, window, cx));
-        let updates = cx.observe(&view, |_, _, cx| cx.notify());
-        let events = cx.subscribe_in(&view, window, |this, _, event, window, cx| match event {
-            SftpViewEvent::ReturnToTerminal(host) => {
-                this.return_to_terminal(host.clone(), window, cx);
-            }
-        });
-        let id = self.alloc_tab_id();
-        self.tabs.push(Tab {
-            id,
-            kind: TabKind::Sftp {
-                view,
-                host_name,
-                _updates: updates,
-                _events: events,
-            },
-        });
-        self.active = self.tabs.len() - 1;
-        self.in_vault = false;
-        self.telemetry_open = false;
-        self.save_session(cx);
-        cx.notify();
-    }
-
-    fn return_to_terminal(
-        &mut self,
-        host: HostProfile,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(idx) = self.tabs.iter().position(|tab| match &tab.kind {
-            TabKind::Terminal { panes, .. } => panes.iter().any(|p| {
-                p.terminal
-                    .read(cx)
-                    .host_profile()
-                    .is_some_and(|h| h.id == host.id)
-            }),
-            TabKind::Sftp { .. } => false,
-        }) {
-            self.active = idx;
-            self.in_vault = false;
-            self.restore_active_focus(window, cx);
-            self.sync_file_drawer(window, cx);
-            self.save_session(cx);
-            cx.notify();
+        // Prefer the active tab when the same host is open in several sessions.
+        let matching_pane = std::iter::once(self.active)
+            .chain((0..self.tabs.len()).filter(|&idx| idx != self.active))
+            .find_map(|idx| {
+                let tab = self.tabs.get(idx)?;
+                let matches = |pane: &TerminalPane| {
+                    pane.terminal
+                        .read(cx)
+                        .host_profile()
+                        .is_some_and(|profile| {
+                            profile.id == host.id
+                                && profile.protocol == host.protocol
+                                && profile.address == host.address
+                                && profile.port == host.port
+                                && profile.username == host.username
+                                && profile.jump_host == host.jump_host
+                                && profile.jump_host_id == host.jump_host_id
+                                && profile.jump_relay_command == host.jump_relay_command
+                        })
+                };
+                let pidx = if tab.panes.get(tab.active_pane).is_some_and(matches) {
+                    tab.active_pane
+                } else {
+                    tab.panes.iter().position(matches)?
+                };
+                Some((idx, pidx))
+            });
+        self.ensure_file_drawer(window, cx)
+            .update(cx, |drawer, cx| drawer.show_files(cx));
+        self.right_drawer = Some(RightDrawer::Files);
+        if let Some((idx, pidx)) = matching_pane {
+            self.tabs[idx].active_pane = pidx;
+            self.select_tab(idx, window, cx);
         } else {
             self.connect_host(host, window, cx);
         }
@@ -1268,15 +1157,11 @@ impl Workspace {
 
     fn run_snippet(&mut self, snippet: &Snippet, window: &mut Window, cx: &mut Context<Self>) {
         if self.in_vault || self.active_terminal().is_none() {
-            if let Some(idx) = self
-                .tabs
-                .iter()
-                .position(|t| matches!(t.kind, TabKind::Terminal { .. }))
-            {
-                self.active = idx;
-                self.in_vault = false;
-            } else {
+            if self.tabs.is_empty() {
                 self.new_tab(window, cx);
+            } else {
+                self.active = 0;
+                self.in_vault = false;
             }
         }
         if let Some(terminal) = self.active_terminal() {
@@ -1289,22 +1174,23 @@ impl Workspace {
         cx.notify();
     }
 
-    fn sync_telemetry_active(&self, cx: &Context<Self>) {
-        for (idx, tab) in self.tabs.iter().enumerate() {
-            if let TabKind::Terminal { panes, .. } = &tab.kind {
-                let active = !self.in_vault && idx == self.active;
-                for pane in panes {
-                    pane.terminal.read(cx).set_telemetry_active(active);
-                }
-            }
+    fn sync_telemetry_active(&mut self, next: Option<Entity<TerminalSession>>, cx: &App) {
+        if self.monitored_terminal == next {
+            return;
         }
+        if let Some(previous) = self.monitored_terminal.take() {
+            previous.read(cx).set_telemetry_active(false);
+        }
+        if let Some(terminal) = &next {
+            terminal.read(cx).set_telemetry_active(true);
+        }
+        self.monitored_terminal = next;
     }
 
     fn open_vault(&mut self, section: VaultSection, cx: &mut Context<Self>) {
         self.in_vault = true;
         self.vault_section = section;
         self.telemetry_open = false;
-        self.sync_telemetry_active(cx);
         self.save_session(cx);
         cx.notify();
     }
@@ -1706,9 +1592,6 @@ impl Workspace {
                     });
                 }
             }
-            FileDrawerEvent::OpenFullSftp(host) => {
-                this.open_sftp(host.clone(), window, cx);
-            }
             FileDrawerEvent::Close => {
                 this.right_drawer = None;
                 cx.notify();
@@ -1735,15 +1618,13 @@ impl Workspace {
         match self.updater.launch_installer_and_prepare_quit() {
             Ok(()) => {
                 if should_quit {
-                    self.save_session(cx);
+                    self.finish_session(cx);
                     if let Some(tunnels) = &self.tunnels {
                         tunnels.update(cx, |t, _| t.shutdown_all());
                     }
                     for tab in &self.tabs {
-                        if let TabKind::Terminal { panes, .. } = &tab.kind {
-                            for pane in panes {
-                                pane.terminal.update(cx, |t, cx| t.shutdown(cx));
-                            }
+                        for pane in &tab.panes {
+                            pane.terminal.update(cx, |t, cx| t.shutdown(cx));
                         }
                     }
                     cx.quit();
@@ -1763,7 +1644,6 @@ impl Workspace {
             if let Some(term) = self.active_terminal() {
                 term.update(cx, |t, cx| t.clear_attention(cx));
             }
-            self.sync_telemetry_active(cx);
             self.restore_active_focus(window, cx);
             self.sync_file_drawer(window, cx);
             self.sync_agent_bus(cx);
@@ -1791,13 +1671,8 @@ impl Workspace {
         self.dragging_tab_id = None;
         self.tab_drop_target = None;
         let removed = self.tabs.remove(index);
-        match removed.kind {
-            TabKind::Terminal { panes, .. } => {
-                for pane in panes {
-                    pane.terminal.update(cx, |t, cx| t.shutdown(cx));
-                }
-            }
-            TabKind::Sftp { .. } => {}
+        for pane in removed.panes {
+            pane.terminal.update(cx, |t, cx| t.shutdown(cx));
         }
         if self.tabs.is_empty() {
             self.active = 0;
@@ -1809,7 +1684,6 @@ impl Workspace {
                 self.sync_file_drawer(window, cx);
             }
         }
-        self.sync_telemetry_active(cx);
         self.save_session(cx);
         cx.notify();
     }
@@ -1867,15 +1741,13 @@ impl Workspace {
     }
 
     fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.save_session(cx);
+        self.finish_session(cx);
         if let Some(tunnels) = &self.tunnels {
             tunnels.update(cx, |t, _| t.shutdown_all());
         }
         for tab in &self.tabs {
-            if let TabKind::Terminal { panes, .. } = &tab.kind {
-                for pane in panes {
-                    pane.terminal.update(cx, |t, cx| t.shutdown(cx));
-                }
+            for pane in &tab.panes {
+                pane.terminal.update(cx, |t, cx| t.shutdown(cx));
             }
         }
         window.remove_window();
@@ -2109,57 +1981,50 @@ impl Workspace {
                 let drop_side = tab_drop_target
                     .filter(|t| t.target_id == tab_id)
                     .map(|t| t.insert_after);
-                let (dot_color, label, has_attention, tab_progress) = match &tab.kind {
-                    TabKind::Terminal { panes, active_pane } => {
-                        let any_attention = panes
-                            .iter()
-                            .any(|p| p.terminal.read(cx).unread_attention());
-                        let any_running = panes
-                            .iter()
-                            .any(|p| p.terminal.read(cx).agent_activity() == AgentActivity::Running);
-                        let any_error = panes
-                            .iter()
-                            .any(|p| p.terminal.read(cx).agent_activity() == AgentActivity::Error);
-                        let active_prog = panes
-                            .iter()
-                            .map(|p| p.terminal.read(cx).progress())
-                            .find(|p| p.is_active())
-                            .unwrap_or(TerminalProgress::Hidden);
-                        let term = panes
-                            .get(*active_pane)
-                            .or_else(|| panes.first())
-                            .map(|p| p.terminal.read(cx));
-                        let (is_ssh, connected, has_error, title) = match term {
-                            Some(t) => (
-                                t.is_ssh(),
-                                t.is_connected(),
-                                t.has_error(),
-                                t.title().to_owned(),
-                            ),
-                            None => (false, false, false, "Terminal".into()),
-                        };
-                        let dot = if any_attention {
-                            colors.warning()
-                        } else if any_error || has_error {
-                            colors.danger
-                        } else if any_running {
-                            colors.accent
-                        } else if connected {
-                            colors.success
-                        } else if is_ssh {
-                            colors.warning()
-                        } else {
-                            colors.muted
-                        };
-                        let split_suffix = if panes.len() > 1 { " · 2" } else { "" };
-                        (dot, format!("{title}{split_suffix}"), any_attention, active_prog)
-                    }
-                    TabKind::Sftp { host_name, .. } => (
-                        colors.accent,
-                        format!("SFTP · {host_name}"),
-                        false,
-                        TerminalProgress::Hidden,
-                    ),
+                let (dot_color, label, has_attention, tab_progress) = {
+                    let Tab { panes, active_pane, .. } = tab;
+                    let any_attention = panes
+                        .iter()
+                        .any(|p| p.terminal.read(cx).unread_attention());
+                    let any_running = panes
+                        .iter()
+                        .any(|p| p.terminal.read(cx).agent_activity() == AgentActivity::Running);
+                    let any_error = panes
+                        .iter()
+                        .any(|p| p.terminal.read(cx).agent_activity() == AgentActivity::Error);
+                    let active_prog = panes
+                        .iter()
+                        .map(|p| p.terminal.read(cx).progress())
+                        .find(|p| p.is_active())
+                        .unwrap_or(TerminalProgress::Hidden);
+                    let term = panes
+                        .get(*active_pane)
+                        .or_else(|| panes.first())
+                        .map(|p| p.terminal.read(cx));
+                    let (is_ssh, connected, has_error, title) = match term {
+                        Some(t) => (
+                            t.is_ssh(),
+                            t.is_connected(),
+                            t.has_error(),
+                            t.title().to_owned(),
+                        ),
+                        None => (false, false, false, "Terminal".into()),
+                    };
+                    let dot = if any_attention {
+                        colors.warning()
+                    } else if any_error || has_error {
+                        colors.danger
+                    } else if any_running {
+                        colors.accent
+                    } else if connected {
+                        colors.success
+                    } else if is_ssh {
+                        colors.warning()
+                    } else {
+                        colors.muted
+                    };
+                    let split_suffix = if panes.len() > 1 { " · 2" } else { "" };
+                    (dot, format!("{title}{split_suffix}"), any_attention, active_prog)
                 };
 
                 let progress_bar = tab_progress.is_active().then(|| {
@@ -4042,11 +3907,16 @@ impl Workspace {
             )
     }
 
-    fn session_status_bar(&self, colors: Colors, cx: &mut Context<Self>) -> impl IntoElement {
+    fn session_status_bar(
+        &self,
+        colors: Colors,
+        telemetry: Option<&ServerTelemetry>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let language = self.language;
         let active_term = self.active_terminal();
         let can_sftp = self.file_drawer_terminal(cx).is_some();
-        let (is_ssh, connected, has_error, host_label, telemetry, is_split, tunnel_count, has_host) =
+        let (is_ssh, connected, has_error, host_label, is_split, tunnel_count, has_host) =
             match active_term {
             Some(ref term_entity) => {
                 let t = term_entity.read(cx);
@@ -4065,25 +3935,18 @@ impl Workspace {
                         host_opt.map(|h| tunnels.read(cx).active_count_for_host(h.id, cx))
                     })
                     .unwrap_or(0);
-                let split = match self.tabs.get(self.active) {
-                    Some(Tab {
-                        kind: TabKind::Terminal { panes, .. },
-                        ..
-                    }) => panes.len() > 1,
-                    _ => false,
-                };
+                let split = self.tabs.get(self.active).is_some_and(|tab| tab.panes.len() > 1);
                 (
                     is_ssh,
                     connected,
                     has_error,
                     label,
-                    t.telemetry().cloned(),
                     split,
                     t_count,
                     host_opt.is_some(),
                 )
             }
-            None => (false, false, false, "SFTP".into(), None, false, 0, false),
+            None => (false, false, false, "Terminal".into(), false, 0, false),
         };
 
         let dot_color = if connected {
@@ -4094,7 +3957,7 @@ impl Workspace {
             colors.muted
         };
 
-        let tele_pill = if let Some(tele) = telemetry.as_ref() {
+        let tele_pill = if let Some(tele) = telemetry {
             let mem_str = if tele.mem_total_mb > 0 {
                 format!(
                     "{:.1}/{:.0}G",
@@ -4156,7 +4019,6 @@ impl Workspace {
         };
 
         let docker_count = telemetry
-            .as_ref()
             .map(|t| t.containers.iter().filter(|c| c.running).count())
             .unwrap_or(0);
         let docker_label = if docker_count > 0 {
@@ -4286,6 +4148,13 @@ impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = self.theme.colors_for(self.opacity);
 
+        let active_term = if self.in_vault {
+            None
+        } else {
+            self.active_terminal()
+        };
+        self.sync_telemetry_active(active_term.clone(), cx);
+
         let body = if self.in_vault {
             let main_view = match self.vault_section {
                 VaultSection::Hosts => self.ensure_hosts(window, cx).into_any_element(),
@@ -4303,169 +4172,149 @@ impl Render for Workspace {
                 .child(div().flex_1().min_w_0().min_h_0().overflow_hidden().child(main_view))
                 .into_any_element()
         } else if let Some(tab) = self.tabs.get(self.active) {
-            match &tab.kind {
-                TabKind::Terminal { panes, active_pane } => {
-                    let active_term = panes
-                        .get(*active_pane)
-                        .or_else(|| panes.first())
-                        .map(|p| p.terminal.clone());
-                    let host_profile = active_term
-                        .as_ref()
-                        .and_then(|t| t.read(cx).host_profile().cloned());
-                    let telemetry = active_term
-                        .as_ref()
-                        .and_then(|t| t.read(cx).telemetry().cloned());
-                    let is_split = panes.len() > 1;
-                    let active_idx = *active_pane;
+            let Tab { panes, active_pane, .. } = tab;
+            let host_profile = active_term
+                .as_ref()
+                .and_then(|t| t.read(cx).host_profile().cloned());
+            let telemetry = active_term.as_ref().and_then(|t| t.read(cx).telemetry());
+            let is_split = panes.len() > 1;
+            let active_idx = *active_pane;
 
-                    let panes_row = div()
+            let panes_row = div()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .bg(colors.term_bg_for(
+                    self.theme.palette().background,
+                    self.opacity,
+                ))
+                .flex()
+                .overflow_hidden()
+                .children(panes.iter().enumerate().map(|(pidx, pane)| {
+                    let is_focused = pidx == active_idx;
+                    let term = pane.terminal.clone();
+                    let mut pane_div = div()
+                        .id(("term-pane", pidx))
                         .flex_1()
                         .min_w_0()
                         .min_h_0()
-                        .bg(colors.term_bg_for(
-                            self.theme.palette().background,
-                            self.opacity,
-                        ))
-                        .flex()
                         .overflow_hidden()
-                        .children(panes.iter().enumerate().map(|(pidx, pane)| {
-                            let is_focused = pidx == active_idx;
-                            let term = pane.terminal.clone();
-                            let mut pane_div = div()
-                                .id(("term-pane", pidx))
-                                .flex_1()
-                                .min_w_0()
-                                .min_h_0()
-                                .overflow_hidden()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, window, cx| {
-                                        let mut focused = false;
-                                        if let Some(Tab {
-                                            kind: TabKind::Terminal { panes, active_pane },
-                                            ..
-                                        }) = this.tabs.get_mut(this.active)
-                                        {
-                                            *active_pane = pidx;
-                                            if let Some(p) = panes.get(pidx) {
-                                                let term = p.terminal.clone();
-                                                term.update(cx, |t, cx| {
-                                                    t.clear_attention(cx);
-                                                    t.focus_handle().focus(window, cx);
-                                                });
-                                            }
-                                            focused = true;
-                                        }
-                                        if focused {
-                                            this.sync_file_drawer(window, cx);
-                                            this.sync_agent_bus(cx);
-                                            this.save_session(cx);
-                                            cx.notify();
-                                        }
-                                    }),
-                                )
-                                .child(term);
-                            if pidx > 0 {
-                                pane_div = pane_div.border_l_1().border_color(colors.hairline());
-                            }
-                            if is_split && !is_focused {
-                                pane_div = pane_div.opacity(0.82);
-                            }
-                            pane_div
-                        }));
-
-                    let mut main_row = div()
-                        .relative()
-                        .flex_1()
-                        .min_h_0()
-                        .flex()
-                        .overflow_hidden()
-                        .child(panes_row);
-
-                    let drawer_content = match self.right_drawer {
-                        Some(RightDrawer::Files) => {
-                            Some(self.ensure_file_drawer(window, cx).into_any_element())
-                        }
-                        Some(RightDrawer::Snippets) => {
-                            Some(self.snippets_drawer(colors, cx).into_any_element())
-                        }
-                        Some(RightDrawer::Tunnels) => host_profile.as_ref().map(|host| {
-                            self.tunnels_drawer(host, colors, window, cx)
-                                .into_any_element()
-                        }),
-                        Some(RightDrawer::Docker) => {
-                            let host_name = host_profile
-                                .as_ref()
-                                .map(|h| h.name.as_str())
-                                .unwrap_or("Host");
-                            Some(
-                                self.docker_drawer(
-                                    host_name,
-                                    telemetry.as_ref(),
-                                    colors,
-                                    self.language,
-                                    cx,
-                                )
-                                .into_any_element(),
-                            )
-                        }
-                        None => None,
-                    };
-
-                    if let Some(drawer_el) = drawer_content {
-                        main_row = main_row.child(
-                            div()
-                                .id("right-drawer-overlay")
-                                .occlude()
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .absolute()
-                                .top_0()
-                                .bottom_0()
-                                .right_0()
-                                .w(px(306.))
-                                .bg(colors.popover_bg())
-                                .border_l_1()
-                                .border_color(colors.hairline_strong())
-                                .shadow_lg()
-                                .flex()
-                                .flex_col()
-                                .overflow_hidden()
-                                .child(drawer_el),
-                        );
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                let Some(tab) = this.tabs.get_mut(this.active) else {
+                                    return;
+                                };
+                                let Some(pane) = tab.panes.get(pidx) else {
+                                    return;
+                                };
+                                pane.terminal.update(cx, |t, cx| {
+                                    t.clear_attention(cx);
+                                    t.focus_handle().focus(window, cx);
+                                });
+                                if tab.active_pane != pidx {
+                                    tab.active_pane = pidx;
+                                    this.sync_file_drawer(window, cx);
+                                    this.sync_agent_bus(cx);
+                                    this.save_session(cx);
+                                    cx.notify();
+                                }
+                            }),
+                        )
+                        .child(term);
+                    if pidx > 0 {
+                        pane_div = pane_div.border_l_1().border_color(colors.hairline());
                     }
+                    if is_split && !is_focused {
+                        pane_div = pane_div.opacity(0.82);
+                    }
+                    pane_div
+                }));
 
-                    let tele_pop = self
-                        .telemetry_open
-                        .then(|| {
-                            telemetry.as_ref().map(|tele| {
-                                let name = host_profile
-                                    .as_ref()
-                                    .map(|h| h.name.as_str())
-                                    .unwrap_or("Host");
-                                self.telemetry_popover(name, tele, colors)
-                            })
-                        })
-                        .flatten();
+            let mut main_row = div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .overflow_hidden()
+                .child(panes_row);
 
+            let drawer_content = match self.right_drawer {
+                Some(RightDrawer::Files) => {
+                    Some(self.ensure_file_drawer(window, cx).into_any_element())
+                }
+                Some(RightDrawer::Snippets) => {
+                    Some(self.snippets_drawer(colors, cx).into_any_element())
+                }
+                Some(RightDrawer::Tunnels) => host_profile.as_ref().map(|host| {
+                    self.tunnels_drawer(host, colors, window, cx)
+                        .into_any_element()
+                }),
+                Some(RightDrawer::Docker) => {
+                    let host_name = host_profile
+                        .as_ref()
+                        .map(|h| h.name.as_str())
+                        .unwrap_or("Host");
+                    Some(
+                        self.docker_drawer(
+                            host_name,
+                            telemetry.as_deref(),
+                            colors,
+                            self.language,
+                            cx,
+                        )
+                        .into_any_element(),
+                    )
+                }
+                None => None,
+            };
+
+            if let Some(drawer_el) = drawer_content {
+                main_row = main_row.child(
                     div()
-                        .relative()
-                        .flex_1()
-                        .min_h_0()
+                        .id("right-drawer-overlay")
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .right_0()
+                        .w(px(306.))
+                        .bg(colors.popover_bg())
+                        .border_l_1()
+                        .border_color(colors.hairline_strong())
+                        .shadow_lg()
                         .flex()
                         .flex_col()
                         .overflow_hidden()
-                        .child(main_row)
-                        .children(tele_pop)
-                        .child(self.session_status_bar(colors, cx))
-                        .into_any_element()
-                }
-                TabKind::Sftp { view, .. } => div()
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_hidden()
-                    .child(view.clone())
-                    .into_any_element(),
+                        .child(drawer_el),
+                );
             }
+
+            let tele_pop = self
+                .telemetry_open
+                .then(|| {
+                    telemetry.as_ref().map(|tele| {
+                        let name = host_profile
+                            .as_ref()
+                            .map(|h| h.name.as_str())
+                            .unwrap_or("Host");
+                        self.telemetry_popover(name, tele, colors)
+                    })
+                })
+                .flatten();
+
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .child(main_row)
+                .children(tele_pop)
+                .child(self.session_status_bar(colors, telemetry.as_deref(), cx))
+                .into_any_element()
         } else {
             div().flex_1().into_any_element()
         };

@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Portus's vendored build uses a cache-local reset for short scrollback rows
   and supports the host application's default background opacity.
+- Scrollback search reuses the line buffer and draws highlights using matches
+  from the visible rows.
 
 ### Fixed
 

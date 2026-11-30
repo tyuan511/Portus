@@ -1,12 +1,13 @@
+mod list;
 mod model;
 
 use gpui_kit::{
-    App, AppContext as _, ClickEvent, ClipboardItem, Context, Entity, EventEmitter, FontWeight,
+    AppContext as _, ClickEvent, ClipboardItem, Context, Entity, EventEmitter, FontWeight,
     InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, ParentElement as _,
     PathPromptOptions, Pixels, Point, Render, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Window, anchored, deferred,
+    Subscription, UniformListScrollHandle, Window, anchored, deferred,
     component::{
-        IndexPath, Sizable as _,
+        Disableable as _, IndexPath, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::InputState,
         select::{Select, SelectEvent, SelectState},
@@ -22,6 +23,7 @@ use crate::settings::{
 use crate::ssh::supports_sftp;
 use crate::theme::Colors;
 use crate::vault::{decrypt_secret, encrypt_secret};
+use list::FilteredHosts;
 use model::{copy_command, merge_candidates, read_configs, validate_profile_for};
 
 use super::{SelectChoice, danger_button, input_field, primary_button, secondary_button};
@@ -49,6 +51,16 @@ enum KeychainChoice {
 enum JumpChoice {
     None,
     Host(u64),
+}
+
+struct SshImportCandidate {
+    profile: HostProfile,
+    selected: bool,
+}
+
+struct SshImportModal {
+    candidates: Vec<SshImportCandidate>,
+    skipped: usize,
 }
 
 struct HostEditor {
@@ -311,9 +323,12 @@ pub struct HostsPage {
     proto_filter: Option<HostProtocol>,
     group_filter: Option<String>,
     search_query: String,
+    filtered_host_cache: Option<FilteredHosts>,
+    host_list_scroll: UniformListScrollHandle,
     selected_host_id: Option<u64>,
     context_menu: Option<(u64, Point<Pixels>)>,
     editor: Option<HostEditor>,
+    ssh_import_modal: Option<SshImportModal>,
     pending_click_gen: u64,
     _updates: Subscription,
 }
@@ -327,9 +342,12 @@ impl HostsPage {
             proto_filter: None,
             group_filter: None,
             search_query: String::new(),
+            filtered_host_cache: None,
+            host_list_scroll: UniformListScrollHandle::new(),
             selected_host_id: None,
             context_menu: None,
             editor: None,
+            ssh_import_modal: None,
             pending_click_gen: 0,
             _updates: updates,
         }
@@ -337,7 +355,7 @@ impl HostsPage {
 
     fn handle_host_click(
         &mut self,
-        host: HostProfile,
+        id: u64,
         click_count: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -345,11 +363,10 @@ impl HostsPage {
         self.close_context_menu(cx);
         self.pending_click_gen = self.pending_click_gen.wrapping_add(1);
         if click_count >= 2 {
-            cx.emit(HostsEvent::Connect(host));
+            self.emit_host_event(id, HostsEvent::Connect, cx);
             return;
         }
         let click_gen = self.pending_click_gen;
-        let id = host.id;
         cx.spawn_in(window, async move |page, cx| {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(220))
@@ -363,6 +380,24 @@ impl HostsPage {
             });
         })
         .detach();
+    }
+
+    fn emit_host_event(
+        &self,
+        id: u64,
+        event: impl FnOnce(HostProfile) -> HostsEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let host = self
+            .store
+            .read(cx)
+            .current
+            .hosts
+            .iter()
+            .find(|host| host.id == id);
+        if let Some(host) = host.cloned() {
+            cx.emit(event(host));
+        }
     }
 
     pub fn set_group_filter(&mut self, group: Option<String>, cx: &mut Context<Self>) {
@@ -862,10 +897,83 @@ impl HostsPage {
             );
             return;
         }
+        let (candidates, skipped) = merge_candidates(&self.store.read(cx).current.hosts, &batch);
+        if candidates.is_empty() {
+            crate::notify::info(
+                language.text(
+                    "All ~/.ssh/config hosts are already imported.",
+                    "~/.ssh/config 中的主机已全部导入。",
+                ),
+                window,
+                cx,
+            );
+            return;
+        }
+        self.context_menu = None;
+        self.ssh_import_modal = Some(SshImportModal {
+            candidates: candidates
+                .into_iter()
+                .map(|profile| SshImportCandidate {
+                    profile,
+                    selected: true,
+                })
+                .collect(),
+            skipped,
+        });
+        cx.notify();
+    }
+
+    fn close_ssh_import_modal(&mut self, cx: &mut Context<Self>) {
+        self.ssh_import_modal = None;
+        cx.notify();
+    }
+
+    fn toggle_ssh_import_candidate(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(modal) = &mut self.ssh_import_modal
+            && let Some(candidate) = modal.candidates.get_mut(index)
+        {
+            candidate.selected = !candidate.selected;
+            cx.notify();
+        }
+    }
+
+    fn toggle_all_ssh_import_candidates(&mut self, cx: &mut Context<Self>) {
+        if let Some(modal) = &mut self.ssh_import_modal {
+            let all_selected = modal.candidates.iter().all(|c| c.selected);
+            let next = !all_selected;
+            for candidate in &mut modal.candidates {
+                candidate.selected = next;
+            }
+            cx.notify();
+        }
+    }
+
+    fn confirm_ssh_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(modal) = self.ssh_import_modal.take() else {
+            return;
+        };
+        let language = self.store.read(cx).current.language;
+        let selected: Vec<HostProfile> = modal
+            .candidates
+            .into_iter()
+            .filter(|c| c.selected)
+            .map(|c| c.profile)
+            .collect();
+        if selected.is_empty() {
+            return;
+        }
         let mut added = 0usize;
         let result = self.store.update(cx, |store, cx| {
             let res = store.update(|settings| {
-                let (mut imported, _) = merge_candidates(&settings.hosts, &batch);
+                let existing_names: std::collections::HashSet<String> = settings
+                    .hosts
+                    .iter()
+                    .map(|h| h.name.to_lowercase())
+                    .collect();
+                let mut imported: Vec<HostProfile> = selected
+                    .into_iter()
+                    .filter(|h| !existing_names.contains(&h.name.to_lowercase()))
+                    .collect();
                 if let Some(ids) = settings.host_ids(imported.len()) {
                     for (host, id) in imported.iter_mut().zip(ids.clone()) {
                         host.id = id;
@@ -888,48 +996,16 @@ impl HostsPage {
                     )
                 } else {
                     language
-                        .text("All ~/.ssh/config hosts are already imported.", "~/.ssh/config 中的主机已全部导入。")
+                        .text(
+                            "All ~/.ssh/config hosts are already imported.",
+                            "~/.ssh/config 中的主机已全部导入。",
+                        )
                         .to_owned()
                 };
                 crate::notify::success(msg, window, cx);
             }
             Err(err) => crate::notify::error(err, window, cx),
         }
-    }
-
-    fn filtered_hosts(&self, cx: &App) -> Vec<HostProfile> {
-        let hosts = &self.store.read(cx).current.hosts;
-        let q = self.search_query.trim().to_lowercase();
-        hosts
-            .iter()
-            .filter(|h| {
-                if let Some(group) = &self.group_filter
-                    && h.group.trim() != group.as_str()
-                {
-                    return false;
-                }
-                if let Some(proto) = self.proto_filter
-                    && h.protocol != proto
-                {
-                    return false;
-                }
-                if !q.is_empty() {
-                    let hay = format!(
-                        "{} {} {} {}",
-                        h.name,
-                        h.endpoint(),
-                        h.group,
-                        h.tags.join(" ")
-                    )
-                    .to_lowercase();
-                    if !q.split_whitespace().all(|term| hay.contains(term)) {
-                        return false;
-                    }
-                }
-                true
-            })
-            .cloned()
-            .collect()
     }
 
     fn render_editor_fields(
@@ -1299,6 +1375,264 @@ impl HostsPage {
             .children(auth_section)
     }
 
+    fn render_ssh_import_modal(
+        &self,
+        modal: &SshImportModal,
+        colors: Colors,
+        language: Language,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let total = modal.candidates.len();
+        let selected_count = modal.candidates.iter().filter(|c| c.selected).count();
+        let all_selected = total > 0 && selected_count == total;
+        let import_label = if selected_count > 0 {
+            format!(
+                "{} ({selected_count})",
+                language.text("Import", "导入")
+            )
+        } else {
+            language.text("Import", "导入").to_owned()
+        };
+
+        div()
+            .id("ssh-import-modal-backdrop")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .bg(colors.overlay_backdrop())
+            .flex()
+            .items_center()
+            .justify_center()
+            .p(px(20.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, _, cx| this.close_ssh_import_modal(cx)))
+            .child(
+                div()
+                    .id("ssh-import-modal-sheet")
+                    .w(px(500.))
+                    .max_w_full()
+                    .max_h(px(540.))
+                    .rounded(px(13.))
+                    .bg(colors.popover_bg())
+                    .border_1()
+                    .border_color(colors.hairline_strong())
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .px(px(18.))
+                            .py(px(13.))
+                            .border_b_1()
+                            .border_color(colors.hairline())
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .text_size(px(14.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(colors.foreground))
+                                            .child(language.text(
+                                                "Import SSH Config",
+                                                "导入 SSH Config",
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(rgb(colors.muted))
+                                            .child(language.text(
+                                                "Select hosts from ~/.ssh/config to import.",
+                                                "勾选要从 ~/.ssh/config 导入的主机。",
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                Button::new("ssh-import-modal-close")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(Icon::Close)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.close_ssh_import_modal(cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px(px(18.))
+                            .py(px(10.))
+                            .border_b_1()
+                            .border_color(colors.hairline())
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .id("ssh-import-select-all")
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_all_ssh_import_candidates(cx);
+                                    }))
+                                    .child(render_import_checkbox(all_selected, colors))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(colors.foreground))
+                                            .child(language.text("Select All", "全选")),
+                                    ),
+                            )
+                            .children((modal.skipped > 0).then(|| {
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(colors.muted))
+                                    .child(format!(
+                                        "{} {}",
+                                        modal.skipped,
+                                        language.text("skipped / existing", "项已跳过或已存在")
+                                    ))
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("ssh-import-list")
+                            .flex_1()
+                            .min_h_0()
+                            .max_h(px(320.))
+                            .overflow_y_scroll()
+                            .p(px(12.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .children(modal.candidates.iter().enumerate().map(
+                                |(idx, candidate)| {
+                                    let host = &candidate.profile;
+                                    let selected = candidate.selected;
+                                    let mut details = host.endpoint();
+                                    if !host.jump_host.is_empty() {
+                                        details.push_str(&format!(" · via {}", host.jump_host));
+                                    }
+                                    if !host.identity_file.is_empty() {
+                                        details.push_str(&format!(" · {}", host.identity_file));
+                                    }
+                                    div()
+                                        .id(("ssh-import-item", idx))
+                                        .cursor_pointer()
+                                        .rounded(px(8.))
+                                        .px(px(10.))
+                                        .py(px(8.))
+                                        .border_1()
+                                        .bg(if selected {
+                                            colors.accent_soft()
+                                        } else {
+                                            colors.surface_glass()
+                                        })
+                                        .border_color(if selected {
+                                            colors.accent_border()
+                                        } else {
+                                            colors.hairline()
+                                        })
+                                        .hover(|s| s.bg(colors.surface_hover_glass()))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(10.))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.toggle_ssh_import_candidate(idx, cx);
+                                        }))
+                                        .child(render_import_checkbox(selected, colors))
+                                        .child(host.icon.icon().badge_with_color(
+                                            px(22.),
+                                            host.icon.icon().macos_color(),
+                                        ))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(1.))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.5))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(rgb(colors.foreground))
+                                                        .truncate()
+                                                        .child(host.name.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.))
+                                                        .text_color(rgb(colors.muted))
+                                                        .truncate()
+                                                        .child(details),
+                                                ),
+                                        )
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .px(px(18.))
+                            .py(px(12.))
+                            .border_t_1()
+                            .border_color(colors.hairline())
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(colors.muted))
+                                    .child(format!(
+                                        "{} {selected_count} / {total}",
+                                        language.text("Selected", "已选")
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        secondary_button(
+                                            "ssh-import-cancel",
+                                            None,
+                                            language.text("Cancel", "取消"),
+                                            colors,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.close_ssh_import_modal(cx);
+                                        })),
+                                    )
+                                    .child(
+                                        primary_button(
+                                            "ssh-import-confirm",
+                                            Some(Icon::Check),
+                                            import_label,
+                                            colors,
+                                        )
+                                        .disabled(selected_count == 0)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.confirm_ssh_import(window, cx);
+                                        })),
+                                    ),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn render_inspector(
         &self,
         editor: &HostEditor,
@@ -1465,12 +1799,13 @@ impl HostsPage {
 
 impl Render for HostsPage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let saved = &self.store.read(cx).current;
+        let hosts = self.filtered_host_indices(cx);
+        let store = self.store.read(cx);
+        let saved = &store.current;
+        let list_mode = self.view_mode == HostViewMode::List;
         let colors = saved.theme.colors_for(saved.opacity);
         let opacity = saved.opacity;
         let language = saved.language;
-        let keychain = saved.keychain.clone();
-        let hosts = self.filtered_hosts(cx);
         let selected_id = self.selected_host_id;
 
         let title = self
@@ -1671,181 +2006,11 @@ impl Render for HostsPage {
                         )),
                 )
                 .into_any_element()
-        } else if self.view_mode == HostViewMode::List {
-            div()
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .px(px(10.))
-                        .py(px(6.))
-                        .border_b_1()
-                        .border_color(colors.hairline())
-                        .flex()
-                        .items_center()
-                        .text_size(px(11.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(colors.muted))
-                        .child(div().w(px(180.)).child(language.text("Name", "名称")))
-                        .child(div().w(px(74.)).child(language.text("Protocol", "协议")))
-                        .child(div().flex_1().child(language.text("Endpoint", "连接地址")))
-                        .child(div().w(px(140.)).child(language.text("Auth", "密钥 / 凭证")))
-                        .child(div().w(px(110.)).child(language.text("Group", "分组")))
-                        .child(div().w(px(68.))),
-                )
-                .children(hosts.into_iter().map(|host| {
-                    let id = host.id;
-                    let is_sel = selected_id == Some(id);
-                    let can_sftp = supports_sftp(&host, &saved.hosts);
-                    let auth_label = host
-                        .keychain_id
-                        .and_then(|kid| keychain.iter().find(|k| k.id == kid))
-                        .map(|k| k.name.clone())
-                        .unwrap_or_else(|| {
-                            if !host.identity_file.is_empty() {
-                                host.identity_file.clone()
-                            } else {
-                                "Auto".into()
-                            }
-                        });
-                    let host_click = host.clone();
-                    let host_conn = host.clone();
-                    let host_sftp = host.clone();
-
-                    div()
-                        .id(("host-list-row", id))
-                        .px(px(10.))
-                        .py(px(8.))
-                        .rounded(px(7.))
-                        .cursor_pointer()
-                        .border_b_1()
-                        .border_color(colors.hairline())
-                        .bg(if is_sel {
-                            colors.accent_soft()
-                        } else {
-                            transparent_black().into()
-                        })
-                        .hover(|s| s.bg(colors.surface_hover_glass()))
-                        .flex()
-                        .items_center()
-                        .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                            this.handle_host_click(
-                                host_click.clone(),
-                                event.click_count(),
-                                window,
-                                cx,
-                            );
-                        }))
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                                cx.stop_propagation();
-                                this.open_context_menu(id, ev.position, cx);
-                            }),
-                        )
-                        .child(
-                            div()
-                                .w(px(180.))
-                                .pr(px(8.))
-                                .flex()
-                                .items_center()
-                                .gap(px(8.))
-                                .child(host.icon.icon().badge_with_color(
-                                    px(22.),
-                                    match host.protocol {
-                                        HostProtocol::Ssh => host.icon.icon().macos_color(),
-                                        HostProtocol::Mosh => 0xaf52de,
-                                        HostProtocol::Telnet => 0x636366,
-                                        HostProtocol::Serial => 0xff9500,
-                                    },
-                                ))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(colors.foreground))
-                                        .child(host.name.clone()),
-                                ),
-                        )
-                        .child(
-                            div().w(px(74.)).flex().items_center().child(
-                                div()
-                                    .px(px(5.))
-                                    .py(px(1.5))
-                                    .rounded(px(4.))
-                                    .bg(colors.surface_active_glass())
-                                    .text_size(px(9.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(Self::protocol_color(host.protocol, colors)))
-                                    .child(Self::protocol_label(host.protocol)),
-                            ),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .pr(px(8.))
-                                .truncate()
-                                .text_size(px(11.5))
-                                .text_color(rgb(colors.secondary))
-                                .child(host.endpoint()),
-                        )
-                        .child(
-                            div()
-                                .w(px(140.))
-                                .pr(px(8.))
-                                .truncate()
-                                .text_size(px(11.5))
-                                .text_color(rgb(colors.muted))
-                                .child(auth_label),
-                        )
-                        .child(
-                            div()
-                                .w(px(110.))
-                                .truncate()
-                                .text_size(px(11.5))
-                                .text_color(rgb(colors.secondary))
-                                .child(if host.group.is_empty() {
-                                    "—".to_owned()
-                                } else {
-                                    host.group.clone()
-                                }),
-                        )
-                        .child(
-                            div()
-                                .w(px(68.))
-                                .flex()
-                                .items_center()
-                                .justify_end()
-                                .gap(px(2.))
-                                .children(can_sftp.then(|| {
-                                    Button::new(("hl-sftp", id))
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(Icon::Folder)
-                                        .on_click(cx.listener(move |_, _, _, cx| {
-                                            cx.stop_propagation();
-                                            cx.emit(HostsEvent::OpenSftp(host_sftp.clone()));
-                                        }))
-                                }))
-                                .child(
-                                    Button::new(("hl-conn", id))
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(Icon::Play)
-                                        .on_click(cx.listener(move |_, _, _, cx| {
-                                            cx.stop_propagation();
-                                            cx.emit(HostsEvent::Connect(host_conn.clone()));
-                                        })),
-                                ),
-                        )
-                }))
+        } else if list_mode {
+            self.render_host_list(hosts, store.revision(), colors, language, cx)
                 .into_any_element()
         } else {
-            let grouped = group_hosts(hosts.iter());
+            let grouped = group_hosts(hosts.iter().map(|&index| &saved.hosts[index]));
             div()
                 .flex()
                 .flex_col()
@@ -1857,7 +2022,6 @@ impl Render for HostsPage {
                         group_name
                     };
                     let count = items.len();
-                    let owned_items: Vec<HostProfile> = items.into_iter().cloned().collect();
 
                     div()
                         .flex()
@@ -1883,10 +2047,10 @@ impl Render for HostsPage {
                                 .flex()
                                 .flex_wrap()
                                 .gap(px(10.))
-                                .children(owned_items.into_iter().map(|host| {
+                                .children(items.into_iter().map(|host| {
                                     let id = host.id;
                                     let is_sel = selected_id == Some(id);
-                                    let can_sftp = supports_sftp(&host, &saved.hosts);
+                                    let can_sftp = supports_sftp(host, &saved.hosts);
                                     let badge_bg = match host.protocol {
                                         HostProtocol::Ssh => host.icon.icon().macos_color(),
                                         HostProtocol::Mosh => 0xaf52de,
@@ -1894,9 +2058,6 @@ impl Render for HostsPage {
                                         HostProtocol::Serial => 0xff9500,
                                     };
                                     let card_group: gpui_kit::SharedString = format!("host-card-{id}").into();
-                                    let host_click = host.clone();
-                                    let host_conn = host.clone();
-                                    let host_sftp = host.clone();
 
                                     div()
                                         .id(("host-card", id))
@@ -1926,7 +2087,7 @@ impl Render for HostsPage {
                                         .on_click(cx.listener(
                                             move |this, event: &ClickEvent, window, cx| {
                                                 this.handle_host_click(
-                                                    host_click.clone(),
+                                                    id,
                                                     event.click_count(),
                                                     window,
                                                     cx,
@@ -2043,13 +2204,9 @@ impl Render for HostsPage {
                                                                 .xsmall()
                                                                 .icon(Icon::Folder)
                                                                 .on_click(cx.listener(
-                                                                    move |_, _, _, cx| {
+                                                                    move |this, _, _, cx| {
                                                                         cx.stop_propagation();
-                                                                        cx.emit(
-                                                                            HostsEvent::OpenSftp(
-                                                                                host_sftp.clone(),
-                                                                            ),
-                                                                        );
+                                                                        this.emit_host_event(id, HostsEvent::OpenSftp, cx);
                                                                     },
                                                                 ))
                                                         }))
@@ -2059,13 +2216,9 @@ impl Render for HostsPage {
                                                                 .xsmall()
                                                                 .icon(Icon::Play)
                                                                 .on_click(cx.listener(
-                                                                    move |_, _, _, cx| {
+                                                                    move |this, _, _, cx| {
                                                                         cx.stop_propagation();
-                                                                        cx.emit(
-                                                                            HostsEvent::Connect(
-                                                                                host_conn.clone(),
-                                                                            ),
-                                                                        );
+                                                                        this.emit_host_event(id, HostsEvent::Connect, cx);
                                                                     },
                                                                 )),
                                                         ),
@@ -2087,6 +2240,22 @@ impl Render for HostsPage {
         } else {
             None
         };
+        let import_modal_el = self
+            .ssh_import_modal
+            .as_ref()
+            .map(|modal| self.render_ssh_import_modal(modal, colors, language, cx));
+
+        let body = div()
+            .id("hosts-scroll")
+            .flex_1()
+            .min_h_0()
+            .px(px(22.))
+            .py(px(16.))
+            .flex()
+            .flex_col()
+            .child(filter_bar.flex_shrink_0())
+            .child(content_body);
+        let body = if list_mode { body } else { body.overflow_y_scroll() };
 
         div()
             .relative()
@@ -2103,21 +2272,33 @@ impl Render for HostsPage {
                     .flex()
                     .flex_col()
                     .child(header)
-                    .child(
-                        div()
-                            .id("hosts-scroll")
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .px(px(22.))
-                            .py(px(16.))
-                            .flex()
-                            .flex_col()
-                            .child(filter_bar)
-                            .child(content_body),
-                    ),
+                    .child(body),
             )
             .children(inspector_el)
             .children(context_menu_el)
+            .children(import_modal_el)
     }
+}
+
+fn render_import_checkbox(checked: bool, colors: Colors) -> impl IntoElement {
+    div()
+        .w(px(16.))
+        .h(px(16.))
+        .rounded(px(4.))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .border_1()
+        .border_color(if checked {
+            rgb(colors.accent).into()
+        } else {
+            colors.hairline_strong()
+        })
+        .bg(if checked {
+            rgb(colors.accent)
+        } else {
+            transparent_black().into()
+        })
+        .children(checked.then(|| Icon::Check.render(px(10.), 0xffffff)))
 }

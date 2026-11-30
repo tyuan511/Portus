@@ -10,7 +10,6 @@ mod protocols;
 mod quick_connect;
 mod settings;
 mod sftp;
-mod sftp_view;
 mod ssh;
 mod sync;
 mod terminal;

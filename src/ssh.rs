@@ -11,9 +11,9 @@ use russh::keys::known_hosts::{check_known_hosts, learn_known_hosts};
 use russh::keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate, load_secret_key};
 use russh::{ChannelMsg, Disconnect, client};
 use tokio::runtime::Runtime;
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 
-use crate::settings::{HostProfile, HostProtocol};
+use crate::settings::{HostProfile, HostProtocol, Settings};
 
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 
@@ -208,7 +208,6 @@ pub enum SshControlRequest {
     DockerLogs(DockerLogRequest),
     ExecCommand(ExecCommandRequest),
     UploadBytes(UploadBytesRequest),
-    SetTelemetryActive(bool),
 }
 
 #[derive(Clone)]
@@ -220,10 +219,6 @@ impl SshControl {
     pub fn channel() -> (Self, mpsc::UnboundedReceiver<SshControlRequest>) {
         let (tx, rx) = mpsc::unbounded_channel();
         (Self { tx }, rx)
-    }
-
-    pub fn set_telemetry_active(&self, active: bool) {
-        let _ = self.tx.send(SshControlRequest::SetTelemetryActive(active));
     }
 
     pub fn fetch_docker_logs(
@@ -281,15 +276,17 @@ impl SshControl {
 impl SshTransport {
     pub fn spawn(
         host: HostProfile,
-        all_hosts: Vec<HostProfile>,
+        route: SshRoute,
         sink: TerminalSink,
         events: Sender<SshUiEvent>,
         control_rx: mpsc::UnboundedReceiver<SshControlRequest>,
+        telemetry_active: watch::Receiver<bool>,
     ) -> gpui_terminal::Result<Self> {
         let commands = Arc::new(CommandQueue::new());
         let receiver = Arc::clone(&commands);
         runtime().spawn(async move {
-            run_ssh_session(host, all_hosts, sink, events, receiver, control_rx).await;
+            run_ssh_session(host, route, sink, events, receiver, control_rx, telemetry_active)
+                .await;
         });
         Ok(Self { commands })
     }
@@ -337,19 +334,53 @@ struct JumpHop {
     encrypted_password: String,
 }
 
+/// The resolved jump hosts retained for a terminal's initial connection and reconnects.
+#[derive(Clone, Default)]
+pub(crate) struct SshRoute(Arc<[JumpHop]>);
+
+impl SshRoute {
+    pub(crate) fn prepare(host: &HostProfile, settings: &Settings) -> (HostProfile, Self) {
+        let host = settings.resolve_host_auth(host);
+        let route = if host.protocol == HostProtocol::Ssh {
+            let jumps = resolve_jump_chain_with_auth(&host, &settings.hosts, |hop| {
+                let hop = settings.resolve_host_auth(hop);
+                (hop.identity_file, hop.password)
+            });
+            Self(jumps.into())
+        } else {
+            Self::default()
+        };
+        (host, route)
+    }
+}
+
 fn resolve_jump_chain(host: &HostProfile, all_hosts: &[HostProfile]) -> Vec<JumpHop> {
+    resolve_jump_chain_with_auth(host, all_hosts, |hop| {
+        (hop.identity_file.clone(), hop.password.clone())
+    })
+}
+
+fn resolve_jump_chain_with_auth(
+    host: &HostProfile,
+    all_hosts: &[HostProfile],
+    auth: impl Fn(&HostProfile) -> (String, String),
+) -> Vec<JumpHop> {
+    if host.jump_host_id.is_none() && host.jump_host.trim().is_empty() {
+        return Vec::new();
+    }
     let mut visited = HashSet::new();
     if host.id != 0 {
         visited.insert(host.id);
     }
     let mut hops = Vec::new();
-    collect_jump_hops(host, all_hosts, &mut visited, &mut hops);
+    collect_jump_hops(host, all_hosts, &auth, &mut visited, &mut hops);
     hops
 }
 
 fn collect_jump_hops(
     host: &HostProfile,
     all_hosts: &[HostProfile],
+    auth: &impl Fn(&HostProfile) -> (String, String),
     visited: &mut HashSet<u64>,
     hops: &mut Vec<JumpHop>,
 ) {
@@ -359,7 +390,8 @@ fn collect_jump_hops(
             .iter()
             .find(|h| h.id == jid && h.protocol == HostProtocol::Ssh)
     {
-        collect_jump_hops(jump_profile, all_hosts, visited, hops);
+        collect_jump_hops(jump_profile, all_hosts, auth, visited, hops);
+        let (identity_file, encrypted_password) = auth(jump_profile);
         hops.push(JumpHop {
             username: if jump_profile.username.is_empty() {
                 host.username.clone()
@@ -368,8 +400,8 @@ fn collect_jump_hops(
             },
             host: jump_profile.address.clone(),
             port: jump_profile.port,
-            identity_file: jump_profile.identity_file.clone(),
-            encrypted_password: jump_profile.password.clone(),
+            identity_file,
+            encrypted_password,
         });
         return;
     }
@@ -386,19 +418,20 @@ fn collect_jump_hops(
             if jump_profile.id != 0 {
                 visited.insert(jump_profile.id);
             }
+            let (identity_file, encrypted_password) = auth(jump_profile);
             hops.push(JumpHop {
                 username: target.username,
                 host: target.host,
                 port: target.port,
-                identity_file: jump_profile.identity_file.clone(),
-                encrypted_password: jump_profile.password.clone(),
+                identity_file,
+                encrypted_password,
             });
         } else {
             hops.push(JumpHop {
                 username: target.username,
                 host: target.host,
                 port: target.port,
-                identity_file: host.identity_file.clone(),
+                identity_file: auth(host).0,
                 encrypted_password: String::new(),
             });
         }
@@ -606,7 +639,7 @@ fn parse_jump_targets(jump_host: &str, default_user: &str) -> Vec<JumpTarget> {
         .collect()
 }
 
-fn expand_tilde(raw: &str) -> PathBuf {
+pub(crate) fn expand_tilde(raw: &str) -> PathBuf {
     if let Some(relative) = raw.strip_prefix("~/")
         && let Some(home) = dirs::home_dir()
     {
@@ -965,7 +998,6 @@ pub(crate) async fn connect_target_with_forwarding(
     events: &Sender<SshUiEvent>,
     forwarded_tx: Option<mpsc::UnboundedSender<russh::Channel<russh::client::Msg>>>,
 ) -> Result<client::Handle<ClientHandler>, String> {
-    let config = client_config();
     let jumps = resolve_jump_chain(host, all_hosts);
     if !jumps.is_empty() && relay_command_lines(&host.jump_relay_command).next().is_some() {
         return Err(
@@ -974,7 +1006,17 @@ pub(crate) async fn connect_target_with_forwarding(
         );
     }
 
-    let current_session = connect_jump_chain(&jumps, &host.identity_file, &config, events)
+    connect_target_through(host, &jumps, events, forwarded_tx).await
+}
+
+async fn connect_target_through(
+    host: &HostProfile,
+    jumps: &[JumpHop],
+    events: &Sender<SshUiEvent>,
+    forwarded_tx: Option<mpsc::UnboundedSender<russh::Channel<russh::client::Msg>>>,
+) -> Result<client::Handle<ClientHandler>, String> {
+    let config = client_config();
+    let current_session = connect_jump_chain(jumps, &host.identity_file, &config, events)
         .await?
         .map(|(session, _)| session);
 
@@ -1392,13 +1434,14 @@ async fn run_relay_step(
 
 async fn run_ssh_session(
     host: HostProfile,
-    all_hosts: Vec<HostProfile>,
+    route: SshRoute,
     sink: TerminalSink,
     events: Sender<SshUiEvent>,
     rx: Arc<CommandQueue>,
     mut control_rx: mpsc::UnboundedReceiver<SshControlRequest>,
+    telemetry_active: watch::Receiver<bool>,
 ) {
-    let jumps = resolve_jump_chain(&host, &all_hosts);
+    let jumps = &route.0;
     let relay_commands: Vec<String> = relay_command_lines(&host.jump_relay_command)
         .map(str::to_owned)
         .collect();
@@ -1406,7 +1449,7 @@ async fn run_ssh_session(
 
     let (session, jump_endpoint) = if use_relay {
         let config = client_config();
-        match connect_jump_chain(&jumps, &host.identity_file, &config, &events).await {
+        match connect_jump_chain(jumps, &host.identity_file, &config, &events).await {
             Ok(Some((session, endpoint))) => (session, Some(endpoint)),
             Ok(None) => {
                 let _ = events
@@ -1422,7 +1465,7 @@ async fn run_ssh_session(
             }
         }
     } else {
-        match connect_target(&host, &all_hosts, &events).await {
+        match connect_target_through(&host, jumps, &events, None).await {
             Ok(session) => (session, None),
             Err(error) => {
                 let _ = events.send(SshUiEvent::Error(error)).await;
@@ -1629,8 +1672,6 @@ async fn run_ssh_session(
     let session = Arc::new(session);
     let mut control_task = None;
     let telemetry_task = if !use_relay {
-        let telemetry_active = Arc::new(AtomicBool::new(true));
-        let ctrl_telemetry_active = Arc::clone(&telemetry_active);
         let ctrl_session = Arc::clone(&session);
         control_task = Some(tokio::spawn(async move {
             while let Some(req) = control_rx.recv().await {
@@ -1662,9 +1703,6 @@ async fn run_ssh_session(
                             let _ = up_req.reply.send(res);
                         });
                     }
-                    SshControlRequest::SetTelemetryActive(active) => {
-                        ctrl_telemetry_active.store(active, Ordering::Relaxed);
-                    }
                 }
             }
         }));
@@ -1685,6 +1723,7 @@ async fn run_ssh_session(
                 relay_target_pw,
                 tele_events,
                 control_rx,
+                telemetry_active,
             )
             .await;
         }))
@@ -1708,7 +1747,6 @@ async fn run_ssh_session(
                             "Remote file upload is unavailable on this relay session.".to_owned(),
                         ));
                     }
-                    SshControlRequest::SetTelemetryActive(_) => {}
                 }
             }
         }));
@@ -1978,10 +2016,32 @@ async fn upload_remote_bytes(
     Ok(remote_path.to_owned())
 }
 
+async fn next_telemetry_probe(
+    visible: &mut watch::Receiver<bool>,
+    cadence: &mut tokio::time::Interval,
+) -> bool {
+    while visible.wait_for(|active| *active).await.is_ok() {
+        tokio::select! {
+            biased;
+            changed = visible.changed() => {
+                if changed.is_err() {
+                    return false;
+                }
+            }
+            _ = cadence.tick() => {
+                if *visible.borrow() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 async fn poll_telemetry_loop(
     session: Arc<client::Handle<ClientHandler>>,
     events: Sender<SshUiEvent>,
-    telemetry_active: Arc<AtomicBool>,
+    mut telemetry_active: watch::Receiver<bool>,
 ) {
     const MAX_PROBE_BYTES: usize = 16384;
     let cadence = Duration::from_secs(6);
@@ -1989,15 +2049,9 @@ async fn poll_telemetry_loop(
         tokio::time::Instant::now() + Duration::from_secs(1),
         cadence,
     );
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut out = Vec::with_capacity(MAX_PROBE_BYTES);
-    let mut probed_once = false;
-    loop {
-        interval.tick().await;
-        if probed_once && !telemetry_active.load(Ordering::Relaxed) {
-            continue;
-        }
-        probed_once = true;
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut out = Vec::new();
+    while next_telemetry_probe(&mut telemetry_active, &mut interval).await {
         let started = Instant::now();
         let Ok(mut ch) = session.channel_open_session().await else {
             break;
@@ -2176,98 +2230,92 @@ async fn poll_relay_telemetry_loop(
     target_password: Option<String>,
     events: Sender<SshUiEvent>,
     mut control_rx: mpsc::UnboundedReceiver<SshControlRequest>,
+    mut telemetry_active: watch::Receiver<bool>,
 ) {
-    let Ok(mut ch) = open_relay_target_shell(
-        &session,
-        &relay_commands,
-        relay_password.as_deref(),
-        &target_cmd,
-        target_password.as_deref(),
-    )
-    .await
-    else {
-        return;
+    let monitor = async {
+        if telemetry_active.wait_for(|active| *active).await.is_err() {
+            return;
+        }
+        let Ok(mut ch) = open_relay_target_shell(
+            &session,
+            &relay_commands,
+            relay_password.as_deref(),
+            &target_cmd,
+            target_password.as_deref(),
+        )
+        .await
+        else {
+            return;
+        };
+
+        let mut interval = tokio::time::interval(Duration::from_secs(6));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        while next_telemetry_probe(&mut telemetry_active, &mut interval).await {
+            let started = Instant::now();
+            match run_framed_relay_cmd(
+                &mut ch,
+                TELEMETRY_PROBE_CMD,
+                TELEMETRY_FRAME_BEGIN,
+                TELEMETRY_FRAME_END,
+                24576,
+                Duration::from_secs(10),
+            )
+            .await
+            {
+                Ok(Some(payload)) => {
+                    let latency_ms =
+                        u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
+                    if let Some(tele) = parse_telemetry(&payload, latency_ms)
+                        && events.send(SshUiEvent::Telemetry(tele)).await.is_err()
+                    {
+                        break;
+                    }
+                }
+                Ok(None) => {}
+                Err(()) => break,
+            }
+        }
+        let _ = ch.close().await;
     };
 
-    let mut interval = tokio::time::interval(Duration::from_secs(6));
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut telemetry_active = true;
-    let mut probed_once = false;
-
-    loop {
-        tokio::select! {
-            _ = interval.tick() => {
-                if probed_once && !telemetry_active {
-                    continue;
+    let controls = async {
+        while let Some(req) = control_rx.recv().await {
+            match req {
+                SshControlRequest::DockerLogs(log_req) => {
+                    let log_session = Arc::clone(&session);
+                    let log_relay_commands = relay_commands.clone();
+                    let log_relay_password = relay_password.clone();
+                    let log_target_cmd = target_cmd.clone();
+                    let log_target_password = target_password.clone();
+                    tokio::spawn(async move {
+                        let result = exec_relay_docker_logs(
+                            log_session,
+                            log_relay_commands,
+                            log_relay_password,
+                            log_target_cmd,
+                            log_target_password,
+                            log_req.container,
+                            log_req.tail,
+                            log_req.timestamps,
+                        )
+                        .await;
+                        let _ = log_req.reply.send(result);
+                    });
                 }
-                probed_once = true;
-                let started = Instant::now();
-                match run_framed_relay_cmd(
-                    &mut ch,
-                    TELEMETRY_PROBE_CMD,
-                    TELEMETRY_FRAME_BEGIN,
-                    TELEMETRY_FRAME_END,
-                    24576,
-                    Duration::from_secs(10),
-                )
-                .await
-                {
-                    Ok(Some(payload)) => {
-                        let latency_ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
-                        if let Some(tele) = parse_telemetry(&payload, latency_ms)
-                            && events.send(SshUiEvent::Telemetry(tele)).await.is_err()
-                        {
-                            break;
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(()) => break,
+                SshControlRequest::ExecCommand(exec_req) => {
+                    let _ = exec_req.reply.send(Err(
+                        "Remote command execution is unavailable on relay sessions.".to_owned(),
+                    ));
                 }
-            }
-            req = control_rx.recv() => {
-                let Some(req) = req else {
-                    break;
-                };
-                match req {
-                    SshControlRequest::DockerLogs(log_req) => {
-                        let log_session = Arc::clone(&session);
-                        let log_relay_commands = relay_commands.clone();
-                        let log_relay_password = relay_password.clone();
-                        let log_target_cmd = target_cmd.clone();
-                        let log_target_password = target_password.clone();
-                        tokio::spawn(async move {
-                            let result = exec_relay_docker_logs(
-                                log_session,
-                                log_relay_commands,
-                                log_relay_password,
-                                log_target_cmd,
-                                log_target_password,
-                                log_req.container,
-                                log_req.tail,
-                                log_req.timestamps,
-                            )
-                            .await;
-                            let _ = log_req.reply.send(result);
-                        });
-                    }
-                    SshControlRequest::ExecCommand(exec_req) => {
-                        let _ = exec_req.reply.send(Err(
-                            "Remote command execution is unavailable on relay sessions.".to_owned(),
-                        ));
-                    }
-                    SshControlRequest::UploadBytes(up_req) => {
-                        let _ = up_req.reply.send(Err(
-                            "Remote file upload is unavailable on relay sessions.".to_owned(),
-                        ));
-                    }
-                    SshControlRequest::SetTelemetryActive(active) => {
-                        telemetry_active = active;
-                    }
+                SshControlRequest::UploadBytes(up_req) => {
+                    let _ = up_req.reply.send(Err(
+                        "Remote file upload is unavailable on relay sessions.".to_owned(),
+                    ));
                 }
             }
         }
-    }
-    let _ = ch.close().await;
+    };
+    tokio::join!(monitor, controls);
 }
 
 async fn wait_headless_prompt(
@@ -2492,6 +2540,38 @@ mod tests {
     use std::thread;
 
     #[test]
+    fn telemetry_waits_for_visibility_and_resumes_after_an_idle_interval() {
+        runtime().block_on(async {
+            let (visibility, mut active) = watch::channel(false);
+            let mut cadence = tokio::time::interval(Duration::from_millis(10));
+            cadence.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let pause = Duration::from_millis(30);
+            let resume = Duration::from_secs(2);
+
+            // Hidden at startup, and again after a successful foreground probe.
+            for _ in 0..2 {
+                assert!(
+                    tokio::time::timeout(pause, next_telemetry_probe(&mut active, &mut cadence))
+                        .await
+                        .is_err()
+                );
+                visibility.send_replace(true);
+                assert!(
+                    tokio::time::timeout(resume, next_telemetry_probe(&mut active, &mut cadence))
+                        .await
+                        .unwrap()
+                );
+                visibility.send_replace(false);
+            }
+
+            // The last published value can still be true when the terminal closes.
+            visibility.send_replace(true);
+            drop(visibility);
+            assert!(!next_telemetry_probe(&mut active, &mut cadence).await);
+        });
+    }
+
+    #[test]
     fn command_queue_coalesces_input_and_keeps_latest_resize() {
         let queue = CommandQueue::new();
         assert!(queue.push_data(b"printf "));
@@ -2540,6 +2620,50 @@ mod tests {
     }
 
     #[test]
+    fn terminal_route_keeps_linked_credentials_on_each_hop() {
+        use crate::settings::{KeychainEntry, KeychainKind};
+
+        let mut host = sample_host(1, "Target", "target.example", "deploy", 22);
+        let mut jump = sample_host(2, "Bastion", "jump.example", "relay", 2200);
+        host.jump_host_id = Some(jump.id);
+        host.jump_relay_keychain_id = Some(8);
+        jump.jump_host = "edge.example:3000".into();
+        jump.keychain_id = Some(7);
+        jump.identity_file = "/keys/old".into();
+        let settings = Settings {
+            hosts: vec![jump],
+            keychain: vec![
+                KeychainEntry {
+                    id: 7,
+                    name: "Bastion key".into(),
+                    kind: KeychainKind::SshKey,
+                    key_path: "/keys/bastion".into(),
+                    secret: String::new(),
+                    notes: String::new(),
+                },
+                KeychainEntry {
+                    id: 8,
+                    name: "Relay password".into(),
+                    kind: KeychainKind::Password,
+                    key_path: String::new(),
+                    secret: "relay-secret".into(),
+                    notes: String::new(),
+                },
+            ],
+            ..Settings::default()
+        };
+
+        let (host, route) = SshRoute::prepare(&host, &settings);
+        assert_eq!(host.jump_relay_password, "relay-secret");
+        assert_eq!(route.0.len(), 2);
+        assert_eq!(route.0[0].host, "edge.example");
+        assert_eq!(route.0[0].port, 3000);
+        assert_eq!(route.0[0].identity_file, "/keys/bastion");
+        assert_eq!(route.0[1].host, "jump.example");
+        assert_eq!(route.0[1].identity_file, "/keys/bastion");
+    }
+
+    #[test]
     fn sftp_requires_ssh_without_an_interactive_jump_relay() {
         let mut host = sample_host(1, "Target", "target.example", "deploy", 22);
         assert!(supports_sftp(&host, &[]));
@@ -2576,6 +2700,7 @@ mod tests {
         capture: Arc<PtyBenchCapture>,
         prompt_task: tokio::task::JoinHandle<()>,
         echoed: Receiver<Instant>,
+        _telemetry_active: watch::Sender<bool>,
     }
 
     fn wait_for_output(capture: &PtyBenchCapture, marker: &[u8], timeout: Duration) -> bool {
@@ -2637,6 +2762,8 @@ mod tests {
             }
         });
         let (_, control_rx) = SshControl::channel();
+        let route = SshRoute(resolve_jump_chain(&host, &all_hosts).into());
+        let (telemetry_active, visibility) = watch::channel(true);
         let terminal = TerminalBuilder::new()
             .size(GridSize {
                 columns: 120,
@@ -2661,13 +2788,16 @@ mod tests {
                     }
                 }
             })
-            .connect(|sink| SshTransport::spawn(host, all_hosts, sink, events, control_rx))
+            .connect(|sink| {
+                SshTransport::spawn(host, route, sink, events, control_rx, visibility)
+            })
             .expect("PTY benchmark transport");
         PtyBenchTerminal {
             terminal,
             capture,
             prompt_task,
             echoed: echoed_rx,
+            _telemetry_active: telemetry_active,
         }
     }
 

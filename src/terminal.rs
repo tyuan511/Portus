@@ -34,7 +34,7 @@ use crate::settings::{
     BellMode, CursorStyle, HostProfile, HostProtocol, Language, LineHeightPreset, ScrollbackLimit,
     Settings, ShellSettings,
 };
-use crate::ssh::{ServerTelemetry, SshControl, SshTransport, SshUiEvent};
+use crate::ssh::{ServerTelemetry, SshControl, SshRoute, SshTransport, SshUiEvent};
 use crate::theme::{Colors, Theme};
 
 static NEXT_SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -236,10 +236,11 @@ pub struct TerminalSession {
     attention_banner: Option<(String, String)>,
     last_output_ms: Arc<AtomicU64>,
     ssh_host: Option<HostProfile>,
-    ssh_hosts: Vec<HostProfile>,
+    ssh_route: SshRoute,
     ssh_control: Option<SshControl>,
+    telemetry_active: Option<tokio::sync::watch::Sender<bool>>,
     connected: bool,
-    telemetry: Option<ServerTelemetry>,
+    telemetry: Option<Arc<ServerTelemetry>>,
     status: Option<TerminalStatus>,
     prompt_sub: Option<Subscription>,
     search_open: bool,
@@ -309,8 +310,9 @@ impl TerminalSession {
                     unread_attention: false,
                     attention_banner: None,
                     last_output_ms,
+                    telemetry_active: None,
                     ssh_host: None,
-                    ssh_hosts: Vec::new(),
+                    ssh_route: SshRoute::default(),
                     ssh_control: None,
                     connected: false,
                     telemetry: None,
@@ -352,8 +354,9 @@ impl TerminalSession {
             unread_attention: false,
             attention_banner: None,
             last_output_ms,
+            telemetry_active: None,
             ssh_host: None,
-            ssh_hosts: Vec::new(),
+            ssh_route: SshRoute::default(),
             ssh_control: None,
             connected: true,
             telemetry: None,
@@ -375,7 +378,7 @@ impl TerminalSession {
     pub fn ssh(
         config: TerminalConfig,
         host: HostProfile,
-        all_hosts: Vec<HostProfile>,
+        route: SshRoute,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -393,8 +396,10 @@ impl TerminalSession {
             unread_attention: false,
             attention_banner: None,
             last_output_ms: Arc::new(AtomicU64::new(0)),
+            telemetry_active: (host.protocol == HostProtocol::Ssh)
+                .then(|| tokio::sync::watch::Sender::new(false)),
             ssh_host: Some(host),
-            ssh_hosts: all_hosts,
+            ssh_route: route,
             ssh_control: None,
             connected: false,
             telemetry: None,
@@ -427,10 +432,10 @@ impl TerminalSession {
 
         let (ui_tx, ui_rx) = async_channel::bounded::<SshUiEvent>(64);
         let protocol = host.protocol;
-        let all_hosts = self.ssh_hosts.clone();
-        let (control, mut control_rx_opt) = if protocol == HostProtocol::Ssh {
+        let route = self.ssh_route.clone();
+        let (control, mut control_rx_opt) = if let Some(active) = &self.telemetry_active {
             let (ctrl, rx) = SshControl::channel();
-            (Some(ctrl), Some(rx))
+            (Some(ctrl), Some((rx, active.subscribe())))
         } else {
             (None, None)
         };
@@ -442,8 +447,9 @@ impl TerminalSession {
             })
             .connect(|sink| match protocol {
                 HostProtocol::Ssh => {
-                    let rx = control_rx_opt.take().expect("ssh control rx");
-                    SshTransport::spawn(host, all_hosts, sink, ui_tx, rx).map(SessionTransport::Ssh)
+                    let (rx, active) = control_rx_opt.take().expect("ssh control rx");
+                    SshTransport::spawn(host, route, sink, ui_tx, rx, active)
+                        .map(SessionTransport::Ssh)
                 }
                 HostProtocol::Telnet => {
                     TelnetTransport::spawn(host.address, host.port, sink)
@@ -528,7 +534,7 @@ impl TerminalSession {
                 self.focus.focus(window, cx);
             }
             SshUiEvent::Telemetry(tele) => {
-                self.telemetry = Some(tele);
+                self.telemetry = Some(Arc::new(tele));
             }
             SshUiEvent::Prompt(prompt) => {
                 self.prompt_sub =
@@ -714,13 +720,13 @@ impl TerminalSession {
         )
     }
 
-    pub fn telemetry(&self) -> Option<&ServerTelemetry> {
-        self.telemetry.as_ref()
+    pub fn telemetry(&self) -> Option<Arc<ServerTelemetry>> {
+        self.telemetry.clone()
     }
 
     pub fn set_telemetry_active(&self, active: bool) {
-        if let Some(ctrl) = &self.ssh_control {
-            ctrl.set_telemetry_active(active);
+        if let Some(visibility) = &self.telemetry_active {
+            visibility.send_replace(active);
         }
     }
 

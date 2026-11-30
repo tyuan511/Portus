@@ -9,12 +9,17 @@ use crate::settings::HostProfile;
 use crate::ssh::{SshPrompt, SshUiEvent, connect_target, runtime};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RemoteEntry {
+pub struct FileEntry {
     pub name: String,
     pub path: String,
     pub is_dir: bool,
     pub size: u64,
-    pub permissions: Option<u32>,
+}
+
+impl FileEntry {
+    pub fn sort(entries: &mut [Self]) {
+        entries.sort_by_cached_key(|entry| (!entry.is_dir, entry.name.to_lowercase()));
+    }
 }
 
 #[derive(Debug)]
@@ -23,11 +28,11 @@ pub enum SftpEvent {
     Prompt(SshPrompt),
     Ready {
         path: String,
-        entries: Vec<RemoteEntry>,
+        entries: Vec<FileEntry>,
     },
     Listed {
         path: String,
-        entries: Vec<RemoteEntry>,
+        entries: Vec<FileEntry>,
     },
     Status(String),
     Error(String),
@@ -42,6 +47,7 @@ pub enum SftpRequest {
     Close,
 }
 
+#[derive(Clone)]
 pub struct SftpClient {
     tx: mpsc::UnboundedSender<SftpRequest>,
 }
@@ -84,9 +90,9 @@ pub fn parent_remote_path(dir: &str) -> String {
     }
 }
 
-async fn read_remote_dir(sftp: &SftpSession, path: &str) -> Result<Vec<RemoteEntry>, String> {
+async fn read_remote_dir(sftp: &SftpSession, path: &str) -> Result<Vec<FileEntry>, String> {
     let dir = sftp.read_dir(path).await.map_err(|e| e.to_string())?;
-    let mut entries: Vec<RemoteEntry> = dir
+    let mut entries: Vec<FileEntry> = dir
         .filter_map(|entry| {
             let name = entry.file_name();
             if name == "." || name == ".." {
@@ -95,21 +101,15 @@ async fn read_remote_dir(sftp: &SftpSession, path: &str) -> Result<Vec<RemoteEnt
             let meta = entry.metadata();
             let is_dir = meta.is_dir();
             let size = meta.size.unwrap_or(0);
-            let permissions = meta.permissions;
-            Some(RemoteEntry {
+            Some(FileEntry {
                 path: join_remote_path(path, &name),
                 name,
                 is_dir,
                 size,
-                permissions,
             })
         })
         .collect();
-    entries.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
+    FileEntry::sort(&mut entries);
     Ok(entries)
 }
 

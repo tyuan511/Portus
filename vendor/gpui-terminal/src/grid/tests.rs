@@ -256,3 +256,67 @@ fn word_and_line_selection_capture_expected_text() {
     grid.start_line_selection(2, 0);
     assert_eq!(grid.selection_text().as_deref(), Some("hello world\n"));
 }
+
+#[test]
+fn indexes_overlapping_highlights_in_scrollback_and_keeps_the_active_match() {
+    let mut grid = grid(20, 3);
+    grid.feed(b"one\r\ntwo\r\nthree\r\n");
+    assert_eq!(grid.history_size(), 1);
+
+    let active = SearchMatch { line:      0,
+                               col_start: 1,
+                               col_end:   2, };
+    grid.set_search_highlights(vec![SearchMatch { line:      1,
+                                                  col_start: 0,
+                                                  col_end:   2, },
+                                    active,
+                                    SearchMatch { line:      -1,
+                                                  col_start: 0,
+                                                  col_end:   2, },
+                                    SearchMatch { line:      0,
+                                                  col_start: 0,
+                                                  col_end:   1, }],
+                               Some(1));
+    assert_eq!(grid.search_highlights_for_row(0).at_column(0),
+               SearchHighlight::Match);
+    assert_eq!(grid.search_highlights_for_row(0).at_column(1),
+               SearchHighlight::Active);
+    assert_eq!(grid.search_highlights_for_row(2).at_column(1),
+               SearchHighlight::None);
+
+    grid.feed(b"four\r\n");
+    assert!(grid.scroll_to_line(-2));
+    assert_eq!(grid.search_highlights_for_row(0).at_column(1),
+               SearchHighlight::Match);
+    assert_eq!(grid.search_highlights_for_row(1).at_column(1),
+               SearchHighlight::Active);
+    assert_eq!(grid.search_highlights_for_row(1).at_column(3),
+               SearchHighlight::None);
+    grid.clear_search_highlights();
+    assert_eq!(grid.search_highlights_for_row(1).at_column(1),
+               SearchHighlight::None);
+}
+
+#[test]
+fn scrollback_search_keeps_case_folding_and_repeated_match_columns() {
+    let mut grid = grid(24, 2);
+    grid.feed("Aİ Bİ\r\nERROR error\r\nΟΣ οσ".as_bytes());
+    assert_eq!(grid.search_all("İ"),
+               [SearchMatch { line:      -1,
+                              col_start: 1,
+                              col_end:   2, },
+                SearchMatch { line:      -1,
+                              col_start: 5,
+                              col_end:   6, }]);
+    assert_eq!(grid.search_all("error"),
+               [SearchMatch { line:      0,
+                              col_start: 0,
+                              col_end:   4, },
+                SearchMatch { line:      0,
+                              col_start: 6,
+                              col_end:   10, }]);
+    assert_eq!(grid.search_all("ΟΣ"),
+               [SearchMatch { line:      1,
+                              col_start: 0,
+                              col_end:   1, }]);
+}

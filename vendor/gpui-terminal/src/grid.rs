@@ -18,6 +18,11 @@ use crate::keys::KeyModes;
 use crate::osc::{OscEvent, OscScanner, ShellMark};
 use crate::view::TerminalPalette;
 
+mod search;
+pub use search::SearchMatch;
+pub(crate) use search::SearchHighlight;
+use search::SearchHighlights;
+
 const MAX_PROMPT_MARKS: usize = 512;
 const SYNC_UPDATE_TIMEOUT: Duration = Duration::from_millis(80);
 
@@ -44,23 +49,6 @@ impl Dimensions for GridSize {
     }
 }
 
-/// A search match within the grid (including scrollback, where `line < 0`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SearchMatch {
-    /// Grid line index (`0..rows` for live screen, `-history..0` for scrollback).
-    pub line:      i32,
-    pub col_start: usize,
-    pub col_end:   usize,
-}
-
-/// Visual highlight state for a cell during terminal search.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SearchHighlight {
-    None,
-    Match,
-    Active,
-}
-
 /// Forwards `alacritty_terminal` events to a channel the grid drains after
 /// each feed. `EventListener::send_event` takes `&self`, so a channel - not a
 /// `Vec` - is the simplest way to record them without a lock.
@@ -83,9 +71,7 @@ pub struct Grid {
     osc_events:        Vec<OscEvent>,
     /// Recorded OSC 133;A prompt start lines (adjusted as scrollback grows).
     prompt_marks:      Vec<i32>,
-    /// Active search matches & selected match index for rendering highlights.
-    search_matches:    Vec<SearchMatch>,
-    search_active:     Option<usize>,
+    search_highlights: SearchHighlights,
     /// Current theme palette used to answer OSC 10/11/12/4 color queries.
     palette:           TerminalPalette,
     /// Measured cell size in pixels for XTWINOPS text-area size queries.
@@ -120,8 +106,7 @@ impl Grid {
                osc_scanner: OscScanner::default(),
                osc_events: Vec::new(),
                prompt_marks: Vec::new(),
-               search_matches: Vec::new(),
-               search_active: None,
+               search_highlights: SearchHighlights::default(),
                palette: TerminalPalette::default(),
                cell_size_px: (8, 16),
                sync_started: None,
@@ -174,10 +159,7 @@ impl Grid {
                 *mark -= hist_delta;
             }
             self.prompt_marks.retain(|&m| m >= min_line);
-            for m in &mut self.search_matches {
-                m.line -= hist_delta;
-            }
-            self.search_matches.retain(|m| m.line >= min_line);
+            self.search_highlights.shift_lines(hist_delta, min_line);
         }
 
         for ev in new_osc {
@@ -357,71 +339,6 @@ impl Grid {
         self.term.mode().contains(TermMode::BRACKETED_PASTE)
     }
 
-    /// Searches the entire terminal buffer (scrollback + visible screen)
-    /// case-insensitively and returns all matches in chronological order.
-    pub fn search_all(&self, query: &str) -> Vec<SearchMatch> {
-        let query_lower = query.to_lowercase();
-        if query_lower.is_empty() {
-            return Vec::new();
-        }
-        let history = self.history_size() as i32;
-        let rows = self.size().rows as i32;
-        let col_len = query_lower.chars().count();
-        let mut found = Vec::new();
-        for line in -history..rows {
-            let text = self.line_text(line);
-            if text.is_empty() {
-                continue;
-            }
-            let lower = text.to_lowercase();
-            let mut start = 0;
-            while let Some(pos) = lower[start..].find(&query_lower) {
-                let byte_start = start + pos;
-                let col_start = lower[..byte_start].chars().count();
-                let col_end = col_start + col_len.saturating_sub(1);
-                found.push(SearchMatch { line,
-                                         col_start,
-                                         col_end });
-                start = byte_start + query_lower.len().max(1);
-            }
-        }
-        found
-    }
-
-    /// Sets the search matches to highlight on the terminal canvas.
-    pub fn set_search_highlights(&mut self, matches: Vec<SearchMatch>, active: Option<usize>) {
-        self.search_matches = matches;
-        self.search_active = active;
-        self.dirty = true;
-    }
-
-    /// Clears all search highlights.
-    pub fn clear_search_highlights(&mut self) {
-        if !self.search_matches.is_empty() || self.search_active.is_some() {
-            self.search_matches.clear();
-            self.search_active = None;
-            self.dirty = true;
-        }
-    }
-
-    /// Returns the search highlight state for a visible cell `(column, row)`.
-    pub(crate) fn search_highlight_at(&self, column: usize, row: usize) -> SearchHighlight {
-        if self.search_matches.is_empty() {
-            return SearchHighlight::None;
-        }
-        let line = self.point_at(column, row).line.0;
-        let mut state = SearchHighlight::None;
-        for (idx, m) in self.search_matches.iter().enumerate() {
-            if m.line == line && column >= m.col_start && column <= m.col_end {
-                if self.search_active == Some(idx) {
-                    return SearchHighlight::Active;
-                }
-                state = SearchHighlight::Match;
-            }
-        }
-        state
-    }
-
     /// Returns an OSC 8 hyperlink URI at visible cell `(column, row)`, if any.
     pub fn hyperlink_at(&self, column: usize, row: usize) -> Option<String> {
         let size = self.size();
@@ -503,15 +420,6 @@ impl Grid {
     /// the scrollback.
     pub fn row_text(&self, row: usize) -> String {
         let mut text: String = self.row_cells(row).map(|cell| cell.c).collect();
-        text.truncate(text.trim_end_matches(' ').len());
-        text
-    }
-
-    fn line_text(&self, line: i32) -> String {
-        let mut text: String = self.term.grid()[Line(line)]
-            .into_iter()
-            .map(|cell| cell.c)
-            .collect();
         text.truncate(text.trim_end_matches(' ').len());
         text
     }

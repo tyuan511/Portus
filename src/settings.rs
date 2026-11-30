@@ -1,7 +1,10 @@
+mod session_writer;
+pub(crate) use session_writer::SessionWriter;
+
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, BufReader, BufWriter, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -414,24 +417,23 @@ impl HostProfile {
 }
 
 pub fn group_hosts<'a>(hosts: impl IntoIterator<Item = &'a HostProfile>) -> Vec<(String, Vec<&'a HostProfile>)> {
-    let mut by_group: std::collections::BTreeMap<String, Vec<&'a HostProfile>> =
+    let mut by_group: std::collections::BTreeMap<&'a str, Vec<&'a HostProfile>> =
         std::collections::BTreeMap::new();
     for host in hosts {
         by_group
-            .entry(host.group.trim().to_owned())
+            .entry(host.group.trim())
             .or_default()
             .push(host);
     }
-    let mut groups: Vec<_> = by_group.into_iter().collect();
+    let mut groups: Vec<_> = by_group
+        .into_iter()
+        .map(|(group, hosts)| (group.to_owned(), hosts))
+        .collect();
     for (_, items) in &mut groups {
         items.sort_by_cached_key(|host| host.name.to_lowercase());
     }
     // Put ungrouped hosts ("") first, then named groups alphabetically.
-    groups.sort_by(|(a, _), (b, _)| match (a.is_empty(), b.is_empty()) {
-        (true, false) => std::cmp::Ordering::Less,
-        (false, true) => std::cmp::Ordering::Greater,
-        _ => a.to_lowercase().cmp(&b.to_lowercase()),
-    });
+    groups.sort_by_cached_key(|(name, _)| (!name.is_empty(), name.to_lowercase()));
     groups
 }
 
@@ -959,6 +961,7 @@ impl Settings {
 
 pub struct SettingsStore {
     path: Result<PathBuf, String>,
+    revision: u64,
     pub current: Settings,
 }
 
@@ -973,6 +976,7 @@ impl SettingsStore {
     fn unavailable(error: impl Into<String>) -> Self {
         Self {
             path: Err(error.into()),
+            revision: 0,
             current: Settings::default(),
         }
     }
@@ -980,7 +984,7 @@ impl SettingsStore {
     fn load(path: PathBuf) -> io::Result<Self> {
         let (mut current, had_next_snippet_id): (Settings, bool) = match File::open(&path) {
             Ok(file) => {
-                let document: serde_json::Value = serde_json::from_reader(file)?;
+                let document: serde_json::Value = serde_json::from_reader(BufReader::new(file))?;
                 let had_next_snippet_id = document.get("next_snippet_id").is_some();
                 (serde_json::from_value(document)?, had_next_snippet_id)
             }
@@ -1003,12 +1007,17 @@ impl SettingsStore {
         }
         Ok(Self {
             path: Ok(path),
+            revision: 0,
             current,
         })
     }
 
     pub fn load_error(&self) -> Option<&str> {
         self.path.as_ref().err().map(String::as_str)
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn settings_path(&self) -> Option<&Path> {
@@ -1023,21 +1032,26 @@ impl SettingsStore {
         let path = self.path.as_ref().map_err(Clone::clone)?;
         let mut next = self.current.clone();
         change(&mut next);
-        Self::write(path, &next).map_err(|error| format!("Could not save settings. {error}"))?;
+        write_config_json(path, &next).map_err(|error| format!("Could not save settings. {error}"))?;
         self.current = next;
+        self.revision = self.revision.wrapping_add(1);
         Ok(())
     }
+}
 
-    fn write(path: &Path, next: &Settings) -> io::Result<()> {
-        let parent = path.parent().expect("settings path includes its directory");
-        fs::create_dir_all(parent)?;
-        let mut file = tempfile::NamedTempFile::new_in(parent)?;
-        serde_json::to_writer_pretty(file.as_file_mut(), next)?;
-        file.write_all(b"\n")?;
-        file.as_file().sync_all()?;
-        file.persist(path)?;
-        Ok(())
+fn write_config_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
+    let parent = path.parent().expect("config path includes its directory");
+    fs::create_dir_all(parent)?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    {
+        let mut output = BufWriter::new(file.as_file_mut());
+        serde_json::to_writer_pretty(&mut output, value)?;
+        output.write_all(b"\n")?;
+        output.flush()?;
     }
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1082,9 +1096,9 @@ pub enum SavedTab {
         #[serde(default)]
         active_pane: usize,
     },
-    Sftp {
-        host: SavedHostRef,
-    },
+    // Only used to recognize obsolete standalone file-transfer tabs on load.
+    #[serde(rename = "sftp", skip_serializing)]
+    LegacySftp,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1098,24 +1112,51 @@ pub struct SavedSession {
 impl SavedSession {
     pub fn load_from_dir(dir: &Path) -> Option<Self> {
         let file = File::open(dir.join(SESSION_FILE)).ok()?;
-        serde_json::from_reader(file).ok()
+        let mut session: Self = serde_json::from_reader(BufReader::new(file)).ok()?;
+        let active = session
+            .tabs
+            .iter()
+            .take(session.active)
+            .filter(|tab| matches!(tab, SavedTab::Terminal { .. }))
+            .count();
+        session
+            .tabs
+            .retain(|tab| matches!(tab, SavedTab::Terminal { .. }));
+        session.active = active.min(session.tabs.len().saturating_sub(1));
+        Some(session)
     }
 
     pub fn save_to_dir(&self, dir: &Path) -> io::Result<()> {
-        fs::create_dir_all(dir)?;
-        let path = dir.join(SESSION_FILE);
-        let mut file = tempfile::NamedTempFile::new_in(dir)?;
-        serde_json::to_writer_pretty(file.as_file_mut(), self)?;
-        file.write_all(b"\n")?;
-        file.as_file().sync_all()?;
-        file.persist(path)?;
-        Ok(())
+        write_config_json(&dir.join(SESSION_FILE), self)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restores_terminal_tabs_around_legacy_sftp_tabs() {
+        let dir = tempfile::tempdir().unwrap();
+        let terminal = serde_json::json!({"kind":"terminal", "panes":[{"type":"local"}]});
+        let sftp = serde_json::json!({"kind":"sftp", "host":{"source":"saved", "id":42}});
+        for (tabs, active, expected_len, expected_active) in [
+            (vec![&sftp, &terminal, &sftp, &terminal], 3, 2, 1),
+            (vec![&terminal, &sftp, &terminal], 1, 2, 1),
+            (vec![&terminal, &sftp], 1, 1, 0),
+            (vec![&sftp], 0, 0, 0),
+        ] {
+            let old = serde_json::json!({"tabs": tabs, "active": active});
+            fs::write(dir.path().join(SESSION_FILE), old.to_string()).unwrap();
+            let session = SavedSession::load_from_dir(dir.path()).unwrap();
+            assert_eq!(
+                (session.tabs.len(), session.active),
+                (expected_len, expected_active)
+            );
+            session.save_to_dir(dir.path()).unwrap();
+            assert_eq!(SavedSession::load_from_dir(dir.path()).unwrap(), session);
+        }
+    }
 
     #[test]
     fn migrates_legacy_settings_with_their_key_and_preserves_portus_changes() {
@@ -1254,11 +1295,13 @@ mod tests {
         File::create(&parent).unwrap();
         let mut store = SettingsStore {
             path: Ok(parent.join("settings.json")),
+            revision: 0,
             current: Settings::default(),
         };
 
         assert!(store.update(|settings| settings.opacity = 50).is_err());
         assert_eq!(store.current.opacity, 100);
+        assert_eq!(store.revision(), 0);
     }
 
     #[test]
@@ -1363,18 +1406,15 @@ mod tests {
                     }],
                     active_pane: 0,
                 },
-                SavedTab::Sftp {
-                    host: SavedHostRef::from_host(&saved_host),
-                },
             ],
-            active: 2,
+            active: 1,
             in_vault: false,
         };
 
         session.save_to_dir(dir.path()).unwrap();
         let loaded = SavedSession::load_from_dir(dir.path()).unwrap();
-        assert_eq!(loaded.tabs.len(), 3);
-        assert_eq!(loaded.active, 2);
+        assert_eq!(loaded.tabs.len(), 2);
+        assert_eq!(loaded.active, 1);
         assert!(!loaded.in_vault);
 
         // Saved host resolves from current settings; deleted host returns None.

@@ -295,7 +295,6 @@
     }
     .tab-dot.online { background: var(--green); box-shadow: 0 0 6px var(--green-soft); }
     .tab-dot.local { background: var(--text-tertiary); }
-    .tab-dot.sftp { background: var(--accent); }
     .tab-label {
       white-space: nowrap;
       overflow: hidden;
@@ -1085,37 +1084,6 @@
     .tele-stat { display: flex; flex-direction: column; gap: 2px; }
     .tele-stat span:first-child { font-size: 10px; color: var(--text-tertiary); }
     .tele-stat span:last-child { font-size: 11.5px; font-family: var(--font-mono); color: var(--text-primary); }
-
-    /* ================= FULL DUAL-PANE SFTP MODE ================= */
-    .sftp-layout {
-      display: none;
-      width: 100%;
-      height: 100%;
-      flex-direction: column;
-      background: var(--content-bg);
-    }
-    .sftp-layout.visible { display: flex; }
-    .sftp-panes {
-      flex: 1;
-      min-height: 0;
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-    }
-    .sftp-pane {
-      display: flex;
-      flex-direction: column;
-      min-height: 0;
-      padding: 12px 14px;
-      gap: 8px;
-    }
-    .sftp-pane:first-child { border-right: 0.5px solid var(--hairline); }
-    .sftp-pane-header {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      font-size: 12px;
-      font-weight: 600;
-    }
 
     /* ================= CMD+K COMMAND PALETTE ================= */
     .cmdk-backdrop {
@@ -1987,11 +1955,6 @@
           <span class="tab-label">local · zsh</span>
           <span class="tab-close" onclick="event.stopPropagation(); showToast(t('Closed local terminal', '关闭本地终端'))">×</span>
         </div>
-        <div class="session-tab" id="tabSftp" onclick="switchMode('sftp')">
-          <span class="tab-dot sftp"></span>
-          <span class="tab-label">SFTP · prod-api-01</span>
-          <span class="tab-close" onclick="event.stopPropagation(); showToast(t('Closed SFTP tab', '关闭 SFTP 标签'))">×</span>
-        </div>
         <button class="icon-btn" id="btnNewTabMenu" title="新建标签 (⌘T)" onclick="toggleNewTabMenu(event)">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M12 5v14M5 12h14"/></svg>
         </button>
@@ -2097,7 +2060,7 @@
           </div>
           <div class="inspector-body" id="inspectorBody"></div>
           <div class="inspector-footer" id="inspectorFooter">
-            <button class="btn" onclick="switchMode('sftp'); closeInspector()">打开 SFTP</button>
+            <button class="btn" onclick="openSftpDrawer(); closeInspector()">打开 SFTP</button>
             <div style="display:flex;gap:6px">
               <button class="btn" onclick="showToast('已保存主机配置'); closeInspector()">保存</button>
               <button class="btn primary" onclick="switchMode('ssh'); closeInspector()">连接</button>
@@ -2154,9 +2117,6 @@
             <div class="drawer-header">
               <span class="drawer-title" id="drawerTitle">SFTP 文件</span>
               <div style="display:flex;gap:4px">
-                <button class="icon-btn" id="btnExpandSftp" title="升级为双栏全屏 SFTP" onclick="switchMode('sftp')">
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>
-                </button>
                 <button class="icon-btn" title="关闭抽屉" onclick="toggleDrawer(null)">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>
                 </button>
@@ -2221,51 +2181,6 @@
             <span class="status-pill" id="btnDrawerTunnels" onclick="toggleDrawer('tunnels')">
               <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#34c759" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h16m-4-4 4 4-4 4M8 8l-4 4 4 4"/></svg>
               <span id="sbTunnelsLabel">端口转发 (2)</span>
-            </span>
-          </div>
-        </div>
-      </div>
-
-      <!-- ==================== MODE 3: FULL DUAL-PANE SFTP ==================== -->
-      <div class="sftp-layout" id="sftpView">
-        <div class="sftp-panes">
-          <div class="sftp-pane">
-            <div class="sftp-pane-header">
-              <span id="sftpLocalTitle">本地</span>
-              <button class="btn" style="height:23px;font-size:11px" id="sftpUploadBtn" onclick="showToast(t('Uploaded selected file to remote', '已上传选中文件到远程'))">上传 →</button>
-            </div>
-            <div class="breadcrumb">~/code/portus</div>
-            <div class="file-row" onclick="showToast('进入本地目录 src')"><span class="file-svg-icon" style="color:#42a5f5"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M10 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z"/></svg></span> <span>src/</span><span class="file-size">18 items</span></div>
-            <div class="file-row" onclick="showToast('选中 Cargo.toml')"><span class="file-svg-icon" style="color:#ff7043"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><path d="M8 13h8M8 17h5"/></svg></span> <span>Cargo.toml</span><span class="file-size">969 B</span></div>
-            <div class="file-row" onclick="showToast('选中 deploy.tar.gz')"><span class="file-svg-icon" style="color:#ef5350"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 8v13H3V8M1 3h22v5H1zM10 12h4"/></svg></span> <span>deploy.tar.gz</span><span class="file-size">14.2 MB</span></div>
-            <div class="file-row" onclick="showToast('选中 docker-compose.yml')"><span class="file-svg-icon" style="color:#2496ed"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="10" width="4" height="4"/><rect x="9" y="10" width="4" height="4"/><rect x="15" y="10" width="4" height="4"/><rect x="9" y="4" width="4" height="4"/><path d="M2 16c2 3 6 4 11 4s9-1 10-4H2z"/></svg></span> <span>docker-compose.yml</span><span class="file-size">2.4 KB</span></div>
-          </div>
-          <div class="sftp-pane">
-            <div class="sftp-pane-header">
-              <span id="sftpRemoteTitle">远程 · prod-api-01</span>
-              <div style="display:flex;gap:6px">
-                <button class="btn" style="height:23px;font-size:11px" id="sftpDownloadBtn" onclick="showToast(t('Downloaded to local directory', '已下载到本地目录'))">← 下载</button>
-                <button class="btn" style="height:23px;font-size:11px" id="sftpReturnBtn" onclick="switchMode('ssh')">返回终端</button>
-              </div>
-            </div>
-            <div class="breadcrumb">/var/www/api</div>
-            <div class="file-row" onclick="showToast('进入远程目录 config')"><span class="file-svg-icon" style="color:#26a69a"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M10 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z"/></svg></span> <span>config/</span><span class="file-size">drwxr-xr-x</span></div>
-            <div class="file-row" onclick="showToast('进入远程目录 logs')"><span class="file-svg-icon" style="color:#90a4ae"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M10 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z"/></svg></span> <span>logs/</span><span class="file-size">drwxr-xr-x</span></div>
-            <div class="file-row" onclick="showToast('选中 .env.production')"><span class="file-svg-icon" style="color:#8d6e63"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg></span> <span>.env.production</span><span class="file-size">1.1 KB</span></div>
-            <div class="file-row" onclick="showToast('选中 portus-api')"><span class="file-svg-icon" style="color:#66bb6a"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg></span> <span>portus-api</span><span class="file-size">18.6 MB</span></div>
-            <div class="file-row" onclick="showToast('选中 nginx.conf')"><span class="file-svg-icon" style="color:#ab47bc"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.09a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.09a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></span> <span>nginx.conf</span><span class="file-size">3.8 KB</span></div>
-          </div>
-        </div>
-        <div class="status-bar">
-          <div class="status-left">
-            <span class="tab-dot sftp"></span>
-            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#32ade6" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
-            <span>SFTP 已连接 · prod-api-01 (sftp-v3)</span>
-          </div>
-          <div class="status-right">
-            <span style="display:inline-flex;align-items:center;gap:5px">
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="var(--green)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
-              传输队列空闲 · 支持拖拽文件直接上传下载
             </span>
           </div>
         </div>
@@ -2695,11 +2610,6 @@
         ? `${t('Tunnels', '端口转发')} (${activeTunnels})`
         : t('Tunnels', '端口转发');
 
-      if (el('sftpLocalTitle')) el('sftpLocalTitle').textContent = t('Local', '本地');
-      if (el('sftpRemoteTitle')) el('sftpRemoteTitle').textContent = t('Remote · prod-api-01', '远程 · prod-api-01');
-      if (el('sftpUploadBtn')) el('sftpUploadBtn').textContent = t('Upload →', '上传 →');
-      if (el('sftpDownloadBtn')) el('sftpDownloadBtn').textContent = t('← Download', '← 下载');
-      if (el('sftpReturnBtn')) el('sftpReturnBtn').textContent = t('Terminal', '返回终端');
       if (el('teleTitle')) el('teleTitle').textContent = t('prod-api-01 Live Overview', 'prod-api-01 实时概览');
       if (el('navCountHosts')) el('navCountHosts').textContent = hostsData.length;
       if (el('navCountKeychain')) el('navCountKeychain').textContent = keysData.length;
@@ -2749,11 +2659,9 @@
       document.getElementById('tabVault').classList.toggle('active', mode === 'vault');
       document.getElementById('tabSsh').classList.toggle('active', mode === 'ssh');
       document.getElementById('tabLocal').classList.toggle('active', mode === 'local');
-      document.getElementById('tabSftp').classList.toggle('active', mode === 'sftp');
 
       document.getElementById('vaultView').classList.toggle('visible', mode === 'vault');
       document.getElementById('sessionView').classList.toggle('visible', mode === 'ssh' || mode === 'local');
-      document.getElementById('sftpView').classList.toggle('visible', mode === 'sftp');
 
       if (mode === 'local') {
         document.getElementById('pane1Badge').textContent = 'local · zsh';
@@ -3325,7 +3233,7 @@
               <div class="settings-row">
                 <div style="flex:1;min-width:0">
                   <div class="settings-label">默认本地下载目录</div>
-                  <div class="settings-desc">在 SFTP 抽屉或双栏面板直接下载文件时的目标目录</div>
+                  <div class="settings-desc">从文件抽屉下载文件时的默认目录</div>
                 </div>
                 <div style="display:flex;gap:6px;align-items:center">
                   <input class="settings-input mono" style="width:170px" value="${s.sftpDownloadDir}" oninput="settingsState.sftpDownloadDir=this.value" />
@@ -4336,7 +4244,7 @@
                   <td style="color:var(--text-secondary)">${h.group}</td>
                   <td>
                     <div style="display:flex;justify-content:flex-end;gap:2px">
-                      <button class="icon-btn" title="SFTP" onclick="event.stopPropagation(); switchMode('sftp')">
+                      <button class="icon-btn" title="SFTP" onclick="event.stopPropagation(); openSftpDrawer()">
                         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
                       </button>
                       <button class="icon-btn" title="${t('Connect', '连接')}" onclick="event.stopPropagation(); switchMode('ssh')">
@@ -4383,7 +4291,7 @@
                         ${h.tags.map(t => `<span class="tag-chip">#${t}</span>`).join('')}
                       </div>
                       <div class="card-quick-actions">
-                        <button class="icon-btn" title="SFTP" onclick="event.stopPropagation(); switchMode('sftp')">
+                        <button class="icon-btn" title="SFTP" onclick="event.stopPropagation(); openSftpDrawer()">
                           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
                         </button>
                         <button class="icon-btn" title="立即连接" onclick="event.stopPropagation(); switchMode('ssh')">
@@ -4443,7 +4351,7 @@
         </div>
       `;
       document.getElementById('inspectorFooter').innerHTML = `
-        <button class="btn" onclick="switchMode('sftp'); closeInspector()">打开 SFTP</button>
+        <button class="btn" onclick="openSftpDrawer(); closeInspector()">打开 SFTP</button>
         <div style="display:flex;gap:6px">
           <button class="btn" onclick="showToast('已保存主机配置'); closeInspector()">保存</button>
           <button class="btn primary" onclick="switchMode('ssh'); closeInspector()">连接</button>
@@ -4621,6 +4529,11 @@
       { id: 'c4', name: 'certbot-renew', image: 'certbot/certbot:latest', state: 'exited', uptime: 'Exited (0) 6h ago', ports: '—', cpu: 0, memMb: 0, memLimitMb: 256 }
     ];
 
+    function openSftpDrawer() {
+      switchMode('ssh');
+      if (state.drawer !== 'sftp') toggleDrawer('sftp');
+    }
+
     function toggleDrawer(kind) {
       state.drawer = state.drawer === kind ? null : kind;
       const drawer = document.getElementById('rightDrawer');
@@ -4635,8 +4548,6 @@
     function renderDrawer() {
       const title = document.getElementById('drawerTitle');
       const body = document.getElementById('drawerBody');
-      const expandBtn = document.getElementById('btnExpandSftp');
-      expandBtn.style.display = state.drawer === 'sftp' ? 'inline-flex' : 'none';
 
       if (state.drawer === 'docker') {
         const filter = state.dockerFilter || 'all';
@@ -4762,7 +4673,7 @@
       const q = (document.getElementById('cmdkInput').value || '').toLowerCase();
       const items = [
         ...hostsData.map(h => ({ label: `${t('Connect', '连接')} ${h.name}`, meta: h.endpoint, action: () => { switchMode('ssh'); toggleCmdK(false); } })),
-        { label: t('Open Dual-Pane SFTP · prod-api-01', '打开双栏 SFTP · prod-api-01'), meta: 'SFTP', action: () => { switchMode('sftp'); toggleCmdK(false); } },
+        { label: t('Open Files · prod-api-01', '打开文件抽屉 · prod-api-01'), meta: 'SFTP', action: () => { openSftpDrawer(); toggleCmdK(false); } },
         { label: t('Toggle Split Pane', '切换左右分屏'), meta: '⌘D', action: () => { switchMode('ssh'); toggleSplit(); toggleCmdK(false); } },
         { label: t('New Local Terminal', '新建本地终端'), meta: '⌘T', action: () => { switchMode('local'); toggleCmdK(false); } },
         { label: t('Open MCP Server & Approval Queue', '打开 MCP 服务与审批队列'), meta: 'MCP Server', action: () => { switchMode('vault'); state.settingsTab = 'mcp'; switchVaultSection('settings', document.querySelector('[data-section="settings"]')); toggleCmdK(false); } },
