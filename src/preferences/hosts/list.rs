@@ -97,6 +97,7 @@ impl HostsPage {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         div()
+            .w_full()
             .flex_1()
             .min_w_0()
             .min_h_0()
@@ -104,6 +105,7 @@ impl HostsPage {
             .flex_col()
             .child(
                 div()
+                    .w_full()
                     .flex_shrink_0()
                     .px(px(10.))
                     .py(px(6.))
@@ -114,16 +116,41 @@ impl HostsPage {
                     .text_size(px(11.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(colors.muted))
-                    .child(div().w(px(180.)).child(language.text("Name", "名称")))
-                    .child(div().w(px(74.)).child(language.text("Protocol", "协议")))
-                    .child(div().flex_1().child(language.text("Endpoint", "连接地址")))
+                    .child(
+                        div()
+                            .w(px(180.))
+                            .flex_shrink_0()
+                            .pr(px(8.))
+                            .child(language.text("Name", "名称")),
+                    )
+                    .child(
+                        div()
+                            .w(px(74.))
+                            .flex_shrink_0()
+                            .child(language.text("Protocol", "协议")),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .pr(px(8.))
+                            .child(language.text("Endpoint", "连接地址")),
+                    )
                     .child(
                         div()
                             .w(px(140.))
+                            .flex_shrink_0()
+                            .pr(px(8.))
                             .child(language.text("Auth", "密钥 / 凭证")),
                     )
-                    .child(div().w(px(110.)).child(language.text("Group", "分组")))
-                    .child(div().w(px(68.))),
+                    .child(
+                        div()
+                            .w(px(110.))
+                            .flex_shrink_0()
+                            .pr(px(8.))
+                            .child(language.text("Group", "分组")),
+                    )
+                    .child(div().w(px(68.)).flex_shrink_0()),
             )
             .child(
                 uniform_list(
@@ -142,13 +169,14 @@ impl HostsPage {
                                     )
                                     .into_any_element()
                                 } else {
-                                    div().h(px(HOST_ROW_HEIGHT)).into_any_element()
+                                    div().w_full().h(px(HOST_ROW_HEIGHT)).into_any_element()
                                 }
                             })
                             .collect()
                     }),
                 )
                 .track_scroll(&self.host_list_scroll)
+                .w_full()
                 .flex_1()
                 .min_h_0(),
             )
@@ -178,6 +206,7 @@ impl HostsPage {
 
         div()
             .id(("host-list-row", id))
+            .w_full()
             .h(px(HOST_ROW_HEIGHT))
             .px(px(10.))
             .py(px(8.))
@@ -206,6 +235,7 @@ impl HostsPage {
             .child(
                 div()
                     .w(px(180.))
+                    .flex_shrink_0()
                     .pr(px(8.))
                     .flex()
                     .items_center()
@@ -231,17 +261,22 @@ impl HostsPage {
                     ),
             )
             .child(
-                div().w(px(74.)).flex().items_center().child(
-                    div()
-                        .px(px(5.))
-                        .py(px(1.5))
-                        .rounded(px(4.))
-                        .bg(colors.surface_active_glass())
-                        .text_size(px(9.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(Self::protocol_color(host.protocol, colors)))
-                        .child(Self::protocol_label(host.protocol)),
-                ),
+                div()
+                    .w(px(74.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .px(px(5.))
+                            .py(px(1.5))
+                            .rounded(px(4.))
+                            .bg(colors.surface_active_glass())
+                            .text_size(px(9.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(Self::protocol_color(host.protocol, colors)))
+                            .child(Self::protocol_label(host.protocol)),
+                    ),
             )
             .child(
                 div()
@@ -256,6 +291,7 @@ impl HostsPage {
             .child(
                 div()
                     .w(px(140.))
+                    .flex_shrink_0()
                     .pr(px(8.))
                     .truncate()
                     .text_size(px(11.5))
@@ -265,6 +301,8 @@ impl HostsPage {
             .child(
                 div()
                     .w(px(110.))
+                    .flex_shrink_0()
+                    .pr(px(8.))
                     .truncate()
                     .text_size(px(11.5))
                     .text_color(rgb(colors.secondary))
@@ -277,6 +315,7 @@ impl HostsPage {
             .child(
                 div()
                     .w(px(68.))
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_end()
