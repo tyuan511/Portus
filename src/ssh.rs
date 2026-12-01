@@ -297,12 +297,22 @@ impl SshTransport {
         events: Sender<SshUiEvent>,
         control_rx: mpsc::UnboundedReceiver<SshControlRequest>,
         telemetry_active: watch::Receiver<bool>,
+        clean_exit: Arc<AtomicBool>,
     ) -> gpui_terminal::Result<Self> {
         let commands = Arc::new(CommandQueue::new());
         let receiver = Arc::clone(&commands);
         runtime().spawn(async move {
-            run_ssh_session(host, route, sink, events, receiver, control_rx, telemetry_active)
-                .await;
+            run_ssh_session(
+                host,
+                route,
+                sink,
+                events,
+                receiver,
+                control_rx,
+                telemetry_active,
+                clean_exit,
+            )
+            .await;
         });
         Ok(Self { commands })
     }
@@ -1448,6 +1458,54 @@ async fn run_relay_step(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChannelLoopStep {
+    Continue,
+    WaitForClose,
+    Break,
+}
+
+#[derive(Default)]
+struct ChannelExitTracker {
+    exit_code: Option<i32>,
+    remote_closed: bool,
+    terminated_locally: bool,
+}
+
+impl ChannelExitTracker {
+    fn on_channel_msg(&mut self, msg: Option<&ChannelMsg>) -> ChannelLoopStep {
+        match msg {
+            Some(ChannelMsg::ExitStatus { exit_status }) => {
+                self.exit_code = i32::try_from(*exit_status).ok();
+                self.remote_closed = true;
+                ChannelLoopStep::Continue
+            }
+            Some(ChannelMsg::ExitSignal { .. }) => {
+                self.remote_closed = true;
+                ChannelLoopStep::Continue
+            }
+            Some(ChannelMsg::Eof) => {
+                self.remote_closed = true;
+                ChannelLoopStep::WaitForClose
+            }
+            Some(ChannelMsg::Close) => {
+                self.remote_closed = true;
+                ChannelLoopStep::Break
+            }
+            None => ChannelLoopStep::Break,
+            Some(_) => ChannelLoopStep::Continue,
+        }
+    }
+
+    fn mark_terminated(&mut self) {
+        self.terminated_locally = true;
+    }
+
+    fn is_clean_remote_exit(&self) -> bool {
+        self.remote_closed && !self.terminated_locally
+    }
+}
+
 async fn run_ssh_session(
     host: HostProfile,
     route: SshRoute,
@@ -1456,6 +1514,7 @@ async fn run_ssh_session(
     rx: Arc<CommandQueue>,
     mut control_rx: mpsc::UnboundedReceiver<SshControlRequest>,
     telemetry_active: watch::Receiver<bool>,
+    clean_exit: Arc<AtomicBool>,
 ) {
     let jumps = &route.0;
     let relay_commands: Vec<String> = relay_command_lines(&host.jump_relay_command)
@@ -1780,27 +1839,44 @@ async fn run_ssh_session(
         None
     };
 
-    let mut exit_code: Option<i32> = None;
+    let mut exit_tracker = ChannelExitTracker::default();
+    let mut writer_done = false;
+    let mut close_deadline: Option<tokio::time::Instant> = None;
+    let arm_close_deadline = |deadline: &mut Option<tokio::time::Instant>| {
+        deadline.get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_millis(250));
+    };
     loop {
         tokio::select! {
-            result = &mut writer_task => {
-                let _ = result;
+            _ = async {
+                match close_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            } => {
                 break;
+            }
+            result = &mut writer_task, if !writer_done => {
+                let _ = result;
+                writer_done = true;
+                arm_close_deadline(&mut close_deadline);
             }
             cmd = rx.recv() => {
                 match cmd {
                     Some(SshCommand::Data(bytes)) => {
                         pending_target_password = None;
                         if write_tx.send(SshCommand::Data(bytes)).await.is_err() {
-                            break;
+                            writer_done = true;
+                            arm_close_deadline(&mut close_deadline);
                         }
                     }
                     Some(SshCommand::Resize(size)) => {
                         if write_tx.send(SshCommand::Resize(size)).await.is_err() {
-                            break;
+                            writer_done = true;
+                            arm_close_deadline(&mut close_deadline);
                         }
                     }
                     Some(SshCommand::Terminate) | None => {
+                        exit_tracker.mark_terminated();
                         if let Some(task) = telemetry_task.as_ref() {
                             task.abort();
                         }
@@ -1828,7 +1904,8 @@ async fn run_ssh_session(
                                         .await
                                         .is_err()
                                     {
-                                        break;
+                                        writer_done = true;
+                                        arm_close_deadline(&mut close_deadline);
                                     }
                                     target_tail.clear();
                                 } else {
@@ -1837,13 +1914,11 @@ async fn run_ssh_session(
                             }
                         }
                     }
-                    Some(ChannelMsg::ExitStatus { exit_status }) => {
-                        exit_code = i32::try_from(exit_status).ok();
+                    other => match exit_tracker.on_channel_msg(other.as_ref()) {
+                        ChannelLoopStep::Continue => {}
+                        ChannelLoopStep::WaitForClose => arm_close_deadline(&mut close_deadline),
+                        ChannelLoopStep::Break => break,
                     }
-                    Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => {
-                        break;
-                    }
-                    _ => {}
                 }
             }
         }
@@ -1856,7 +1931,10 @@ async fn run_ssh_session(
         task.abort();
     }
     writer_task.abort();
-    sink.exited(ExitReport::new(exit_code));
+    if exit_tracker.is_clean_remote_exit() {
+        clean_exit.store(true, Ordering::Release);
+    }
+    sink.exited(ExitReport::new(exit_tracker.exit_code));
 }
 
 const TELEMETRY_PROBE_CMD: &str = "L=$(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null); \
@@ -2836,7 +2914,15 @@ mod tests {
                 }
             })
             .connect(|sink| {
-                SshTransport::spawn(host, route, sink, events, control_rx, visibility)
+                SshTransport::spawn(
+                    host,
+                    route,
+                    sink,
+                    events,
+                    control_rx,
+                    visibility,
+                    Arc::new(AtomicBool::new(false)),
+                )
             })
             .expect("PTY benchmark transport");
         PtyBenchTerminal {
@@ -3423,5 +3509,51 @@ mod tests {
         assert!(pem.starts_with("-----BEGIN RSA PRIVATE KEY-----"));
         let key = load_secret_key(&key_path, None).expect("load PEM RSA key");
         assert!(key.algorithm().is_rsa());
+    }
+
+    #[test]
+    fn channel_exit_tracker_distinguishes_clean_exit_from_drop_and_terminate() {
+        let mut eof_first = ChannelExitTracker::default();
+        assert!(
+            eof_first.on_channel_msg(Some(&ChannelMsg::Eof)) == ChannelLoopStep::WaitForClose
+        );
+        assert!(
+            eof_first.on_channel_msg(Some(&ChannelMsg::ExitStatus { exit_status: 0 }))
+                == ChannelLoopStep::Continue
+        );
+        assert!(
+            eof_first.on_channel_msg(Some(&ChannelMsg::Close)) == ChannelLoopStep::Break
+        );
+        assert_eq!(eof_first.exit_code, Some(0));
+        assert!(eof_first.is_clean_remote_exit());
+
+        let mut nonzero_exit = ChannelExitTracker::default();
+        assert!(
+            nonzero_exit.on_channel_msg(Some(&ChannelMsg::ExitStatus { exit_status: 2 }))
+                == ChannelLoopStep::Continue
+        );
+        assert!(
+            nonzero_exit.on_channel_msg(Some(&ChannelMsg::Close)) == ChannelLoopStep::Break
+        );
+        assert_eq!(nonzero_exit.exit_code, Some(2));
+        assert!(nonzero_exit.is_clean_remote_exit());
+
+        let mut close_without_status = ChannelExitTracker::default();
+        assert!(
+            close_without_status.on_channel_msg(Some(&ChannelMsg::Close))
+                == ChannelLoopStep::Break
+        );
+        assert_eq!(close_without_status.exit_code, None);
+        assert!(close_without_status.is_clean_remote_exit());
+
+        let mut abrupt_drop = ChannelExitTracker::default();
+        assert!(abrupt_drop.on_channel_msg(None) == ChannelLoopStep::Break);
+        assert_eq!(abrupt_drop.exit_code, None);
+        assert!(!abrupt_drop.is_clean_remote_exit());
+
+        let mut local_terminate = ChannelExitTracker::default();
+        local_terminate.mark_terminated();
+        let _ = local_terminate.on_channel_msg(Some(&ChannelMsg::Close));
+        assert!(!local_terminate.is_clean_remote_exit());
     }
 }

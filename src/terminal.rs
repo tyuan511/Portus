@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -80,6 +80,7 @@ pub enum TerminalSessionEvent {
     CwdChanged,
     SshConnected,
     StateChanged,
+    Exited,
     OpenPath(String),
     ToastInfo(String),
     ToastError(String),
@@ -239,6 +240,7 @@ pub struct TerminalSession {
     ssh_host: Option<HostProfile>,
     ssh_route: SshRoute,
     ssh_control: Option<SshControl>,
+    ssh_clean_exit: Arc<AtomicBool>,
     telemetry_active: Option<tokio::sync::watch::Sender<bool>>,
     connected: bool,
     telemetry: Option<Arc<ServerTelemetry>>,
@@ -314,6 +316,7 @@ impl TerminalSession {
                     ssh_host: None,
                     ssh_route: SshRoute::default(),
                     ssh_control: None,
+                    ssh_clean_exit: Arc::new(AtomicBool::new(false)),
                     connected: false,
                     telemetry: None,
                     status: Some(TerminalStatus::StartFailed(error.to_string())),
@@ -357,6 +360,7 @@ impl TerminalSession {
             ssh_host: None,
             ssh_route: SshRoute::default(),
             ssh_control: None,
+            ssh_clean_exit: Arc::new(AtomicBool::new(false)),
             connected: true,
             telemetry: None,
             status: None,
@@ -399,6 +403,7 @@ impl TerminalSession {
             ssh_host: Some(host),
             ssh_route: route,
             ssh_control: None,
+            ssh_clean_exit: Arc::new(AtomicBool::new(false)),
             connected: false,
             telemetry: None,
             status: None,
@@ -437,6 +442,8 @@ impl TerminalSession {
         } else {
             (None, None)
         };
+        let clean_exit = Arc::new(AtomicBool::new(false));
+        self.ssh_clean_exit = Arc::clone(&clean_exit);
         let output_tracker = Arc::clone(&self.last_output_ms);
         let result = TerminalBuilder::new()
             .scrollback(self.config.scrollback.lines())
@@ -446,7 +453,7 @@ impl TerminalSession {
             .connect(|sink| match protocol {
                 HostProtocol::Ssh => {
                     let (rx, active) = control_rx_opt.take().expect("ssh control rx");
-                    SshTransport::spawn(host, route, sink, ui_tx, rx, active)
+                    SshTransport::spawn(host, route, sink, ui_tx, rx, active, clean_exit)
                         .map(SessionTransport::Ssh)
                 }
                 HostProtocol::Telnet => {
@@ -1135,14 +1142,38 @@ impl TerminalSession {
         )
     }
 
+    fn should_close_on_exit(&self, code: Option<i32>) -> bool {
+        should_close_protocol_on_exit(
+            self.ssh_host.as_ref().map(|h| h.protocol),
+            self.has_error(),
+            self.ssh_clean_exit.load(Ordering::Acquire),
+            code,
+        )
+    }
+
     pub fn shutdown(&mut self, cx: &App) {
         self.ssh_control = None;
+        self._events = None;
         if let Some(view) = self.terminal.take()
             && view.read(cx).terminal().exit_report().is_none()
             && let Err(error) = view.read(cx).terminal().terminate()
         {
             eprintln!("Could not close the session. {error}");
         }
+    }
+}
+
+fn should_close_protocol_on_exit(
+    protocol: Option<HostProtocol>,
+    has_error: bool,
+    ssh_clean_exit: bool,
+    code: Option<i32>,
+) -> bool {
+    match protocol {
+        None => true,
+        Some(HostProtocol::Ssh) => !has_error && ssh_clean_exit,
+        Some(HostProtocol::Mosh) => code == Some(0),
+        Some(HostProtocol::Telnet | HostProtocol::Serial) => false,
     }
 }
 
@@ -1180,6 +1211,7 @@ fn subscribe_terminal_events(
         match event {
             TerminalEvent::Exited(report) => {
                 this.connected = false;
+                this.ssh_control = None;
                 this.progress = TerminalProgress::Hidden;
                 this.agent_activity = if report.code.unwrap_or(0) == 0 {
                     AgentActivity::Idle
@@ -1192,6 +1224,9 @@ fn subscribe_terminal_events(
                     this.status = Some(TerminalStatus::Exited(report.code));
                 }
                 cx.emit(TerminalSessionEvent::StateChanged);
+                if this.should_close_on_exit(report.code) {
+                    cx.emit(TerminalSessionEvent::Exited);
+                }
             }
             TerminalEvent::TransportFailed(error)
                 if view.read(cx).terminal().exit_report().is_none() =>
@@ -1638,5 +1673,67 @@ mod tests {
         // OSC 9;4 progress parsing sanity via TerminalProgress.
         assert!(TerminalProgress::Normal(50).is_active());
         assert!(!TerminalProgress::Hidden.is_active());
+    }
+
+    #[test]
+    fn closes_tabs_only_for_expected_exit_conditions() {
+        use super::should_close_protocol_on_exit;
+        use crate::settings::HostProtocol;
+
+        // Local shells close on exit.
+        assert!(should_close_protocol_on_exit(None, false, false, Some(0)));
+        assert!(should_close_protocol_on_exit(None, false, false, Some(1)));
+
+        // SSH closes only on clean remote exit without error.
+        assert!(should_close_protocol_on_exit(
+            Some(HostProtocol::Ssh),
+            false,
+            true,
+            Some(0),
+        ));
+        assert!(should_close_protocol_on_exit(
+            Some(HostProtocol::Ssh),
+            false,
+            true,
+            Some(1),
+        ));
+        assert!(!should_close_protocol_on_exit(
+            Some(HostProtocol::Ssh),
+            true,
+            true,
+            None,
+        ));
+        assert!(!should_close_protocol_on_exit(
+            Some(HostProtocol::Ssh),
+            false,
+            false,
+            None,
+        ));
+
+        // Mosh closes on clean exit; Telnet/Serial stay open.
+        assert!(should_close_protocol_on_exit(
+            Some(HostProtocol::Mosh),
+            false,
+            false,
+            Some(0),
+        ));
+        assert!(!should_close_protocol_on_exit(
+            Some(HostProtocol::Mosh),
+            false,
+            false,
+            Some(255),
+        ));
+        assert!(!should_close_protocol_on_exit(
+            Some(HostProtocol::Telnet),
+            false,
+            false,
+            Some(0),
+        ));
+        assert!(!should_close_protocol_on_exit(
+            Some(HostProtocol::Serial),
+            false,
+            false,
+            Some(0),
+        ));
     }
 }

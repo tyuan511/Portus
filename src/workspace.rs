@@ -798,6 +798,9 @@ impl Workspace {
                     this.sync_agent_bus(cx);
                     cx.notify();
                 }
+                TerminalSessionEvent::Exited => {
+                    this.close_terminal(term, window, cx);
+                }
                 TerminalSessionEvent::OpenPath(path) => {
                     this.right_drawer = Some(RightDrawer::Files);
                     this.sync_file_drawer(window, cx);
@@ -1668,12 +1671,49 @@ impl Workspace {
         self.select_tab(next, window, cx);
     }
 
+    fn close_terminal(
+        &mut self,
+        terminal: &Entity<TerminalSession>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((tab_idx, pane_idx)) = self.tabs.iter().enumerate().find_map(|(t_idx, tab)| {
+            tab.panes
+                .iter()
+                .position(|pane| pane.terminal == *terminal)
+                .map(|p_idx| (t_idx, p_idx))
+        }) else {
+            return;
+        };
+
+        if self.tabs[tab_idx].panes.len() <= 1 {
+            self.close_tab(tab_idx, window, cx);
+            return;
+        }
+
+        let removed = self.tabs[tab_idx].panes.remove(pane_idx);
+        removed.terminal.update(cx, |t, cx| t.shutdown(cx));
+        let tab = &mut self.tabs[tab_idx];
+        tab.active_pane = active_after_close(tab.active_pane, pane_idx, tab.panes.len());
+        if !self.in_vault && self.active == tab_idx {
+            self.telemetry_open = false;
+            self.restore_active_focus(window, cx);
+            self.sync_file_drawer(window, cx);
+        }
+        self.sync_agent_bus(cx);
+        self.save_session(cx);
+        cx.notify();
+    }
+
     fn close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if index >= self.tabs.len() {
             return;
         }
         self.dragging_tab_id = None;
         self.tab_drop_target = None;
+        if index == self.active {
+            self.telemetry_open = false;
+        }
         let removed = self.tabs.remove(index);
         for pane in removed.panes {
             pane.terminal.update(cx, |t, cx| t.shutdown(cx));
@@ -1681,13 +1721,15 @@ impl Workspace {
         if self.tabs.is_empty() {
             self.active = 0;
             self.in_vault = true;
+            self.telemetry_open = false;
         } else {
             self.active = active_after_close(self.active, index, self.tabs.len());
             if !self.in_vault {
                 self.restore_active_focus(window, cx);
-                self.sync_file_drawer(window, cx);
             }
         }
+        self.sync_file_drawer(window, cx);
+        self.sync_agent_bus(cx);
         self.save_session(cx);
         cx.notify();
     }
