@@ -70,10 +70,10 @@ pub struct AgentBus {
 
 impl AgentBus {
     pub fn start(commands: Sender<AgentControlCommand>, mcp: Arc<McpMonitor>) -> Arc<Self> {
-        let socket_path = socket_path();
         let bus = Self::new(commands, mcp);
         #[cfg(unix)]
         {
+            let socket_path = socket_path();
             let bus_bg = Arc::clone(&bus);
             std::thread::Builder::new()
                 .name("portus-agent-bus".into())
@@ -381,7 +381,7 @@ pub(crate) fn send_socket_request(
 }
 
 #[cfg(not(unix))]
-fn send_socket_request(
+pub(crate) fn send_socket_request(
     _socket: &Path,
     _payload: &Value,
     _timeout: Option<Duration>,
@@ -406,6 +406,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(unix)]
     fn bus_handles_list_and_notify_over_unix_socket() {
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("agent-test.sock");
