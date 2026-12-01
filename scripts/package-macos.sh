@@ -14,10 +14,14 @@ if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   echo "Expected a version in X.Y.Z format, got $version." >&2
   exit 2
 fi
-if [[ "$(lipo -archs "$binary")" != arm64 ]]; then
-  echo "Expected an arm64-only macOS binary at $binary." >&2
-  exit 1
-fi
+archs=$(lipo -archs "$binary")
+case " $archs " in
+  " arm64 " | " x86_64 ") arch=$archs ;;
+  *)
+    echo "Expected a single-architecture macOS binary at $binary, got: $archs." >&2
+    exit 1
+    ;;
+esac
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 mkdir -p "$output_dir"
@@ -139,7 +143,7 @@ else
 fi
 codesign --verify --deep --strict "$app"
 
-name="Portus-v${version}-macos-arm64.dmg"
+name="Portus-v${version}-macos-${arch}.dmg"
 hdiutil create -quiet -srcfolder "$image_root" -volname Portus -fs HFS+ -format ULMO "$staging/$name"
 hdiutil verify -quiet "$staging/$name"
 

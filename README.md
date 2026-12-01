@@ -4,7 +4,7 @@
 
 <h1 align="center">Portus</h1>
 
-<p align="center">原生 macOS 终端、SSH 和 SFTP 客户端，使用 Rust 和 GPUI 构建。</p>
+<p align="center">原生终端、SSH 和 SFTP 客户端，使用 Rust 和 GPUI 构建，支持 macOS（Apple Silicon 与 Intel）、Windows 和 Linux。</p>
 
 ## 产品截图
 
@@ -24,7 +24,7 @@
 
 ## 从源码运行
 
-当前构建已在 Apple Silicon Mac 上验证。需要 Rust 1.98 或更新版本，以及带 Metal 工具链的 Xcode。
+需要 Rust 1.98 或更新版本。
 
 ```sh
 git clone git@github.com:tyuan511/portus.git
@@ -32,8 +32,13 @@ cd portus
 cargo run --locked
 ```
 
-> [!TIP]
-> 如果构建时提示缺少 Metal 工具链，可运行 `xcodebuild -downloadComponent metalToolchain`。参见 [Apple 的 Xcode 组件安装说明](https://developer.apple.com/documentation/Xcode/downloading-and-installing-additional-xcode-components)。
+各平台构建要求：
+
+- **macOS**：需要带 Metal 工具链的 Xcode。如果构建时提示缺少 Metal 工具链，可运行 `xcodebuild -downloadComponent metalToolchain`。参见 [Apple 的 Xcode 组件安装说明](https://developer.apple.com/documentation/Xcode/downloading-and-installing-additional-xcode-components)。
+- **Linux**：需要 Wayland 或 X11 会话，以及支持 Vulkan 或 OpenGL 的 GPU 驱动。构建依赖：`sudo apt install libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libudev-dev clang libclang-dev cmake`。
+- **Windows**：需要 MSVC 工具链（Visual Studio Build Tools）。本地终端默认使用 ConPTY。
+
+macOS（Apple Silicon）上的构建已验证，Windows 和 Linux 为首个跨平台版本，欢迎反馈问题。
 
 在应用中按 `⌘T` 新建本地终端，或按 `⌘K` 打开快速连接，输入 SSH 目标，例如 `user@example.com:22`。批量添加主机可以在 **文件 → SSH 主机** 中选择 **导入 SSH Config**。
 
@@ -76,8 +81,17 @@ cargo test --locked
 将 `Cargo.toml` 和 `Cargo.lock` 中的版本同步后，在包含发布工作流的提交上创建并推送 `vX.Y.Z` 标签。标签必须与 Cargo 包版本一致。
 
 ```sh
-git tag v0.1.0
-git push origin v0.1.0
+git tag v0.2.0
+git push origin v0.2.0
 ```
 
-[发布工作流](.github/workflows/release.yml) 会测试并构建 macOS arm64，在 [GitHub Releases](https://github.com/tyuan511/portus/releases) 上传 `Portus-v0.1.0-macos-arm64.dmg`，Release 正文留空。打开 DMG 后，将 `Portus.app` 拖入 Applications。应用包使用 ad-hoc 签名，尚未进行 Apple 公证。
+[发布工作流](.github/workflows/release.yml) 会在四个平台构建并上传资产到 [GitHub Releases](https://github.com/tyuan511/portus/releases)，Release 正文留空：
+
+| 资产 | 平台 |
+| --- | --- |
+| `Portus-vX.Y.Z-macos-arm64.dmg` | macOS（Apple Silicon） |
+| `Portus-vX.Y.Z-macos-x86_64.dmg` | macOS（Intel） |
+| `Portus-vX.Y.Z-windows-x86_64.zip` | Windows x64（解压后运行 `Portus.exe`） |
+| `Portus-vX.Y.Z-linux-x86_64.tar.gz` | Linux x64（含 `.desktop` 文件与图标） |
+
+macOS DMG 为 ad-hoc 签名，尚未进行 Apple 公证；Windows 和 Linux 包未签名。推送到 `main` 的提交会由 [CI 工作流](.github/workflows/ci.yml) 在四个平台运行测试。

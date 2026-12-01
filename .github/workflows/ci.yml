@@ -1,0 +1,129 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  RUSTUP_TOOLCHAIN: stable
+
+jobs:
+  macos:
+    name: macOS ${{ matrix.target == 'aarch64-apple-darwin' && 'arm64' || 'x86_64' }}
+    if: ${{ !github.event.deleted }}
+    runs-on: macos-26
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - aarch64-apple-darwin
+          - x86_64-apple-darwin
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --target "$RUST_TARGET" --no-self-update
+          rustup default stable
+        env:
+          RUST_TARGET: ${{ matrix.target }}
+
+      - name: Prepare Metal toolchain
+        run: |
+          if ! xcrun metal --version >/dev/null 2>&1; then
+            xcodebuild -downloadComponent metalToolchain
+          fi
+          xcrun metal --version
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+        with:
+          cache-on-failure: true
+
+      - name: Test
+        run: cargo test --locked --target "$RUST_TARGET" --bin Portus
+        env:
+          RUST_TARGET: ${{ matrix.target }}
+
+  windows:
+    name: Windows x86_64
+    if: ${{ !github.event.deleted }}
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      RUST_TARGET: x86_64-pc-windows-msvc
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --target "$RUST_TARGET" --no-self-update
+          rustup default stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+        with:
+          cache-on-failure: true
+
+      - name: Test
+        run: cargo test --locked --target "$RUST_TARGET" --bin Portus
+
+  linux:
+    name: Linux x86_64
+    if: ${{ !github.event.deleted }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    env:
+      RUST_TARGET: x86_64-unknown-linux-gnu
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            cmake \
+            clang \
+            libclang-dev \
+            libfontconfig1-dev \
+            libudev-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --target "$RUST_TARGET" --no-self-update
+          rustup default stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+        with:
+          cache-on-failure: true
+
+      - name: Test
+        run: cargo test --locked --target "$RUST_TARGET" --bin Portus
