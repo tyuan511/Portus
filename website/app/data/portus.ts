@@ -13,84 +13,78 @@ export interface ReleaseAsset {
   description: string;
   buttonLabel: string;
   url: string;
-  sha256: string;
+  sha256: string | null;
 }
 
-export const PORTUS_VERSION = "0.2.2";
-export const PORTUS_TAG = `v${PORTUS_VERSION}`;
-export const REPO_URL = "https://github.com/tyuan511/Portus";
+export interface LatestReleaseData {
+  version: string;
+  tag: string;
+  releaseUrl: string;
+  publishedAt: string | null;
+  assets: ReleaseAsset[];
+  source: "github" | "fallback";
+}
+
+export const GITHUB_REPO = "tyuan511/Portus";
+export const REPO_URL = `https://github.com/${GITHUB_REPO}`;
 export const RELEASES_URL = `${REPO_URL}/releases`;
-export const RELEASE_TAG_URL = `${REPO_URL}/releases/tag/${PORTUS_TAG}`;
 
-export const RELEASE_ASSETS: ReleaseAsset[] = [
-  {
-    id: "macos-arm64",
-    osLabel: "macOS · Apple Silicon",
-    archLabel: "arm64",
-    fileName: `Portus-${PORTUS_TAG}-macos-arm64.dmg`,
-    sizeLabel: "4.68 MiB",
-    description: "适用 M1 / M2 / M3 / M4 系列 Mac，Metal 硬件加速",
-    buttonLabel: "下载 macOS (Apple Silicon)",
-    url: `${REPO_URL}/releases/download/${PORTUS_TAG}/Portus-${PORTUS_TAG}-macos-arm64.dmg`,
-    sha256: "00017c593b1ac4e8247160bdc5ac08db073aee41969854249daf26d8240d46b8",
-  },
-  {
-    id: "macos-x86_64",
-    osLabel: "macOS · Intel",
-    archLabel: "x86_64",
-    fileName: `Portus-${PORTUS_TAG}-macos-x86_64.dmg`,
-    sizeLabel: "5.23 MiB",
-    description: "适用 Intel 处理器 Mac，原生 DMG 镜像包",
-    buttonLabel: "下载 macOS (Intel)",
-    url: `${REPO_URL}/releases/download/${PORTUS_TAG}/Portus-${PORTUS_TAG}-macos-x86_64.dmg`,
-    sha256: "d3d7a1c0b67e9347f64492249ec57dc1b0e38e57beb2c49120260db228b0cf37",
-  },
-  {
-    id: "windows-x86_64",
-    osLabel: "Windows x64",
-    archLabel: "x86_64",
-    fileName: `Portus-${PORTUS_TAG}-windows-x86_64.zip`,
-    sizeLabel: "5.82 MiB",
-    description: "解压后运行 Portus.exe，本地终端默认使用 ConPTY",
-    buttonLabel: "下载 Windows x64",
-    url: `${REPO_URL}/releases/download/${PORTUS_TAG}/Portus-${PORTUS_TAG}-windows-x86_64.zip`,
-    sha256: "840e270ce07bb15ad6978b90120df42b60b6047b1e8a6ea7845ca14d9ab3434e",
-  },
-  {
-    id: "linux-x86_64",
-    osLabel: "Linux x64",
-    archLabel: "x86_64",
-    fileName: `Portus-${PORTUS_TAG}-linux-x86_64.tar.gz`,
-    sizeLabel: "10.43 MiB",
-    description: "含 .desktop 文件与图标，支持 Wayland / X11 + Vulkan / OpenGL",
-    buttonLabel: "下载 Linux x64",
-    url: `${REPO_URL}/releases/download/${PORTUS_TAG}/Portus-${PORTUS_TAG}-linux-x86_64.tar.gz`,
-    sha256: "50c9c655a582d6ee4f524972c4cc10c9d6a2fb388a21cacc1675b338a96e8458",
-  },
-];
+export const FALLBACK_VERSION = "0.2.2";
+export const FALLBACK_TAG = `v${FALLBACK_VERSION}`;
 
-export const HIGHLIGHTS = [
-  {
-    value: "44.4%",
-    label: "网格解析耗时最高下降",
-    detail: "16 MiB 密集输出 A/B 实测（96 B 分块）",
-  },
-  {
-    value: "4.68 MiB",
-    label: "macOS arm64 安装包",
-    detail: "Rust Release LTO 极限体积优化，零 Electron 开销",
-  },
-  {
-    value: "0 监听端口",
-    label: "纯 stdio 本地 MCP 协议",
-    detail: "AI 客户端按需拉起，主机授权默认全禁止",
-  },
-  {
-    value: "4 大协议",
-    label: "SSH · Mosh · Telnet · Serial",
-    detail: "覆盖云主机、多级跳板、弱网漫游与硬件串口",
-  },
-];
+export const FALLBACK_RELEASE: LatestReleaseData = {
+  version: FALLBACK_VERSION,
+  tag: FALLBACK_TAG,
+  releaseUrl: `${REPO_URL}/releases/tag/${FALLBACK_TAG}`,
+  publishedAt: "2026-12-03T11:07:58Z",
+  source: "fallback",
+  assets: [
+    {
+      id: "macos-arm64",
+      osLabel: "macOS · Apple Silicon",
+      archLabel: "arm64",
+      fileName: `Portus-${FALLBACK_TAG}-macos-arm64.dmg`,
+      sizeLabel: "4.68 MiB",
+      description: "适用 M1 / M2 / M3 / M4 系列 Mac，Metal 硬件加速",
+      buttonLabel: "下载 macOS (Apple Silicon)",
+      url: `${REPO_URL}/releases/download/${FALLBACK_TAG}/Portus-${FALLBACK_TAG}-macos-arm64.dmg`,
+      sha256: "00017c593b1ac4e8247160bdc5ac08db073aee41969854249daf26d8240d46b8",
+    },
+    {
+      id: "macos-x86_64",
+      osLabel: "macOS · Intel",
+      archLabel: "x86_64",
+      fileName: `Portus-${FALLBACK_TAG}-macos-x86_64.dmg`,
+      sizeLabel: "5.23 MiB",
+      description: "适用 Intel 处理器 Mac，原生 DMG 镜像包",
+      buttonLabel: "下载 macOS (Intel)",
+      url: `${REPO_URL}/releases/download/${FALLBACK_TAG}/Portus-${FALLBACK_TAG}-macos-x86_64.dmg`,
+      sha256: "d3d7a1c0b67e9347f64492249ec57dc1b0e38e57beb2c49120260db228b0cf37",
+    },
+    {
+      id: "windows-x86_64",
+      osLabel: "Windows x64",
+      archLabel: "x86_64",
+      fileName: `Portus-${FALLBACK_TAG}-windows-x86_64.zip`,
+      sizeLabel: "5.82 MiB",
+      description: "解压后运行 Portus.exe，本地终端默认使用 ConPTY",
+      buttonLabel: "下载 Windows x64",
+      url: `${REPO_URL}/releases/download/${FALLBACK_TAG}/Portus-${FALLBACK_TAG}-windows-x86_64.zip`,
+      sha256: "840e270ce07bb15ad6978b90120df42b60b6047b1e8a6ea7845ca14d9ab3434e",
+    },
+    {
+      id: "linux-x86_64",
+      osLabel: "Linux x64",
+      archLabel: "x86_64",
+      fileName: `Portus-${FALLBACK_TAG}-linux-x86_64.tar.gz`,
+      sizeLabel: "10.43 MiB",
+      description: "含 .desktop 文件与图标，支持 Wayland / X11 + Vulkan / OpenGL",
+      buttonLabel: "下载 Linux x64",
+      url: `${REPO_URL}/releases/download/${FALLBACK_TAG}/Portus-${FALLBACK_TAG}-linux-x86_64.tar.gz`,
+      sha256: "50c9c655a582d6ee4f524972c4cc10c9d6a2fb388a21cacc1675b338a96e8458",
+    },
+  ],
+};
 
 export interface FeatureItem {
   id: string;
@@ -222,7 +216,10 @@ export const SHORTCUTS = [
   { label: "打开设置（MCP 服务 / 加密金库）", keys: "⌘," },
 ];
 
-export const SOURCE_COMMANDS: Record<"macos" | "linux" | "windows", { label: string; note: string; cmd: string }> = {
+export const SOURCE_COMMANDS: Record<
+  "macos" | "linux" | "windows",
+  { label: string; note: string; cmd: string }
+> = {
   macos: {
     label: "macOS",
     note: "需要 Rust 1.98+ 与 Xcode Metal 工具链",

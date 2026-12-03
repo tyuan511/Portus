@@ -3,17 +3,17 @@
 import { useState } from "react";
 import Image from "next/image";
 import { Download, Terminal, Layers } from "lucide-react";
-import { PORTUS_TAG, RELEASE_ASSETS, RELEASE_TAG_URL } from "../data/portus";
+import { LatestReleaseData } from "../data/portus";
 import { useDetectedPlatform } from "./useDetectedPlatform";
 
 type ShowcaseView = "terminal" | "hosts";
 
-export function HeroSection() {
+export function HeroSection({ release }: { release: LatestReleaseData }) {
   const [activeView, setActiveView] = useState<ShowcaseView>("terminal");
   const detectedPlatform = useDetectedPlatform();
 
   const primaryAsset =
-    RELEASE_ASSETS.find((item) => item.id === detectedPlatform) ?? RELEASE_ASSETS[0];
+    release.assets.find((item) => item.id === detectedPlatform) ?? release.assets[0];
 
   return (
     <section id="top" className="relative overflow-hidden pt-16 pb-16 sm:pt-24 sm:pb-24">
@@ -29,7 +29,7 @@ export function HeroSection() {
         <div className="mx-auto max-w-3xl text-center">
           <div className="inline-flex items-center gap-2 rounded-full border border-slate-900/12 bg-white/80 px-3.5 py-1.5 text-xs font-medium text-slate-700 shadow-xs backdrop-blur dark:border-white/12 dark:bg-white/[0.04] dark:text-white/80 dark:shadow-none">
             <span className="h-2 w-2 rounded-full bg-[#16a34a] shadow-[0_0_10px_#16a34a] dark:bg-[#30d158] dark:shadow-[0_0_10px_#30d158]" />
-            <span>{PORTUS_TAG} 正式发布 · Rust + GPUI 原生构建 · macOS / Windows / Linux</span>
+            <span>{release.tag} 正式发布 · Rust + GPUI 原生构建 · macOS / Windows / Linux</span>
           </div>
 
           <h1 className="mt-6 text-4xl font-bold tracking-tight text-slate-900 dark:text-white sm:text-5xl lg:text-6xl lg:leading-[1.12]">
@@ -51,7 +51,7 @@ export function HeroSection() {
               <Download className="h-4 w-4" />
               <span>{primaryAsset.buttonLabel}</span>
               <span className="rounded-md bg-white/20 px-2 py-0.5 font-mono text-[11px] font-medium text-white">
-                {PORTUS_TAG} · {primaryAsset.sizeLabel}
+                {release.tag} · {primaryAsset.sizeLabel}
               </span>
             </a>
 
@@ -73,12 +73,12 @@ export function HeroSection() {
           <p className="mt-4 text-xs text-slate-500 dark:text-white/45">
             全部发行包由 GitHub Actions 在四平台自动编译与校验 ·{" "}
             <a
-              href={RELEASE_TAG_URL}
+              href={release.releaseUrl}
               target="_blank"
               rel="noopener noreferrer"
               className="underline decoration-slate-900/20 underline-offset-4 transition hover:text-slate-900 dark:decoration-white/25 dark:hover:text-white/80"
             >
-              查看 {PORTUS_TAG} Release 详情
+              查看 {release.tag} Release 详情
             </a>
           </p>
         </div>

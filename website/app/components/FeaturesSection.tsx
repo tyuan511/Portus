@@ -6,7 +6,7 @@ import {
   ShieldCheck,
   Bot,
 } from "lucide-react";
-import { FEATURES, HIGHLIGHTS, FeatureItem } from "../data/portus";
+import { FEATURES, FeatureItem } from "../data/portus";
 
 const ICON_MAP: Record<string, typeof Terminal> = {
   terminal: Terminal,
@@ -26,14 +26,37 @@ const ACCENT_CLASSES: Record<FeatureItem["accent"], string> = {
   violet: "border-sky-500/35 bg-sky-500/12 text-sky-700 dark:border-cyan-400/35 dark:bg-cyan-500/15 dark:text-cyan-200",
 };
 
-export function FeaturesSection() {
+export function FeaturesSection({ macosSizeLabel }: { macosSizeLabel: string }) {
+  const highlights = [
+    {
+      value: "44.4%",
+      label: "终端网格解析耗时最高下降",
+      detail: "16 MiB 密集输出 A/B 实测（96 B 分块）",
+    },
+    {
+      value: macosSizeLabel,
+      label: "macOS arm64 安装包",
+      detail: "Rust Release LTO 极限体积优化，零 Electron 开销",
+    },
+    {
+      value: "0 监听端口",
+      label: "纯 stdio 本地 MCP 协议",
+      detail: "AI 客户端按需拉起，主机授权默认全禁止",
+    },
+    {
+      value: "4 大协议",
+      label: "SSH · Mosh · Telnet · Serial",
+      detail: "覆盖云主机、多级跳板、弱网漫游与硬件串口",
+    },
+  ];
+
   return (
     <>
       {/* Highlight Metrics Strip */}
       <section className="border-y border-slate-900/8 bg-white/60 py-10 dark:border-white/10 dark:bg-white/[0.02]">
         <div className="mx-auto max-w-6xl px-4 sm:px-6">
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-            {HIGHLIGHTS.map((item) => (
+            {highlights.map((item) => (
               <div
                 key={item.label}
                 className="rounded-xl border border-slate-900/10 bg-white p-5 shadow-xs dark:border-white/10 dark:bg-[#10131c]/80 dark:shadow-none"

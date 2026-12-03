@@ -1,7 +1,7 @@
 import Image from "next/image";
-import { PORTUS_TAG, RELEASES_URL, REPO_URL } from "../data/portus";
+import { RELEASES_URL, REPO_URL } from "../data/portus";
 
-export function Footer() {
+export function Footer({ tag }: { tag: string }) {
   return (
     <footer className="border-t border-slate-900/10 bg-[#eef2f8] py-10 dark:border-white/10 dark:bg-[#080a0e]">
       <div className="mx-auto flex max-w-6xl flex-col items-start justify-between gap-6 px-4 sm:flex-row sm:items-center sm:px-6">
@@ -14,7 +14,7 @@ export function Footer() {
             className="rounded-md"
           />
           <span className="text-sm text-slate-600 dark:text-white/70">
-            Portus {PORTUS_TAG} · Rust &amp; GPUI 原生终端与 SSH 工作台
+            Portus {tag} · Rust &amp; GPUI 原生终端与 SSH 工作台
           </span>
         </div>
 

@@ -3,17 +3,15 @@
 import { useState } from "react";
 import { Check, Copy, Download, Info, Terminal } from "lucide-react";
 import {
-  PORTUS_TAG,
-  RELEASE_ASSETS,
+  LatestReleaseData,
   RELEASES_URL,
-  RELEASE_TAG_URL,
   SOURCE_COMMANDS,
 } from "../data/portus";
 import { useDetectedPlatform } from "./useDetectedPlatform";
 
 type SourceTab = "macos" | "linux" | "windows";
 
-export function DownloadSection() {
+export function DownloadSection({ release }: { release: LatestReleaseData }) {
   const detectedPlatform = useDetectedPlatform();
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [sourceTab, setSourceTab] = useState<SourceTab>("macos");
@@ -38,27 +36,27 @@ export function DownloadSection() {
       <div className="mx-auto max-w-6xl px-4 sm:px-6">
         <div className="mx-auto max-w-2xl text-center">
           <span className="inline-block font-mono text-xs font-semibold uppercase tracking-widest text-sky-600 dark:text-sky-400">
-            Downloads · {PORTUS_TAG}
+            Downloads · {release.tag}
           </span>
           <h2 className="mt-2.5 text-3xl font-bold tracking-tight text-slate-900 dark:text-white sm:text-4xl">
-            下载 Portus {PORTUS_TAG}
+            下载 Portus {release.tag}
           </h2>
           <p className="mt-3 text-sm leading-relaxed text-slate-600 dark:text-white/60 sm:text-base">
-            全平台安装包托管于{" "}
+            全平台安装包自动同步自{" "}
             <a
-              href={RELEASE_TAG_URL}
+              href={release.releaseUrl}
               target="_blank"
               rel="noopener noreferrer"
               className="text-sky-600 underline decoration-sky-500/35 underline-offset-4 hover:text-sky-700 dark:text-sky-300 dark:decoration-sky-400/35 dark:hover:text-sky-200"
             >
-              GitHub Releases ({PORTUS_TAG})
+              GitHub Releases ({release.tag})
             </a>
             ，支持点击下方直接下载或核验 SHA-256 摘要。
           </p>
         </div>
 
         <div className="mt-12 grid grid-cols-1 gap-5 md:grid-cols-2">
-          {RELEASE_ASSETS.map((asset) => {
+          {release.assets.map((asset) => {
             const isRecommended = detectedPlatform === asset.id;
             const isCopied = copiedKey === asset.id;
 
@@ -92,10 +90,15 @@ export function DownloadSection() {
                     {asset.fileName}
                   </h3>
                   <p className="mt-1.5 text-sm text-slate-600 dark:text-white/60">
-                    {asset.description} ·{" "}
-                    <span className="font-mono text-slate-800 dark:text-white/80">
-                      {asset.sizeLabel}
-                    </span>
+                    {asset.description}
+                    {asset.sizeLabel && (
+                      <>
+                        {" "}·{" "}
+                        <span className="font-mono text-slate-800 dark:text-white/80">
+                          {asset.sizeLabel}
+                        </span>
+                      </>
+                    )}
                   </p>
                 </div>
 
@@ -112,33 +115,35 @@ export function DownloadSection() {
                     <span>{asset.buttonLabel}</span>
                   </a>
 
-                  <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-900/8 bg-slate-50 px-3 py-2 dark:border-white/8 dark:bg-black/25">
-                    <div className="flex min-w-0 items-center gap-2">
-                      <span className="shrink-0 font-mono text-[10px] uppercase tracking-wider text-slate-400 dark:text-white/40">
-                        SHA-256
-                      </span>
-                      <code className="truncate font-mono text-[11px] text-slate-600 dark:text-white/65">
-                        {asset.sha256}
-                      </code>
+                  {asset.sha256 && (
+                    <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-900/8 bg-slate-50 px-3 py-2 dark:border-white/8 dark:bg-black/25">
+                      <div className="flex min-w-0 items-center gap-2">
+                        <span className="shrink-0 font-mono text-[10px] uppercase tracking-wider text-slate-400 dark:text-white/40">
+                          SHA-256
+                        </span>
+                        <code className="truncate font-mono text-[11px] text-slate-600 dark:text-white/65">
+                          {asset.sha256}
+                        </code>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => copyText(asset.id, asset.sha256!)}
+                        className="inline-flex shrink-0 items-center gap-1 rounded border border-slate-900/12 bg-white px-2 py-1 text-[11px] text-slate-700 transition hover:bg-slate-100 hover:text-slate-950 dark:border-white/12 dark:bg-white/[0.05] dark:text-white/75 dark:hover:bg-white/[0.1] dark:hover:text-white"
+                      >
+                        {isCopied ? (
+                          <>
+                            <Check className="h-3 w-3 text-[#16a34a] dark:text-[#30d158]" />
+                            <span className="text-[#16a34a] dark:text-[#30d158]">已复制</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="h-3 w-3" />
+                            <span>复制</span>
+                          </>
+                        )}
+                      </button>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => copyText(asset.id, asset.sha256)}
-                      className="inline-flex shrink-0 items-center gap-1 rounded border border-slate-900/12 bg-white px-2 py-1 text-[11px] text-slate-700 transition hover:bg-slate-100 hover:text-slate-950 dark:border-white/12 dark:bg-white/[0.05] dark:text-white/75 dark:hover:bg-white/[0.1] dark:hover:text-white"
-                    >
-                      {isCopied ? (
-                        <>
-                          <Check className="h-3 w-3 text-[#16a34a] dark:text-[#30d158]" />
-                          <span className="text-[#16a34a] dark:text-[#30d158]">已复制</span>
-                        </>
-                      ) : (
-                        <>
-                          <Copy className="h-3 w-3" />
-                          <span>复制</span>
-                        </>
-                      )}
-                    </button>
-                  </div>
+                  )}
                 </div>
               </div>
             );

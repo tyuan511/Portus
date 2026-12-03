@@ -3,7 +3,7 @@
 import { useState } from "react";
 import Image from "next/image";
 import { Menu, X } from "lucide-react";
-import { PORTUS_TAG, REPO_URL } from "../data/portus";
+import { REPO_URL } from "../data/portus";
 import { ThemeToggle } from "./ThemeToggle";
 
 const NAV_ITEMS = [
@@ -14,7 +14,7 @@ const NAV_ITEMS = [
   { href: "#download", label: "下载地址" },
 ];
 
-export function Navbar() {
+export function Navbar({ tag }: { tag: string }) {
   const [mobileOpen, setMobileOpen] = useState(false);
 
   return (
@@ -33,7 +33,7 @@ export function Navbar() {
             Portus
           </span>
           <span className="rounded-full border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 font-mono text-[11px] font-medium text-sky-700 dark:border-sky-400/30 dark:text-sky-300">
-            {PORTUS_TAG}
+            {tag}
           </span>
         </a>
 
