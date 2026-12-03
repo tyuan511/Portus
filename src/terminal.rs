@@ -12,14 +12,14 @@ use std::{
 
 use gpui_kit::{
     App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable as _,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, Styled as _,
-    Subscription, Window,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Pixels,
+    Point, Render, StatefulInteractiveElement as _, Styled as _, Subscription, Window, anchored,
     component::{
         Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Input, InputEvent, InputState},
     },
-    div, px, rgb,
+    deferred, div, px, rgb,
 };
 use gpui_terminal::{
     GridSize, PtyCommand, PtyTransport, ShellMark, TerminalBuilder, TerminalEvent, TerminalProgress,
@@ -253,6 +253,9 @@ pub struct TerminalSession {
     composition: Composition,
     bell_flash: bool,
     bell_seq: u64,
+    context_menu: Option<Point<Pixels>>,
+    copy_feedback: Option<String>,
+    copy_feedback_seq: u64,
     _events: Option<Subscription>,
     _shutdown: Option<Subscription>,
 }
@@ -328,6 +331,9 @@ impl TerminalSession {
                     composition: Composition::default(),
                     bell_flash: false,
                     bell_seq: 0,
+                    context_menu: None,
+                    copy_feedback: None,
+                    copy_feedback_seq: 0,
                     _events: None,
                     _shutdown: None,
                 };
@@ -372,6 +378,9 @@ impl TerminalSession {
             composition: Composition::default(),
             bell_flash: false,
             bell_seq: 0,
+            context_menu: None,
+            copy_feedback: None,
+            copy_feedback_seq: 0,
             _events: Some(events),
             _shutdown: Some(shutdown),
         }
@@ -415,6 +424,9 @@ impl TerminalSession {
             composition: Composition::default(),
             bell_flash: false,
             bell_seq: 0,
+            context_menu: None,
+            copy_feedback: None,
+            copy_feedback_seq: 0,
             _events: None,
             _shutdown: None,
         };
@@ -1009,6 +1021,236 @@ impl TerminalSession {
         .detach();
     }
 
+    fn show_copy_feedback(&mut self, char_count: usize, cx: &mut Context<Self>) {
+        let label = match self.config.language {
+            Language::ChineseSimplified => format!("已复制 {char_count} 字符"),
+            Language::English => format!("Copied {char_count} chars"),
+        };
+        self.copy_feedback = Some(label);
+        self.copy_feedback_seq = self.copy_feedback_seq.wrapping_add(1);
+        let seq = self.copy_feedback_seq;
+        cx.spawn(async move |session, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1200))
+                .await;
+            let _ = session.update(cx, |this, cx| {
+                if this.copy_feedback_seq == seq {
+                    this.copy_feedback = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn open_context_menu(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        self.context_menu = Some(position);
+        cx.notify();
+    }
+
+    fn close_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.context_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn render_context_menu(
+        &self,
+        pos: Point<Pixels>,
+        colors: Colors,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let language = self.config.language;
+        let has_selection = self
+            .terminal
+            .as_ref()
+            .is_some_and(|view| view.read(cx).has_selection());
+        let is_macos = cfg!(target_os = "macos");
+        let copy_shortcut = if is_macos { "⌘C" } else { "Ctrl+Shift+C" };
+        let paste_shortcut = if is_macos { "⌘V" } else { "Ctrl+Shift+V" };
+        let select_all_shortcut = if is_macos { "⌘A" } else { "Ctrl+Shift+A" };
+        let find_shortcut = if is_macos { "⌘F" } else { "Ctrl+F" };
+
+        let menu_item = |id: &'static str,
+                         icon: Icon,
+                         label: &'static str,
+                         shortcut: Option<&'static str>,
+                         enabled: bool| {
+            let text_color = if enabled {
+                colors.foreground
+            } else {
+                colors.muted
+            };
+            let icon_color = if enabled {
+                colors.secondary
+            } else {
+                colors.muted
+            };
+            let mut row = div()
+                .id(id)
+                .h(px(28.))
+                .px(px(9.))
+                .rounded(px(6.))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(14.))
+                .text_size(px(12.5))
+                .text_color(rgb(text_color))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(icon.render(px(13.), icon_color))
+                        .child(label),
+                );
+            if let Some(shortcut) = shortcut {
+                row = row.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(colors.muted))
+                        .child(shortcut),
+                );
+            }
+            if enabled {
+                row = row.cursor_pointer().hover(|s| s.bg(colors.accent_soft()));
+            }
+            row
+        };
+
+        let mut copy_row = menu_item(
+            "term-ctx-copy",
+            Icon::Copy,
+            language.text("Copy", "复制"),
+            Some(copy_shortcut),
+            has_selection,
+        );
+        if has_selection {
+            copy_row = copy_row.on_click(cx.listener(|this, _, window, cx| {
+                this.close_context_menu(cx);
+                if let Some(view) = &this.terminal {
+                    view.update(cx, |view, cx| {
+                        view.copy_selection(cx);
+                    });
+                }
+                this.focus.focus(window, cx);
+            }));
+        }
+
+        let paste_row = menu_item(
+            "term-ctx-paste",
+            Icon::Duplicate,
+            language.text("Paste", "粘贴"),
+            Some(paste_shortcut),
+            true,
+        )
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.close_context_menu(cx);
+            if let Some(view) = &this.terminal {
+                view.update(cx, |view, cx| view.paste_clipboard(cx));
+            }
+            this.focus.focus(window, cx);
+        }));
+
+        let select_all_row = menu_item(
+            "term-ctx-select-all",
+            Icon::List,
+            language.text("Select All", "全选"),
+            Some(select_all_shortcut),
+            true,
+        )
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.close_context_menu(cx);
+            if let Some(view) = &this.terminal {
+                view.update(cx, |view, cx| {
+                    view.select_all(cx);
+                });
+            }
+            this.focus.focus(window, cx);
+        }));
+
+        let find_row = menu_item(
+            "term-ctx-find",
+            Icon::Search,
+            language.text("Find…", "搜索…"),
+            Some(find_shortcut),
+            true,
+        )
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.close_context_menu(cx);
+            if !this.search_open {
+                this.toggle_search(window, cx);
+            } else if let Some(input) = &this.search_input {
+                input.update(cx, |s, cx| s.focus(window, cx));
+            }
+        }));
+
+        let mut menu_card = div()
+            .id("terminal-context-menu")
+            .min_w(px(196.))
+            .p(px(5.))
+            .rounded(px(10.))
+            .bg(colors.popover_bg())
+            .border_1()
+            .border_color(colors.hairline_strong())
+            .shadow_xl()
+            .flex()
+            .flex_col()
+            .gap(px(1.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(copy_row)
+            .child(paste_row)
+            .child(select_all_row)
+            .child(div().my(px(4.)).h(px(1.)).bg(colors.hairline()))
+            .child(find_row);
+
+        if has_selection {
+            menu_card = menu_card.child(
+                menu_item(
+                    "term-ctx-clear-selection",
+                    Icon::Close,
+                    language.text("Clear Selection", "清除选区"),
+                    None,
+                    true,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.close_context_menu(cx);
+                    if let Some(view) = &this.terminal {
+                        view.update(cx, |view, cx| view.clear_selection(cx));
+                    }
+                    this.focus.focus(window, cx);
+                })),
+            );
+        }
+
+        div()
+            .id("terminal-context-menu-backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.close_context_menu(cx);
+                    this.focus.focus(window, cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, event: &gpui_kit::MouseDownEvent, _, cx| {
+                    this.open_context_menu(event.position, cx);
+                }),
+            )
+            .child(deferred(
+                anchored()
+                    .position(pos)
+                    .snap_to_window_with_margin(px(8.))
+                    .child(menu_card),
+            ))
+    }
+
     pub fn toggle_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.search_open {
             self.close_search(window, cx);
@@ -1331,6 +1573,14 @@ fn subscribe_terminal_events(
                 this.handle_dropped_files(paths.clone(), cx);
                 return;
             }
+            TerminalEvent::SelectionCopied(char_count) => {
+                this.show_copy_feedback(*char_count, cx);
+                return;
+            }
+            TerminalEvent::ContextMenuRequested(pos) => {
+                this.open_context_menu(*pos, cx);
+                return;
+            }
             TerminalEvent::Bell => match this.config.bell {
                 BellMode::Off => return,
                 BellMode::Visual => this.trigger_visual_bell(cx),
@@ -1479,6 +1729,31 @@ impl Render for TerminalSession {
             }
             if let Some(search_bar) = self.render_search_bar(colors, cx) {
                 container = container.child(search_bar);
+            }
+            if let Some(feedback) = &self.copy_feedback {
+                container = container.child(
+                    div()
+                        .absolute()
+                        .bottom(px(10.))
+                        .right(px(12.))
+                        .px(px(10.))
+                        .py(px(5.))
+                        .rounded(px(999.))
+                        .bg(colors.popover_bg())
+                        .border_1()
+                        .border_color(colors.hairline_strong())
+                        .shadow_md()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .text_size(px(11.5))
+                        .text_color(rgb(colors.foreground))
+                        .child(Icon::Check.render(px(12.5), colors.success))
+                        .child(feedback.clone()),
+                );
+            }
+            if let Some(pos) = self.context_menu {
+                container = container.child(self.render_context_menu(pos, colors, cx));
             }
             root = root.child(container);
         } else {

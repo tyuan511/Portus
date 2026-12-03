@@ -8,16 +8,16 @@ use std::sync::Arc;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::vte::ansi::{Color, NamedColor};
 use gpui_kit::{
-    BorderStyle, Bounds, Context, Font, FontStyle, FontWeight, Hsla, InteractiveElement,
-    IntoElement, MouseButton, ParentElement, Pixels, Render, ShapedLine, SharedString,
-    StrikethroughStyle, Styled, TextAlign, TextRun, UnderlineStyle, Window, canvas, div, fill,
-    font, outline, point, px, rgb, rgba, size,
+    BorderStyle, Bounds, Context, CursorStyle, DispatchPhase, Font, FontStyle, FontWeight, Hsla,
+    InteractiveElement, IntoElement, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement,
+    Pixels, Render, ShapedLine, SharedString, StrikethroughStyle, Styled, TextAlign, TextRun,
+    UnderlineStyle, Window, canvas, div, fill, font, outline, point, px, rgb, rgba, size,
 };
 
 use super::metrics::CellMetrics;
 use super::{TerminalCursorStyle, TerminalPalette, TerminalView, palette};
 use crate::grid::SearchHighlight;
-use crate::{Grid, Transport};
+use crate::{Grid, SelectionSide, Transport};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CursorRender {
@@ -56,6 +56,10 @@ impl RowRenderCache {
     pub(super) fn clear(&mut self) {
         self.rows.clear();
         self.revision = None;
+    }
+
+    pub(super) fn line(&self, row: usize) -> Option<&ShapedLine> {
+        self.rows.get(row).and_then(|cached| cached.line.as_deref())
     }
 }
 
@@ -97,6 +101,7 @@ impl<T: Transport> Render for TerminalView<T> {
         };
 
         let view = cx.weak_entity();
+        let view_for_events = view.clone();
         let grid_canvas = canvas(
             move |bounds, window, cx| {
                 let mut prepared = None;
@@ -107,6 +112,24 @@ impl<T: Transport> Render for TerminalView<T> {
                 prepared
             },
             move |bounds, prepared, window, cx| {
+                let view_move = view_for_events.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Bubble {
+                        return;
+                    }
+                    let _ = view_move.update(cx, |view, cx| {
+                        view.on_window_mouse_move(event, window, cx);
+                    });
+                });
+                let view_up = view_for_events.clone();
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Bubble {
+                        return;
+                    }
+                    let _ = view_up.update(cx, |view, cx| {
+                        view.on_window_mouse_up(event, window, cx);
+                    });
+                });
                 let Some(prepared) = prepared else {
                     return;
                 };
@@ -161,18 +184,28 @@ impl<T: Transport> Render for TerminalView<T> {
         )
         .size_full();
 
+        let cursor_style = if self.hover_url {
+            CursorStyle::PointingHand
+        }
+        else if self.mouse_reporting() {
+            CursorStyle::Arrow
+        }
+        else {
+            CursorStyle::IBeam
+        };
+
         div()
             .relative()
             .size_full()
             .overflow_hidden()
+            .cursor(cursor_style)
             .track_focus(&self.focus)
             .bg(rgba(
                 (colors.background << 8) | (self.style.background_alpha * 255.).round() as u32,
             ))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_left_down))
-            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_left_up))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_left_up))
-            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_down))
+            .on_mouse_up(MouseButton::Right, cx.listener(Self::on_right_up))
             .on_scroll_wheel(cx.listener(Self::on_scroll))
             .on_drop(cx.listener(Self::on_drop_paths))
             .child(grid_canvas)
@@ -264,6 +297,97 @@ impl<T: Transport> TerminalView<T> {
     }
 }
 
+/// Maps a row-local horizontal pixel offset `offset_x` to the grid column and
+/// half-cell side, using the shaped line's actual glyph positions when
+/// available so CJK/emoji/fallback glyphs align with the mouse pointer.
+pub(super) fn column_and_side_for_x(
+    grid: &Grid,
+    row: usize,
+    offset_x: Pixels,
+    line: Option<&ShapedLine>,
+    cell_width: f32,
+) -> (usize, SelectionSide) {
+    let columns = grid.size().columns;
+    let last_col = columns.saturating_sub(1);
+    let x = f32::from(offset_x);
+    if x <= 0. || columns == 0 {
+        return (0, SelectionSide::Left);
+    }
+    if let Some(shaped) = line {
+        let mut byte_idx = 0usize;
+        let mut shaped_end_col = 0usize;
+        for (col, cell) in grid.row_cells(row).enumerate() {
+            if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                continue;
+            }
+            let ch = if cell.c == '\0' { ' ' } else { cell.c };
+            let ch_len = ch.len_utf8();
+            if byte_idx + ch_len > shaped.len() {
+                break;
+            }
+            let left_x = f32::from(shaped.x_for_index(byte_idx));
+            let right_x = f32::from(shaped.x_for_index(byte_idx + ch_len));
+            let is_wide = cell.flags.contains(Flags::WIDE_CHAR);
+            let next_col = if is_wide {
+                (col + 2).min(columns)
+            }
+            else {
+                (col + 1).min(columns)
+            };
+            if x < right_x {
+                let mid_x = (left_x + right_x) * 0.5;
+                if is_wide {
+                    return if x <= mid_x {
+                        (col, SelectionSide::Left)
+                    }
+                    else {
+                        ((col + 1).min(last_col), SelectionSide::Right)
+                    };
+                }
+                return if x <= mid_x {
+                    (col, SelectionSide::Left)
+                }
+                else {
+                    (col, SelectionSide::Right)
+                };
+            }
+            byte_idx += ch_len;
+            shaped_end_col = next_col;
+        }
+        if shaped_end_col >= columns {
+            return (last_col, SelectionSide::Right);
+        }
+        let extra_x = (x - f32::from(shaped.width)).max(0.);
+        let extra_cols = (extra_x / cell_width) as usize;
+        let col = shaped_end_col + extra_cols;
+        if col >= columns {
+            return (last_col, SelectionSide::Right);
+        }
+        let frac = extra_x - extra_cols as f32 * cell_width;
+        let side = if frac <= cell_width * 0.5 {
+            SelectionSide::Left
+        }
+        else {
+            SelectionSide::Right
+        };
+        return (col, side);
+    }
+
+    let grid_width = columns as f32 * cell_width;
+    if x >= grid_width {
+        return (last_col, SelectionSide::Right);
+    }
+    let col = (x / cell_width) as usize;
+    let frac = x - col as f32 * cell_width;
+    let side = if frac <= cell_width * 0.5 {
+        SelectionSide::Left
+    }
+    else {
+        SelectionSide::Right
+    };
+    (col.min(last_col), side)
+}
+
 /// Computes the x coordinate for a cursor overlay at `(col, row)`, preferring
 /// the shaped line's exact glyph position when available.
 fn cursor_x_for_column(
@@ -323,7 +447,8 @@ fn hash_row(
         }
         let inverse = cell.flags.contains(Flags::INVERSE);
         let is_solid_cursor = block_cursor_col == Some(column);
-        let selected = selected_columns.contains(&column);
+        let selected = selected_columns.contains(&column)
+            || (cell.flags.contains(Flags::WIDE_CHAR) && selected_columns.contains(&(column + 1)));
         let search_hl = search.advance_to(column);
         let has_hyperlink = cell.hyperlink().is_some();
         let (mut foreground, mut background) = cell_colors(
@@ -396,7 +521,8 @@ fn shape_row(
         }
         let inverse = cell.flags.contains(Flags::INVERSE);
         let is_solid_cursor = block_cursor_col == Some(column);
-        let selected = selected_columns.contains(&column);
+        let selected = selected_columns.contains(&column)
+            || (cell.flags.contains(Flags::WIDE_CHAR) && selected_columns.contains(&(column + 1)));
         let search_hl = search.advance_to(column);
         let has_hyperlink = cell.hyperlink().is_some();
         let (mut foreground, mut background) = cell_colors(

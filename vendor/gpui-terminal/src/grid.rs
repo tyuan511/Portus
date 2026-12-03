@@ -11,7 +11,7 @@ use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionRange, SelectionType};
-use alacritty_terminal::term::cell::Cell;
+use alacritty_terminal::term::cell::{Cell, LineLength};
 use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Processor, Rgb};
 
@@ -26,6 +26,22 @@ use search::SearchHighlights;
 
 const MAX_PROMPT_MARKS: usize = 512;
 const SYNC_UPDATE_TIMEOUT: Duration = Duration::from_millis(80);
+
+/// Which half of a cell a selection anchor or endpoint falls on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SelectionSide {
+    Left,
+    Right,
+}
+
+impl SelectionSide {
+    fn into_alacritty(self) -> Side {
+        match self {
+            Self::Left => Side::Left,
+            Self::Right => Side::Right,
+        }
+    }
+}
 
 /// A terminal's visible size, in columns and rows. Scrollback beyond `rows`
 /// is tracked by the grid; [`Grid::scroll_display`] moves the visible rows
@@ -372,8 +388,24 @@ impl Grid {
     /// other. Cells are where they show, so a selection made scrolled back
     /// covers the scrollback rows it was made over.
     pub fn start_selection(&mut self, column: usize, row: usize) {
+        self.start_selection_at(column, row, SelectionSide::Left);
+    }
+
+    /// Starts a plain text selection at `(column, row)` on a specific cell side.
+    pub fn start_selection_at(&mut self, column: usize, row: usize, side: SelectionSide) {
         let point = self.point_at(column, row);
-        self.term.selection = Some(Selection::new(SelectionType::Simple, point, Side::Left));
+        self.term.selection = Some(Selection::new(SelectionType::Simple,
+                                                  point,
+                                                  side.into_alacritty()));
+        self.mark_dirty();
+    }
+
+    /// Starts a rectangular block selection at `(column, row)` on a specific cell side.
+    pub fn start_block_selection_at(&mut self, column: usize, row: usize, side: SelectionSide) {
+        let point = self.point_at(column, row);
+        self.term.selection = Some(Selection::new(SelectionType::Block,
+                                                  point,
+                                                  side.into_alacritty()));
         self.mark_dirty();
     }
 
@@ -393,11 +425,63 @@ impl Grid {
 
     /// Extends the selection in progress, if any, to this visible cell.
     pub fn update_selection(&mut self, column: usize, row: usize) {
+        self.update_selection_at(column, row, SelectionSide::Right);
+    }
+
+    /// Extends the selection in progress, if any, to `(column, row)` on a specific side.
+    pub fn update_selection_at(&mut self, column: usize, row: usize, side: SelectionSide) {
         let point = self.point_at(column, row);
         if let Some(selection) = &mut self.term.selection {
-            selection.update(point, Side::Right);
+            selection.update(point, side.into_alacritty());
             self.mark_dirty();
         }
+    }
+
+    /// Extends an existing selection to `(column, row, side)` (for Shift+Click),
+    /// or starts a new selection there if none is active.
+    pub fn extend_selection_at(&mut self, column: usize, row: usize, side: SelectionSide) {
+        if self.term.selection.is_some() {
+            self.update_selection_at(column, row, side);
+        }
+        else {
+            self.start_selection_at(column, row, side);
+        }
+    }
+
+    /// Selects all non-empty content across scrollback and the active screen.
+    /// Returns `true` if a non-empty selection was created.
+    pub fn select_all(&mut self) -> bool {
+        let grid = self.term.grid();
+        let top = grid.topmost_line().0;
+        let bottom = grid.bottommost_line().0;
+        let mut first_line = None;
+        let mut last_line = None;
+        for idx in top..=bottom {
+            let line = Line(idx);
+            if grid[line].line_length().0 > 0 {
+                if first_line.is_none() {
+                    first_line = Some(line);
+                }
+                last_line = Some(line);
+            }
+        }
+        let (Some(start_line), Some(end_line)) = (first_line, last_line)
+        else {
+            return false;
+        };
+        let end_col = grid[end_line].line_length().0.saturating_sub(1);
+        let mut selection = Selection::new(SelectionType::Simple,
+                                           Point::new(start_line, Column(0)),
+                                           Side::Left);
+        selection.update(Point::new(end_line, Column(end_col)), Side::Right);
+        self.term.selection = Some(selection);
+        self.mark_dirty();
+        true
+    }
+
+    /// Whether there is currently a non-empty selection.
+    pub fn has_selection(&self) -> bool {
+        self.selection_range().is_some()
     }
 
     pub fn clear_selection(&mut self) {

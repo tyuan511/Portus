@@ -482,7 +482,7 @@ impl Theme {
                 background: 0x111319,
                 foreground: 0xe8ecf4,
                 cursor: Some(0x5e9eff),
-                selection: Some(0x283a5c),
+                selection: Some(0x2d4a7a),
                 ansi: [
                     0x1e222d, 0xf87171, 0x34d399, 0xfbbf24, 0x5e9eff, 0xc084fc, 0x2dd4bf, 0xcbd5e1,
                     0x5b6475, 0xfca5a5, 0x6ee7b7, 0xfde68a, 0x93c5fd, 0xd8b4fe, 0x5eead4, 0xf8fafc,
@@ -502,7 +502,7 @@ impl Theme {
                 background: 0x2e3440,
                 foreground: 0xeceff4,
                 cursor: Some(0x88c0d0),
-                selection: Some(0x434c5e),
+                selection: Some(0x4c5c75),
                 ansi: [
                     0x3b4252, 0xbf616a, 0xa3be8c, 0xebcb8b, 0x81a1c1, 0xb48ead, 0x88c0d0, 0xe5e9f0,
                     0x4c566a, 0xd0727b, 0xb4cfa0, 0xf2d79f, 0x94b3d1, 0xc5a1bf, 0x8fbcbb, 0xeceff4,
@@ -532,7 +532,7 @@ impl Theme {
                 background: 0x272e33,
                 foreground: 0xd3c6aa,
                 cursor: Some(0xa7c080),
-                selection: Some(0x414b50),
+                selection: Some(0x4d5e64),
                 ansi: [
                     0x2e383c, 0xe67e80, 0xa7c080, 0xdbbc7f, 0x7fbbb3, 0xd699b6, 0x83c092, 0xd3c6aa,
                     0x5c6a72, 0xef9496, 0xb8cf94, 0xe6cb94, 0x94cac3, 0xe0adc5, 0x98cfa5, 0xe6decb,
@@ -542,7 +542,7 @@ impl Theme {
                 background: 0x282c34,
                 foreground: 0xabb2bf,
                 cursor: Some(0x61afef),
-                selection: Some(0x3e4451),
+                selection: Some(0x465266),
                 ansi: [
                     0x21252b, 0xe06c75, 0x98c379, 0xe5c07b, 0x61afef, 0xc678dd, 0x56b6c2, 0xabb2bf,
                     0x5c6370, 0xee858d, 0xb0d693, 0xf0cf90, 0x7ec2f7, 0xd592eb, 0x73cad5, 0xdce1eb,
@@ -572,7 +572,7 @@ impl Theme {
                 background: 0x002b36,
                 foreground: 0x93a1a1,
                 cursor: Some(0x2aa198),
-                selection: Some(0x073642),
+                selection: Some(0x164e5c),
                 ansi: [
                     0x073642, 0xdc322f, 0x859900, 0xb58900, 0x268bd2, 0xd33682, 0x2aa198, 0xeee8d5,
                     0x586e75, 0xcb4b16, 0x93a1a1, 0x657b83, 0x839496, 0x6c71c4, 0x93a1a1, 0xfdf6e3,

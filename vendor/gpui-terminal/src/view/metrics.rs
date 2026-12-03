@@ -3,8 +3,8 @@
 use gpui_kit::{App, Pixels, Point, Size, font};
 
 use super::TerminalStyle;
-use crate::GridSize;
 use crate::consts::FALLBACK_CELL_WIDTH;
+use crate::{GridSize, SelectionSide};
 
 /// One cell's size in pixels, measured from the font rather than guessed.
 ///
@@ -45,10 +45,40 @@ impl CellMetrics {
 
     /// The cell under `offset` (relative to the grid's top-left corner),
     /// clamped into a grid of `size`.
+    #[cfg(test)]
     pub(crate) fn cell_at(self, offset: Point<Pixels>, size: GridSize) -> (usize, usize) {
         let column = cells_in(f32::from(offset.x), self.width);
         let row = cells_in(f32::from(offset.y), self.height);
         (column.min(size.columns.saturating_sub(1)), row.min(size.rows.saturating_sub(1)))
+    }
+
+    /// The cell and half-cell side (`Left`/`Right`) under `offset` (relative to
+    /// the grid's top-left corner), clamped into a grid of `size`.
+    pub(crate) fn cell_with_side(
+        self,
+        offset: Point<Pixels>,
+        size: GridSize,
+    ) -> (usize, usize, SelectionSide) {
+        let x = f32::from(offset.x);
+        let y = f32::from(offset.y);
+        let row = cells_in(y, self.height).min(size.rows.saturating_sub(1));
+        let last_col = size.columns.saturating_sub(1);
+        if x <= 0. || size.columns == 0 {
+            return (0, row, SelectionSide::Left);
+        }
+        let grid_width = size.columns as f32 * self.width;
+        if x >= grid_width {
+            return (last_col, row, SelectionSide::Right);
+        }
+        let column = cells_in(x, self.width).min(last_col);
+        let frac = x - column as f32 * self.width;
+        let side = if frac <= self.width * 0.5 {
+            SelectionSide::Left
+        }
+        else {
+            SelectionSide::Right
+        };
+        (column, row, side)
     }
 
     pub(crate) fn pixels_to_lines(self, pixels: Pixels) -> f32 {

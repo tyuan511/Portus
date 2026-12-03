@@ -326,8 +326,8 @@ fn copy_on_select_copies_dragged_selection_only_when_enabled(cx: &mut TestAppCon
     cx.run_until_parked();
     let cell = harness.view
                       .read_with(&cx, |view, _| view.metrics.expect("measured"));
-    let start = point(px(cell.width * 0.5), px(cell.height * 0.5));
-    let end = point(px(cell.width * 4.5), px(cell.height * 0.5));
+    let start = point(px(cell.width * 0.2), px(cell.height * 0.5));
+    let end = point(px(cell.width * 4.8), px(cell.height * 0.5));
 
     // Disabled by default: drag-selecting does not touch the clipboard.
     cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
@@ -336,7 +336,9 @@ fn copy_on_select_copies_dragged_selection_only_when_enabled(cx: &mut TestAppCon
     cx.run_until_parked();
     assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()), None);
 
-    // Enable copy_on_select: dragging now writes selection to clipboard on release.
+    // Enable copy_on_select: dragging now writes selection to clipboard on release
+    // and emits SelectionCopied.
+    let (events, _sub) = record_events(&harness.view, &mut cx);
     harness.view.update(&mut cx, |view, cx| {
                     let style = view.style().clone().copy_on_select(true);
                     view.set_style(style, cx);
@@ -347,6 +349,9 @@ fn copy_on_select_copies_dragged_selection_only_when_enabled(cx: &mut TestAppCon
     cx.run_until_parked();
     assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
                Some("hello"));
+    assert!(events.lock()
+                  .iter()
+                  .any(|e| matches!(e, TerminalEvent::SelectionCopied(5))));
 }
 
 #[gpui_kit::test]
@@ -404,4 +409,140 @@ fn cursor_style_and_blink_update_live(cx: &mut TestAppContext) {
                 });
     cx.run_until_parked();
     assert!(harness.view.read_with(&cx, |view, _| view.cursor_blink_on));
+}
+
+#[gpui_kit::test]
+fn reverse_drag_and_out_of_bounds_drag_capture_exact_text(cx: &mut TestAppContext) {
+    use gpui_kit::{Modifiers, MouseButton, point};
+    let (harness, mut cx) = harness(cx);
+    harness.sink.output(b"hello world");
+    cx.run_until_parked();
+    harness.view.update(&mut cx, |view, cx| {
+                    let style = view.style().clone().copy_on_select(true);
+                    view.set_style(style, cx);
+                });
+    let cell = harness.view
+                      .read_with(&cx, |view, _| view.metrics.expect("measured"));
+
+    // Drag right-to-left from right side of 'o' past the left edge (x < 0).
+    let start = point(px(cell.width * 4.8), px(cell.height * 0.5));
+    let past_left = point(px(-20.), px(cell.height * 0.5));
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(past_left, Some(MouseButton::Left), Modifiers::none());
+    cx.simulate_mouse_up(past_left, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+
+    assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+               Some("hello"));
+}
+
+#[gpui_kit::test]
+fn jitter_click_does_not_overwrite_clipboard_on_copy_on_select(cx: &mut TestAppContext) {
+    use gpui_kit::{ClipboardItem, Modifiers, MouseButton, point};
+    let (harness, mut cx) = harness(cx);
+    harness.sink.output(b"hello world");
+    cx.run_until_parked();
+    harness.view.update(&mut cx, |view, cx| {
+                    let style = view.style().clone().copy_on_select(true);
+                    view.set_style(style, cx);
+                });
+    cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("keep-me".into())));
+    let cell = harness.view
+                      .read_with(&cx, |view, _| view.metrics.expect("measured"));
+
+    let p1 = point(px(cell.width * 2.2), px(cell.height * 0.5));
+    let p2 = point(px(cell.width * 2.2 + 1.5), px(cell.height * 0.5));
+    cx.simulate_mouse_down(p1, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(p2, Some(MouseButton::Left), Modifiers::none());
+    cx.simulate_mouse_up(p2, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+
+    assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+               Some("keep-me"));
+    assert!(!harness.view.read_with(&cx, |view, _| view.has_selection()));
+}
+
+#[gpui_kit::test]
+fn shift_click_extends_selection_and_typing_clears_it(cx: &mut TestAppContext) {
+    use gpui_kit::{Modifiers, MouseButton, point};
+    let (harness, mut cx) = harness(cx);
+    harness.sink.output(b"hello world");
+    cx.run_until_parked();
+    let cell = harness.view
+                      .read_with(&cx, |view, _| view.metrics.expect("measured"));
+
+    let a = point(px(cell.width * 0.2), px(cell.height * 0.5));
+    let b = point(px(cell.width * 4.8), px(cell.height * 0.5));
+    let c = point(px(cell.width * 10.8), px(cell.height * 0.5));
+
+    cx.simulate_mouse_down(a, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(b, Some(MouseButton::Left), Modifiers::none());
+    cx.simulate_mouse_up(b, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(harness.view.read_with(&cx, |view, _| {
+                               view.terminal().with_grid(|g| g.selection_text())
+                           })
+                           .as_deref(),
+               Some("hello"));
+
+    cx.simulate_mouse_down(c, MouseButton::Left, Modifiers::shift());
+    cx.simulate_mouse_up(c, MouseButton::Left, Modifiers::shift());
+    cx.run_until_parked();
+    assert_eq!(harness.view.read_with(&cx, |view, _| {
+                               view.terminal().with_grid(|g| g.selection_text())
+                           })
+                           .as_deref(),
+               Some("hello world"));
+
+    cx.simulate_keystrokes("x");
+    cx.run_until_parked();
+    assert!(!harness.view.read_with(&cx, |view, _| view.has_selection()));
+}
+
+#[gpui_kit::test]
+fn shift_bypass_drag_in_mouse_reporting_survives_releasing_shift_mid_drag(cx: &mut TestAppContext) {
+    use gpui_kit::{Modifiers, MouseButton, point};
+    let (harness, mut cx) = harness(cx);
+    harness.sink.output(b"hello world\x1b[?1000h\x1b[?1006h");
+    cx.run_until_parked();
+    harness.view.update(&mut cx, |view, cx| {
+                    let style = view.style().clone().copy_on_select(true);
+                    view.set_style(style, cx);
+                });
+    let cell = harness.view
+                      .read_with(&cx, |view, _| view.metrics.expect("measured"));
+
+    let start = point(px(cell.width * 0.2), px(cell.height * 0.5));
+    let end = point(px(cell.width * 4.8), px(cell.height * 0.5));
+    // Start with Shift held, then release Shift before dragging and releasing mouse.
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::shift());
+    cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::none());
+    cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+
+    assert!(harness.log.lock().written.is_empty(),
+            "mouse reporting did not steal the bypass drag");
+    assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+               Some("hello"));
+}
+
+#[gpui_kit::test]
+fn right_click_requests_context_menu_and_cmd_a_selects_all(cx: &mut TestAppContext) {
+    use gpui_kit::{Modifiers, MouseButton, point};
+    let (harness, mut cx) = harness(cx);
+    let (events, _sub) = record_events(&harness.view, &mut cx);
+    harness.sink.output(b"first line\r\nsecond line");
+    cx.run_until_parked();
+
+    let pos = point(px(24.), px(10.));
+    cx.simulate_mouse_down(pos, MouseButton::Right, Modifiers::none());
+    cx.run_until_parked();
+    assert!(events.lock()
+                  .iter()
+                  .any(|e| matches!(e, TerminalEvent::ContextMenuRequested(_))));
+
+    cx.simulate_keystrokes("cmd-a cmd-c");
+    cx.run_until_parked();
+    assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+               Some("first line\nsecond line"));
 }

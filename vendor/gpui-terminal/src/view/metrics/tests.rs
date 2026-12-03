@@ -42,6 +42,23 @@ fn a_point_outside_the_grid_clamps_to_its_edge() {
 }
 
 #[test]
+fn cell_with_side_splits_each_cell_at_its_midpoint_and_clamps_edges() {
+    let grid = GridSize { columns: 10,
+                          rows:    5, };
+
+    assert_eq!(CELL.cell_with_side(point(px(-5.), px(0.)), grid),
+               (0, 0, SelectionSide::Left));
+    assert_eq!(CELL.cell_with_side(point(px(2.), px(0.)), grid),
+               (0, 0, SelectionSide::Left));
+    assert_eq!(CELL.cell_with_side(point(px(4.), px(0.)), grid),
+               (0, 0, SelectionSide::Left));
+    assert_eq!(CELL.cell_with_side(point(px(6.), px(0.)), grid),
+               (0, 0, SelectionSide::Right));
+    assert_eq!(CELL.cell_with_side(point(px(1000.), px(1000.)), grid),
+               (9, 4, SelectionSide::Right));
+}
+
+#[test]
 fn pixels_scroll_by_whole_and_partial_lines() {
     assert!((CELL.pixels_to_lines(px(24.)) - 1.5).abs() < f32::EPSILON);
 }

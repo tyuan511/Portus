@@ -3,6 +3,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use gpui_kit::{Pixels, Point};
+
 use crate::{Error, ExitReport, ShellMark, TerminalProgress};
 
 /// Emitted by [`crate::TerminalView`]. Subscribe with `cx.subscribe`.
@@ -37,6 +39,10 @@ pub enum TerminalEvent {
     ImagePasteRequested,
     /// One or more files were dragged and dropped onto the terminal.
     FilesDropped(Vec<PathBuf>),
+    /// Non-empty selected text was copied to the system clipboard (character count).
+    SelectionCopied(usize),
+    /// The user right-clicked the terminal while mouse reporting was inactive (or bypassed).
+    ContextMenuRequested(Point<Pixels>),
     /// The transport reported that the far end ended. Emitted once.
     Exited(ExitReport),
     /// A write, resize or terminate the view issued failed. The view has no

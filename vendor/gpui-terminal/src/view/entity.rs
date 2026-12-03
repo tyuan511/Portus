@@ -16,6 +16,17 @@ use crate::{Result, Terminal, TerminalEvent, Transport};
 const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(530);
 const SYNC_UPDATE_SAFETY_TIMER: Duration = Duration::from_millis(64);
 
+/// Tracks what an active left-button mouse drag is doing so mid-drag modifier
+/// releases (for example releasing Shift halfway through a drag in a
+/// mouse-reporting TUI) never interrupt or corrupt the interaction.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum MouseDragMode {
+    #[default]
+    None,
+    Selecting,
+    Reporting,
+}
+
 /// Draws a [`Terminal`] and routes input to it.
 pub struct TerminalView<T> {
     pub(super) terminal:          Terminal<T>,
@@ -23,13 +34,19 @@ pub struct TerminalView<T> {
     pub(super) style:             TerminalStyle,
     pub(super) metrics:           Option<CellMetrics>,
     pub(super) origin:            Point<Pixels>,
+    pub(super) bounds:            Bounds<Pixels>,
     pub(super) scroll_remainder:  f32,
+    pub(super) drag_mode:         MouseDragMode,
+    pub(super) drag_anchor_pos:   Option<Point<Pixels>>,
+    pub(super) drag_pointer_pos:  Option<Point<Pixels>>,
     pub(super) selection_dragged: bool,
+    pub(super) hover_url:         bool,
     pub(super) focused:           bool,
     pub(super) cursor_blink_on:   bool,
     pub(super) row_cache:         RowRenderCache,
     blink_epoch:                  u64,
     _blink_task:                  Option<Task<()>>,
+    pub(super) _auto_scroll_task: Option<Task<()>>,
     _sync_fallback:               Option<Task<()>>,
     focus_subs:                   Option<(Subscription, Subscription)>,
     exit_reported:                bool,
@@ -55,13 +72,19 @@ impl<T: Transport> TerminalView<T> {
                style,
                metrics: None,
                origin: Point::default(),
+               bounds: Bounds::default(),
                scroll_remainder: 0.,
+               drag_mode: MouseDragMode::None,
+               drag_anchor_pos: None,
+               drag_pointer_pos: None,
                selection_dragged: false,
+               hover_url: false,
                focused: false,
                cursor_blink_on: true,
                row_cache: RowRenderCache::default(),
                blink_epoch: 0,
                _blink_task: None,
+               _auto_scroll_task: None,
                _sync_fallback: None,
                focus_subs: None,
                exit_reported: false,
@@ -264,6 +287,7 @@ impl<T: Transport> TerminalView<T> {
     pub(super) fn fit(&mut self, bounds: Bounds<Pixels>, window: &mut Window,
                       cx: &mut Context<Self>) {
         self.origin = bounds.origin;
+        self.bounds = bounds;
         let Some(metrics) = self.metrics
         else {
             return;

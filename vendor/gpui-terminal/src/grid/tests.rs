@@ -397,3 +397,56 @@ fn scrollback_search_keeps_case_folding_and_repeated_match_columns() {
                               col_start: 0,
                               col_end:   1, }]);
 }
+
+#[test]
+fn reverse_selection_with_cell_sides_preserves_both_endpoints() {
+    let mut grid = grid(20, 5);
+    grid.feed(b"hello world");
+    // Drag right-to-left from right half of 'o' (col 4) to left half of 'h' (col 0).
+    grid.start_selection_at(4, 0, SelectionSide::Right);
+    grid.update_selection_at(0, 0, SelectionSide::Left);
+    assert_eq!(grid.selection_text().as_deref(), Some("hello"));
+
+    // Two adjacent characters dragged right-to-left ("he").
+    grid.start_selection_at(1, 0, SelectionSide::Right);
+    grid.update_selection_at(0, 0, SelectionSide::Left);
+    assert_eq!(grid.selection_text().as_deref(), Some("he"));
+}
+
+#[test]
+fn block_selection_and_shift_extend_and_select_all() {
+    let mut grid = grid(20, 5);
+    grid.feed(b"aa 111 bb\r\ncc 222 dd\r\nee 333 ff");
+
+    // Rectangular block selection covering middle digits column.
+    grid.start_block_selection_at(3, 0, SelectionSide::Left);
+    grid.update_selection_at(5, 2, SelectionSide::Right);
+    assert_eq!(grid.selection_text().as_deref(), Some("111\n222\n333"));
+
+    // Extending an existing simple selection (Shift+Click).
+    grid.start_selection_at(0, 0, SelectionSide::Left);
+    grid.update_selection_at(1, 0, SelectionSide::Right);
+    assert_eq!(grid.selection_text().as_deref(), Some("aa"));
+    grid.extend_selection_at(5, 0, SelectionSide::Right);
+    assert_eq!(grid.selection_text().as_deref(), Some("aa 111"));
+
+    // Select all captures all non-empty lines without trailing blank rows.
+    assert!(grid.select_all());
+    assert_eq!(grid.selection_text().as_deref(),
+               Some("aa 111 bb\ncc 222 dd\nee 333 ff"));
+}
+
+#[test]
+fn wide_char_selection_handles_both_directions() {
+    let mut grid = grid(20, 5);
+    grid.feed("你好world".as_bytes());
+    // "你" occupies cols 0..=1, "好" occupies cols 2..=3.
+    grid.start_selection_at(0, 0, SelectionSide::Left);
+    grid.update_selection_at(3, 0, SelectionSide::Right);
+    assert_eq!(grid.selection_text().as_deref(), Some("你好"));
+
+    // Reverse drag across wide characters.
+    grid.start_selection_at(3, 0, SelectionSide::Right);
+    grid.update_selection_at(0, 0, SelectionSide::Left);
+    assert_eq!(grid.selection_text().as_deref(), Some("你好"));
+}
