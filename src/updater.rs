@@ -211,9 +211,23 @@ struct GithubRelease {
 #[derive(Debug, Deserialize)]
 struct GithubAsset {
     name: String,
+    #[serde(alias = "url")]
     browser_download_url: String,
     #[serde(default)]
     size: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LatestManifest {
+    #[serde(default)]
+    version: Option<String>,
+    tag: String,
+    release_url: String,
+    #[serde(default)]
+    published_at: Option<String>,
+    #[serde(default)]
+    assets: Vec<GithubAsset>,
 }
 
 pub struct UpdateManager {
@@ -394,40 +408,40 @@ enum StageOutcome {
     },
 }
 
-fn github_latest_release_url() -> String {
-    if let Ok(url) = std::env::var("PORTUS_UPDATE_API_URL")
-        && !url.trim().is_empty()
-    {
-        return url;
-    }
-    let repo = std::env::var("PORTUS_UPDATE_REPO")
+fn update_repo() -> String {
+    std::env::var("PORTUS_UPDATE_REPO")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_GITHUB_REPO.to_owned());
+        .unwrap_or_else(|| DEFAULT_GITHUB_REPO.to_owned())
+}
+
+fn custom_update_api_url() -> Option<String> {
+    std::env::var("PORTUS_UPDATE_API_URL")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+fn latest_manifest_url(repo: &str) -> String {
+    format!("https://github.com/{repo}/releases/latest/download/latest.json")
+}
+
+fn github_latest_release_url(repo: &str) -> String {
     format!("https://api.github.com/repos/{repo}/releases/latest")
 }
 
-fn fetch_latest_release() -> Result<Option<ReleaseInfo>, String> {
-    let url = github_latest_release_url();
+fn curl_get_text(url: &str, headers: &[(&str, &str)]) -> Result<(u16, String), String> {
     let user_agent = format!("Portus/{CURRENT_VERSION}");
-    let output = Command::new("curl")
-        .args([
-            "-sS",
-            "-L",
-            "--connect-timeout",
-            "10",
-            "--max-time",
-            "20",
-            "-H",
-            "Accept: application/vnd.github+json",
-            "-H",
-            "X-GitHub-Api-Version: 2022-11-28",
-            "-H",
-            &format!("User-Agent: {user_agent}"),
-            "-w",
-            "\n%{http_code}",
-            &url,
-        ])
+    let mut cmd = Command::new("curl");
+    cmd.args(["-sS", "-L", "--connect-timeout", "10", "--max-time", "20"]);
+    for (name, value) in headers {
+        cmd.arg("-H").arg(format!("{name}: {value}"));
+    }
+    cmd.arg("-H")
+        .arg(format!("User-Agent: {user_agent}"))
+        .args(["-w", "\n%{http_code}", url]);
+
+    let output = cmd
         .output()
         .map_err(|err| format!("Failed to invoke curl: {err}"))?;
 
@@ -443,11 +457,23 @@ fn fetch_latest_release() -> Result<Option<ReleaseInfo>, String> {
     let raw = String::from_utf8_lossy(&output.stdout);
     let (body, code_str) = raw
         .rsplit_once('\n')
-        .ok_or_else(|| "Unexpected response from GitHub API.".to_owned())?;
+        .ok_or_else(|| "Unexpected response from update server.".to_owned())?;
     let status_code: u16 = code_str
         .trim()
         .parse()
-        .map_err(|_| "Invalid HTTP status code from GitHub API.".to_owned())?;
+        .map_err(|_| "Invalid HTTP status code from update server.".to_owned())?;
+
+    Ok((status_code, body.to_owned()))
+}
+
+fn fetch_release_from_api(url: &str, server_label: &str) -> Result<Option<ReleaseInfo>, String> {
+    let (status_code, body) = curl_get_text(
+        url,
+        &[
+            ("Accept", "application/vnd.github+json, application/json"),
+            ("X-GitHub-Api-Version", "2022-11-28"),
+        ],
+    )?;
 
     if status_code == 404 {
         // Repository has no published releases yet.
@@ -457,10 +483,66 @@ fn fetch_latest_release() -> Result<Option<ReleaseInfo>, String> {
         return Err("GitHub API rate limit reached. Please try again later.".to_owned());
     }
     if !(200..300).contains(&status_code) {
-        return Err(format!("GitHub API returned HTTP {status_code}."));
+        return Err(format!("{server_label} returned HTTP {status_code}."));
     }
 
-    parse_github_release_json(body)
+    parse_release_response(&body)
+}
+
+fn fetch_latest_release() -> Result<Option<ReleaseInfo>, String> {
+    if let Some(custom_url) = custom_update_api_url() {
+        return fetch_release_from_api(&custom_url, "Update server");
+    }
+
+    let repo = update_repo();
+    let manifest_url = latest_manifest_url(&repo);
+    if let Ok((status_code, body)) = curl_get_text(&manifest_url, &[("Accept", "application/json")])
+        && (200..300).contains(&status_code)
+        && let Ok(Some(release)) = parse_latest_manifest_json(&body)
+    {
+        return Ok(Some(release));
+    }
+
+    let api_url = github_latest_release_url(&repo);
+    fetch_release_from_api(&api_url, "GitHub API")
+}
+
+fn strip_tag_prefix(tag: &str) -> String {
+    tag.strip_prefix('v')
+        .or_else(|| tag.strip_prefix('V'))
+        .unwrap_or(tag)
+        .to_owned()
+}
+
+fn parse_release_response(json_str: &str) -> Result<Option<ReleaseInfo>, String> {
+    if let Ok(Some(manifest)) = parse_latest_manifest_json(json_str) {
+        return Ok(Some(manifest));
+    }
+    parse_github_release_json(json_str)
+}
+
+fn parse_latest_manifest_json(json_str: &str) -> Result<Option<ReleaseInfo>, String> {
+    let manifest: LatestManifest =
+        serde_json::from_str(json_str).map_err(|err| format!("Failed to parse manifest JSON: {err}"))?;
+    let tag = manifest.tag.trim().to_owned();
+    if tag.is_empty() || manifest.assets.is_empty() {
+        return Ok(None);
+    }
+    let version = manifest
+        .version
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| strip_tag_prefix(&tag));
+    let asset = select_platform_asset(&manifest.assets, std::env::consts::OS, std::env::consts::ARCH);
+    let name = format!("Portus {tag}");
+    Ok(Some(ReleaseInfo {
+        tag_name: tag,
+        version,
+        name,
+        notes: String::new(),
+        html_url: manifest.release_url,
+        published_at: manifest.published_at,
+        asset,
+    }))
 }
 
 fn parse_github_release_json(json_str: &str) -> Result<Option<ReleaseInfo>, String> {
@@ -469,12 +551,7 @@ fn parse_github_release_json(json_str: &str) -> Result<Option<ReleaseInfo>, Stri
     if release.draft {
         return Ok(None);
     }
-    let version = release
-        .tag_name
-        .strip_prefix('v')
-        .or_else(|| release.tag_name.strip_prefix('V'))
-        .unwrap_or(&release.tag_name)
-        .to_owned();
+    let version = strip_tag_prefix(&release.tag_name);
     let asset = select_platform_asset(&release.assets, std::env::consts::OS, std::env::consts::ARCH);
     let name = release
         .name
@@ -933,6 +1010,47 @@ mod tests {
 
         let intel = select_platform_asset(&release.assets, "macos", "x86_64").unwrap();
         assert_eq!(intel.name, "Portus-v0.2.0-macos-x86_64.dmg");
+    }
+
+    #[test]
+    fn parses_latest_manifest_json_and_picks_platform_asset() {
+        let json = r###"{
+            "version": "0.2.4",
+            "tag": "v0.2.4",
+            "releaseUrl": "https://github.com/tyuan511/Portus/releases/tag/v0.2.4",
+            "publishedAt": "2026-12-03T11:40:00Z",
+            "assets": [
+                {
+                    "name": "Portus-v0.2.4-macos-arm64.dmg",
+                    "size": 4910884,
+                    "sha256": "00017c",
+                    "url": "https://github.com/tyuan511/Portus/releases/download/v0.2.4/Portus-v0.2.4-macos-arm64.dmg"
+                },
+                {
+                    "name": "Portus-v0.2.4-windows-x86_64.zip",
+                    "size": 6106708,
+                    "sha256": "840e27",
+                    "url": "https://github.com/tyuan511/Portus/releases/download/v0.2.4/Portus-v0.2.4-windows-x86_64.zip"
+                }
+            ]
+        }"###;
+        let parsed = parse_release_response(json).unwrap().unwrap();
+        assert_eq!(parsed.tag_name, "v0.2.4");
+        assert_eq!(parsed.version, "0.2.4");
+        assert_eq!(parsed.name, "Portus v0.2.4");
+        assert_eq!(
+            parsed.html_url,
+            "https://github.com/tyuan511/Portus/releases/tag/v0.2.4"
+        );
+
+        let manifest: LatestManifest = serde_json::from_str(json).unwrap();
+        let arm = select_platform_asset(&manifest.assets, "macos", "aarch64").unwrap();
+        assert_eq!(
+            arm.download_url,
+            "https://github.com/tyuan511/Portus/releases/download/v0.2.4/Portus-v0.2.4-macos-arm64.dmg"
+        );
+        let win = select_platform_asset(&manifest.assets, "windows", "x86_64").unwrap();
+        assert_eq!(win.name, "Portus-v0.2.4-windows-x86_64.zip");
     }
 
     #[test]
