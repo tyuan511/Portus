@@ -1,18 +1,25 @@
 "use client";
 
 import { useState } from "react";
-import { Check, Copy, Download, Info, Terminal } from "lucide-react";
+import { Check, Copy, Download, Globe, Info, Terminal } from "lucide-react";
 import {
   LatestReleaseData,
   RELEASES_URL,
   SOURCE_COMMANDS,
 } from "../data/portus";
+import {
+  DOWNLOAD_ROUTES,
+  DownloadRouteMode,
+  useDownloadRoute,
+} from "./DownloadRouteContext";
 import { useDetectedPlatform } from "./useDetectedPlatform";
 
 type SourceTab = "macos" | "linux" | "windows";
 
 export function DownloadSection({ release }: { release: LatestReleaseData }) {
   const detectedPlatform = useDetectedPlatform();
+  const { mode, setMode, activeRoute, detectedRoute, probing, resolveUrl } =
+    useDownloadRoute();
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [sourceTab, setSourceTab] = useState<SourceTab>("macos");
 
@@ -53,6 +60,44 @@ export function DownloadSection({ release }: { release: LatestReleaseData }) {
             </a>
             ，支持点击下方直接下载或核验 SHA-256 摘要。
           </p>
+
+          <div className="mt-6 inline-flex flex-wrap items-center justify-center gap-2 rounded-xl border border-slate-900/10 bg-white/90 p-1.5 shadow-2xs dark:border-white/12 dark:bg-[#111520] dark:shadow-none">
+            <span className="inline-flex items-center gap-1.5 px-2.5 text-xs text-slate-500 dark:text-white/55">
+              <Globe className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" />
+              <span>下载线路</span>
+            </span>
+            {(
+              [
+                {
+                  id: "auto" as DownloadRouteMode,
+                  label: probing
+                    ? "自动检测中..."
+                    : `自动 (${DOWNLOAD_ROUTES[detectedRoute].shortLabel})`,
+                },
+                { id: "direct" as DownloadRouteMode, label: "GitHub 直连" },
+                { id: "ghfast" as DownloadRouteMode, label: "ghfast.top 加速" },
+                { id: "ghproxy" as DownloadRouteMode, label: "gh-proxy 镜像" },
+              ]
+            ).map((option) => (
+              <button
+                key={option.id}
+                type="button"
+                onClick={() => setMode(option.id)}
+                className={`rounded-lg px-3 py-1 text-xs font-medium transition ${
+                  mode === option.id
+                    ? "bg-[#007aff] text-white shadow-2xs dark:bg-[#0a84ff]"
+                    : "text-slate-600 hover:bg-slate-900/[0.05] hover:text-slate-950 dark:text-white/65 dark:hover:bg-white/[0.06] dark:hover:text-white"
+                }`}
+              >
+                {option.label}
+              </button>
+            ))}
+          </div>
+          {activeRoute !== "direct" && (
+            <p className="mt-2 text-xs text-sky-700 dark:text-sky-300/85">
+              已切换至 {DOWNLOAD_ROUTES[activeRoute].label}，下载后可对照下方 SHA-256 校验包完整性
+            </p>
+          )}
         </div>
 
         <div className="mt-12 grid grid-cols-1 gap-5 md:grid-cols-2">
@@ -104,7 +149,7 @@ export function DownloadSection({ release }: { release: LatestReleaseData }) {
 
                 <div className="mt-6 space-y-3">
                   <a
-                    href={asset.url}
+                    href={resolveUrl(asset.url)}
                     className={`inline-flex w-full items-center justify-center gap-2 rounded-xl px-4 py-3 text-sm font-semibold transition ${
                       isRecommended
                         ? "bg-[#007aff] text-white hover:bg-[#0066d6] dark:bg-[#0a84ff] dark:hover:bg-[#2994ff]"

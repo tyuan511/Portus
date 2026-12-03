@@ -1,5 +1,6 @@
 use std::cmp::Ordering;
 use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{
@@ -9,9 +10,16 @@ use std::sync::{
 use std::time::Duration;
 
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 pub const DEFAULT_GITHUB_REPO: &str = "tyuan511/portus";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+const CHINA_GITHUB_MIRRORS: &[&str] = &["https://ghfast.top", "https://gh-proxy.com"];
+const DIRECT_CONNECT_TIMEOUT_SECS: u64 = 3;
+const DIRECT_MAX_TIME_SECS: u64 = 6;
+const MIRROR_CONNECT_TIMEOUT_SECS: u64 = 4;
+const MIRROR_MAX_TIME_SECS: u64 = 10;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Version {
@@ -106,6 +114,8 @@ pub struct ReleaseAsset {
     pub name: String,
     pub download_url: String,
     pub size: u64,
+    pub sha256: Option<String>,
+    pub mirror_urls: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -211,10 +221,12 @@ struct GithubRelease {
 #[derive(Debug, Deserialize)]
 struct GithubAsset {
     name: String,
-    #[serde(alias = "url")]
+    #[serde(alias = "url", alias = "downloadUrl")]
     browser_download_url: String,
     #[serde(default)]
     size: u64,
+    #[serde(default, alias = "digest")]
+    sha256: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -224,6 +236,23 @@ struct LatestManifest {
     version: Option<String>,
     tag: String,
     release_url: String,
+    #[serde(default)]
+    published_at: Option<String>,
+    #[serde(default)]
+    assets: Vec<GithubAsset>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UnghResponse {
+    release: Option<UnghRelease>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UnghRelease {
+    tag: String,
+    #[serde(default)]
+    name: Option<String>,
     #[serde(default)]
     published_at: Option<String>,
     #[serde(default)]
@@ -430,10 +459,78 @@ fn github_latest_release_url(repo: &str) -> String {
     format!("https://api.github.com/repos/{repo}/releases/latest")
 }
 
-fn curl_get_text(url: &str, headers: &[(&str, &str)]) -> Result<(u16, String), String> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MirrorPreference {
+    Auto,
+    DirectOnly,
+    Custom(String),
+}
+
+fn mirror_preference() -> MirrorPreference {
+    match std::env::var("PORTUS_UPDATE_MIRROR") {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+                MirrorPreference::Auto
+            } else if trimmed.eq_ignore_ascii_case("direct")
+                || trimmed.eq_ignore_ascii_case("off")
+                || trimmed.eq_ignore_ascii_case("none")
+            {
+                MirrorPreference::DirectOnly
+            } else {
+                MirrorPreference::Custom(trimmed.trim_end_matches('/').to_owned())
+            }
+        }
+        Err(_) => MirrorPreference::Auto,
+    }
+}
+
+fn mirror_prefixed_url(mirror_base: &str, target_url: &str) -> String {
+    let base = mirror_base.trim_end_matches('/');
+    if base.is_empty() || !target_url.starts_with("https://") {
+        return target_url.to_owned();
+    }
+    format!("{base}/{target_url}")
+}
+
+fn ungh_latest_release_url(repo: &str) -> String {
+    format!("https://ungh.cc/repos/{repo}/releases/latest")
+}
+
+fn normalize_sha256(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let hex_part = trimmed
+        .strip_prefix("sha256:")
+        .or_else(|| trimmed.strip_prefix("SHA256:"))
+        .unwrap_or(trimmed);
+    if hex_part.len() == 64 && hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(hex_part.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn curl_get_text(
+    url: &str,
+    headers: &[(&str, &str)],
+    connect_timeout_secs: u64,
+    max_time_secs: u64,
+) -> Result<(u16, String), String> {
     let user_agent = format!("Portus/{CURRENT_VERSION}");
+    let connect_arg = connect_timeout_secs.to_string();
+    let max_arg = max_time_secs.to_string();
     let mut cmd = Command::new("curl");
-    cmd.args(["-sS", "-L", "--connect-timeout", "10", "--max-time", "20"]);
+    cmd.args([
+        "-sS",
+        "-L",
+        "--connect-timeout",
+        &connect_arg,
+        "--max-time",
+        &max_arg,
+    ]);
     for (name, value) in headers {
         cmd.arg("-H").arg(format!("{name}: {value}"));
     }
@@ -466,13 +563,20 @@ fn curl_get_text(url: &str, headers: &[(&str, &str)]) -> Result<(u16, String), S
     Ok((status_code, body.to_owned()))
 }
 
-fn fetch_release_from_api(url: &str, server_label: &str) -> Result<Option<ReleaseInfo>, String> {
+fn fetch_release_from_api(
+    url: &str,
+    server_label: &str,
+    connect_timeout_secs: u64,
+    max_time_secs: u64,
+) -> Result<Option<ReleaseInfo>, String> {
     let (status_code, body) = curl_get_text(
         url,
         &[
             ("Accept", "application/vnd.github+json, application/json"),
             ("X-GitHub-Api-Version", "2022-11-28"),
         ],
+        connect_timeout_secs,
+        max_time_secs,
     )?;
 
     if status_code == 404 {
@@ -489,22 +593,189 @@ fn fetch_release_from_api(url: &str, server_label: &str) -> Result<Option<Releas
     parse_release_response(&body)
 }
 
+fn apply_mirror_routes(release: &mut ReleaseInfo, preferred_mirror: Option<&str>, allow_mirrors: bool) {
+    let Some(asset) = release.asset.as_mut() else {
+        return;
+    };
+    if !allow_mirrors {
+        asset.mirror_urls.clear();
+        return;
+    }
+
+    let mut ordered_mirrors = Vec::new();
+    if let Some(pref) = preferred_mirror {
+        ordered_mirrors.push(mirror_prefixed_url(pref, &asset.download_url));
+    }
+    for &mirror in CHINA_GITHUB_MIRRORS {
+        if preferred_mirror == Some(mirror) {
+            continue;
+        }
+        let candidate = mirror_prefixed_url(mirror, &asset.download_url);
+        if !ordered_mirrors.contains(&candidate) {
+            ordered_mirrors.push(candidate);
+        }
+    }
+
+    if preferred_mirror.is_some() && !ordered_mirrors.is_empty() {
+        // When GitHub connectivity is poor, try the working mirror first and keep direct as last fallback.
+        let direct = asset.download_url.clone();
+        asset.download_url = ordered_mirrors.remove(0);
+        ordered_mirrors.push(direct);
+    }
+
+    asset.mirror_urls = ordered_mirrors;
+}
+
+fn fetch_via_china_mirrors(repo: &str, manifest_url: &str) -> Result<Option<ReleaseInfo>, String> {
+    let mut saw_404 = false;
+    let mut working_mirror: Option<&str> = None;
+
+    for &mirror in CHINA_GITHUB_MIRRORS {
+        let proxied = mirror_prefixed_url(mirror, manifest_url);
+        if let Ok((status_code, body)) = curl_get_text(
+            &proxied,
+            &[("Accept", "application/json")],
+            MIRROR_CONNECT_TIMEOUT_SECS,
+            MIRROR_MAX_TIME_SECS,
+        ) {
+            if (200..300).contains(&status_code)
+                && let Ok(Some(mut release)) = parse_latest_manifest_json(&body)
+            {
+                apply_mirror_routes(&mut release, Some(mirror), true);
+                return Ok(Some(release));
+            }
+            if status_code == 404 {
+                saw_404 = true;
+                if working_mirror.is_none() {
+                    working_mirror = Some(mirror);
+                }
+            }
+        }
+    }
+
+    // Fallback metadata endpoints if latest.json isn't uploaded on the latest tag yet.
+    if let Ok((status_code, body)) = curl_get_text(
+        &ungh_latest_release_url(repo),
+        &[("Accept", "application/json")],
+        MIRROR_CONNECT_TIMEOUT_SECS,
+        MIRROR_MAX_TIME_SECS,
+    ) && (200..300).contains(&status_code)
+        && let Ok(Some(mut release)) = parse_ungh_release_json(repo, &body)
+    {
+        let mirror = working_mirror.unwrap_or(CHINA_GITHUB_MIRRORS[0]);
+        apply_mirror_routes(&mut release, Some(mirror), true);
+        return Ok(Some(release));
+    }
+
+    let api_url = github_latest_release_url(repo);
+    let proxied_api = mirror_prefixed_url("https://gh-proxy.com", &api_url);
+    if let Ok(Some(mut release)) = fetch_release_from_api(
+        &proxied_api,
+        "GitHub mirror API",
+        MIRROR_CONNECT_TIMEOUT_SECS,
+        MIRROR_MAX_TIME_SECS,
+    ) {
+        let mirror = working_mirror.unwrap_or(CHINA_GITHUB_MIRRORS[0]);
+        apply_mirror_routes(&mut release, Some(mirror), true);
+        return Ok(Some(release));
+    }
+
+    if saw_404 {
+        return Ok(None);
+    }
+    Err("Failed to reach GitHub or domestic update mirrors.".to_owned())
+}
+
 fn fetch_latest_release() -> Result<Option<ReleaseInfo>, String> {
     if let Some(custom_url) = custom_update_api_url() {
-        return fetch_release_from_api(&custom_url, "Update server");
+        return fetch_release_from_api(
+            &custom_url,
+            "Update server",
+            MIRROR_CONNECT_TIMEOUT_SECS,
+            MIRROR_MAX_TIME_SECS,
+        );
     }
 
     let repo = update_repo();
     let manifest_url = latest_manifest_url(&repo);
-    if let Ok((status_code, body)) = curl_get_text(&manifest_url, &[("Accept", "application/json")])
-        && (200..300).contains(&status_code)
-        && let Ok(Some(release)) = parse_latest_manifest_json(&body)
-    {
-        return Ok(Some(release));
+    let pref = mirror_preference();
+
+    if let MirrorPreference::Custom(ref custom_mirror) = pref {
+        let proxied_manifest = mirror_prefixed_url(custom_mirror, &manifest_url);
+        if let Ok((status_code, body)) = curl_get_text(
+            &proxied_manifest,
+            &[("Accept", "application/json")],
+            MIRROR_CONNECT_TIMEOUT_SECS,
+            MIRROR_MAX_TIME_SECS,
+        ) && (200..300).contains(&status_code)
+            && let Ok(Some(mut release)) = parse_latest_manifest_json(&body)
+        {
+            apply_mirror_routes(&mut release, Some(custom_mirror), true);
+            return Ok(Some(release));
+        }
+
+        let api_url = github_latest_release_url(&repo);
+        let proxied_api = mirror_prefixed_url(custom_mirror, &api_url);
+        let mut release = fetch_release_from_api(
+            &proxied_api,
+            "Update mirror",
+            MIRROR_CONNECT_TIMEOUT_SECS,
+            MIRROR_MAX_TIME_SECS,
+        )?;
+        if let Some(ref mut info) = release {
+            apply_mirror_routes(info, Some(custom_mirror), true);
+        }
+        return Ok(release);
     }
 
-    let api_url = github_latest_release_url(&repo);
-    fetch_release_from_api(&api_url, "GitHub API")
+    let allow_mirrors = pref == MirrorPreference::Auto;
+
+    // Step 1: Probe direct GitHub quickly via latest.json (zero API rate limit).
+    let mut direct_github_reachable = false;
+    match curl_get_text(
+        &manifest_url,
+        &[("Accept", "application/json")],
+        DIRECT_CONNECT_TIMEOUT_SECS,
+        DIRECT_MAX_TIME_SECS,
+    ) {
+        Ok((status_code, body)) if (200..300).contains(&status_code) => {
+            if let Ok(Some(mut release)) = parse_latest_manifest_json(&body) {
+                apply_mirror_routes(&mut release, None, allow_mirrors);
+                return Ok(Some(release));
+            }
+            direct_github_reachable = true;
+        }
+        Ok((404, _)) => {
+            // GitHub itself responded, just no latest.json on the current tag yet.
+            direct_github_reachable = true;
+        }
+        _ => {}
+    }
+
+    if direct_github_reachable {
+        let api_url = github_latest_release_url(&repo);
+        match fetch_release_from_api(
+            &api_url,
+            "GitHub API",
+            DIRECT_CONNECT_TIMEOUT_SECS + 1,
+            DIRECT_MAX_TIME_SECS + 2,
+        ) {
+            Ok(Some(mut release)) => {
+                apply_mirror_routes(&mut release, None, allow_mirrors);
+                return Ok(Some(release));
+            }
+            Ok(None) => return Ok(None),
+            Err(err) if !allow_mirrors => return Err(err),
+            Err(_) => {}
+        }
+    }
+
+    if !allow_mirrors {
+        return Err("Unable to reach GitHub while direct-only update mode is enabled.".to_owned());
+    }
+
+    // Step 2: Direct GitHub connectivity is poor or timed out; fall back to domestic mirrors.
+    fetch_via_china_mirrors(&repo, &manifest_url)
 }
 
 fn strip_tag_prefix(tag: &str) -> String {
@@ -519,6 +790,40 @@ fn parse_release_response(json_str: &str) -> Result<Option<ReleaseInfo>, String>
         return Ok(Some(manifest));
     }
     parse_github_release_json(json_str)
+}
+
+fn parse_ungh_release_json(repo: &str, json_str: &str) -> Result<Option<ReleaseInfo>, String> {
+    let parsed: UnghResponse =
+        serde_json::from_str(json_str).map_err(|err| format!("Failed to parse ungh JSON: {err}"))?;
+    let Some(mut release) = parsed.release else {
+        return Ok(None);
+    };
+    let tag = release.tag.trim().to_owned();
+    if tag.is_empty() {
+        return Ok(None);
+    }
+    for asset in &mut release.assets {
+        if asset.name.is_empty()
+            && let Some(file_name) = asset.browser_download_url.rsplit('/').next()
+        {
+            asset.name = file_name.to_owned();
+        }
+    }
+    let version = strip_tag_prefix(&tag);
+    let asset = select_platform_asset(&release.assets, std::env::consts::OS, std::env::consts::ARCH);
+    let name = release
+        .name
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("Portus {tag}"));
+    Ok(Some(ReleaseInfo {
+        html_url: format!("https://github.com/{repo}/releases/tag/{tag}"),
+        tag_name: tag,
+        version,
+        name,
+        notes: String::new(),
+        published_at: release.published_at,
+        asset,
+    }))
 }
 
 fn parse_latest_manifest_json(json_str: &str) -> Result<Option<ReleaseInfo>, String> {
@@ -593,6 +898,8 @@ fn select_platform_asset(assets: &[GithubAsset], os: &str, arch: &str) -> Option
             name: a.name.clone(),
             download_url: a.browser_download_url.clone(),
             size: a.size,
+            sha256: normalize_sha256(a.sha256.as_deref()),
+            mirror_urls: Vec::new(),
         });
     }
 
@@ -607,7 +914,130 @@ fn select_platform_asset(assets: &[GithubAsset], os: &str, arch: &str) -> Option
             name: a.name.clone(),
             download_url: a.browser_download_url.clone(),
             size: a.size,
+            sha256: normalize_sha256(a.sha256.as_deref()),
+            mirror_urls: Vec::new(),
         })
+}
+
+fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<(), String> {
+    let mut file = fs::File::open(path)
+        .map_err(|err| format!("Could not open downloaded file for checksum verification: {err}"))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|err| format!("Failed reading downloaded file for verification: {err}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let actual = hex::encode(hasher.finalize());
+    if actual.eq_ignore_ascii_case(expected_hex) {
+        Ok(())
+    } else {
+        Err(format!(
+            "Downloaded installer SHA-256 mismatch (expected {expected_hex}, got {actual})."
+        ))
+    }
+}
+
+fn build_download_candidates(asset: &ReleaseAsset) -> Vec<String> {
+    let mut candidates = Vec::with_capacity(1 + asset.mirror_urls.len());
+    candidates.push(asset.download_url.clone());
+    for url in &asset.mirror_urls {
+        if !candidates.contains(url) {
+            candidates.push(url.clone());
+        }
+    }
+    candidates
+}
+
+fn download_from_url(
+    url: &str,
+    dest_path: &Path,
+    manager: &UpdateManager,
+    release: &ReleaseInfo,
+    total_size: u64,
+    cancel_flag: &AtomicBool,
+) -> Result<bool, String> {
+    let _ = fs::remove_file(dest_path);
+    let user_agent = format!("Portus/{CURRENT_VERSION}");
+    let mut child = Command::new("curl")
+        .args([
+            "-sS",
+            "-L",
+            "--fail",
+            "--connect-timeout",
+            "8",
+            "--speed-limit",
+            "8192",
+            "--speed-time",
+            "10",
+            "-H",
+            &format!("User-Agent: {user_agent}"),
+            "-o",
+        ])
+        .arg(dest_path)
+        .arg(url)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("Failed to start download: {err}"))?;
+
+    let mut last_reported = 0u64;
+    let exit_status = loop {
+        if cancel_flag.load(AtomicOrdering::SeqCst) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_file(dest_path);
+            return Ok(false);
+        }
+        if let Ok(meta) = fs::metadata(dest_path) {
+            let len = meta.len();
+            if len != last_reported {
+                last_reported = len;
+                manager.set_status(UpdateStatus::Downloading {
+                    release: release.clone(),
+                    downloaded: len,
+                    total: total_size.max(len),
+                });
+            }
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => std::thread::sleep(Duration::from_millis(120)),
+            Err(err) => {
+                let _ = fs::remove_file(dest_path);
+                return Err(format!("Download interrupted: {err}"));
+            }
+        }
+    };
+
+    if !exit_status.success() {
+        let mut err_buf = String::new();
+        if let Some(mut stderr) = child.stderr.take() {
+            let _ = stderr.read_to_string(&mut err_buf);
+        }
+        let _ = fs::remove_file(dest_path);
+        let msg = err_buf.trim();
+        return Err(if msg.is_empty() {
+            "Failed to download update package.".to_owned()
+        } else {
+            format!("Download failed: {msg}")
+        });
+    }
+
+    if let Ok(meta) = fs::metadata(dest_path) {
+        manager.set_status(UpdateStatus::Downloading {
+            release: release.clone(),
+            downloaded: meta.len(),
+            total: total_size.max(meta.len()),
+        });
+    }
+
+    Ok(true)
 }
 
 fn download_and_stage_asset(
@@ -631,74 +1061,36 @@ fn download_and_stage_asset(
         .unwrap_or("Portus-update.dmg");
     let dmg_path = staging_root.join(safe_name);
 
-    let user_agent = format!("Portus/{CURRENT_VERSION}");
-    let mut child = Command::new("curl")
-        .args([
-            "-sS",
-            "-L",
-            "--fail",
-            "--connect-timeout",
-            "15",
-            "-H",
-            &format!("User-Agent: {user_agent}"),
-            "-o",
-        ])
-        .arg(&dmg_path)
-        .arg(&asset.download_url)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|err| format!("Failed to start download: {err}"))?;
+    let candidates = build_download_candidates(asset);
+    let mut last_err = "Failed to download update package.".to_owned();
+    let mut downloaded = false;
 
-    let mut last_reported = 0u64;
-    let exit_status = loop {
-        if cancel_flag.load(AtomicOrdering::SeqCst) {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = fs::remove_dir_all(&staging_root);
-            return Ok(StageOutcome::Cancelled);
-        }
-        if let Ok(meta) = fs::metadata(&dmg_path) {
-            let len = meta.len();
-            if len != last_reported {
-                last_reported = len;
-                manager.set_status(UpdateStatus::Downloading {
-                    release: release.clone(),
-                    downloaded: len,
-                    total: asset.size.max(len),
-                });
-            }
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => std::thread::sleep(Duration::from_millis(120)),
-            Err(err) => {
+    for url in candidates {
+        match download_from_url(&url, &dmg_path, manager, release, asset.size, cancel_flag) {
+            Ok(false) => {
                 let _ = fs::remove_dir_all(&staging_root);
-                return Err(format!("Download interrupted: {err}"));
+                return Ok(StageOutcome::Cancelled);
+            }
+            Ok(true) => {
+                if let Some(ref expected_sha) = asset.sha256
+                    && let Err(err) = verify_file_sha256(&dmg_path, expected_sha)
+                {
+                    let _ = fs::remove_file(&dmg_path);
+                    last_err = err;
+                    continue;
+                }
+                downloaded = true;
+                break;
+            }
+            Err(err) => {
+                last_err = err;
             }
         }
-    };
-
-    if !exit_status.success() {
-        let mut err_buf = String::new();
-        if let Some(mut stderr) = child.stderr.take() {
-            let _ = std::io::Read::read_to_string(&mut stderr, &mut err_buf);
-        }
-        let _ = fs::remove_dir_all(&staging_root);
-        let msg = err_buf.trim();
-        return Err(if msg.is_empty() {
-            "Failed to download update package.".to_owned()
-        } else {
-            format!("Download failed: {msg}")
-        });
     }
 
-    if let Ok(meta) = fs::metadata(&dmg_path) {
-        manager.set_status(UpdateStatus::Downloading {
-            release: release.clone(),
-            downloaded: meta.len(),
-            total: asset.size.max(meta.len()),
-        });
+    if !downloaded {
+        let _ = fs::remove_dir_all(&staging_root);
+        return Err(last_err);
     }
 
     #[cfg(target_os = "macos")]
@@ -1051,6 +1443,68 @@ mod tests {
         );
         let win = select_platform_asset(&manifest.assets, "windows", "x86_64").unwrap();
         assert_eq!(win.name, "Portus-v0.2.4-windows-x86_64.zip");
+    }
+
+    #[test]
+    fn builds_mirror_first_and_direct_first_download_candidates() {
+        let direct_url = "https://github.com/tyuan511/Portus/releases/download/v0.2.4/Portus-v0.2.4-macos-arm64.dmg";
+        let mut release = ReleaseInfo {
+            tag_name: "v0.2.4".into(),
+            version: "0.2.4".into(),
+            name: "Portus v0.2.4".into(),
+            notes: String::new(),
+            html_url: "https://github.com/tyuan511/Portus/releases/tag/v0.2.4".into(),
+            published_at: None,
+            asset: Some(ReleaseAsset {
+                name: "Portus-v0.2.4-macos-arm64.dmg".into(),
+                download_url: direct_url.into(),
+                size: 100,
+                sha256: None,
+                mirror_urls: Vec::new(),
+            }),
+        };
+
+        apply_mirror_routes(&mut release, Some("https://ghfast.top"), true);
+        let mirror_candidates = build_download_candidates(release.asset.as_ref().unwrap());
+        assert_eq!(
+            mirror_candidates,
+            vec![
+                format!("https://ghfast.top/{direct_url}"),
+                format!("https://gh-proxy.com/{direct_url}"),
+                direct_url.to_owned(),
+            ]
+        );
+
+        let mut direct_release = ReleaseInfo {
+            asset: Some(ReleaseAsset {
+                name: "Portus-v0.2.4-macos-arm64.dmg".into(),
+                download_url: direct_url.into(),
+                size: 100,
+                sha256: None,
+                mirror_urls: Vec::new(),
+            }),
+            ..release
+        };
+        apply_mirror_routes(&mut direct_release, None, true);
+        let direct_candidates = build_download_candidates(direct_release.asset.as_ref().unwrap());
+        assert_eq!(
+            direct_candidates,
+            vec![
+                direct_url.to_owned(),
+                format!("https://ghfast.top/{direct_url}"),
+                format!("https://gh-proxy.com/{direct_url}"),
+            ]
+        );
+    }
+
+    #[test]
+    fn verifies_downloaded_file_sha256() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("payload.bin");
+        fs::write(&file_path, b"portus-release-check").unwrap();
+        let expected = hex::encode(Sha256::digest(b"portus-release-check"));
+        assert!(verify_file_sha256(&file_path, &expected).is_ok());
+        assert!(verify_file_sha256(&file_path, &"0".repeat(64)).is_err());
     }
 
     #[test]

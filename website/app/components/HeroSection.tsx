@@ -4,6 +4,7 @@ import { useState } from "react";
 import Image from "next/image";
 import { Download, Terminal, Layers } from "lucide-react";
 import { LatestReleaseData } from "../data/portus";
+import { DOWNLOAD_ROUTES, useDownloadRoute } from "./DownloadRouteContext";
 import { useDetectedPlatform } from "./useDetectedPlatform";
 
 type ShowcaseView = "terminal" | "hosts";
@@ -11,9 +12,11 @@ type ShowcaseView = "terminal" | "hosts";
 export function HeroSection({ release }: { release: LatestReleaseData }) {
   const [activeView, setActiveView] = useState<ShowcaseView>("terminal");
   const detectedPlatform = useDetectedPlatform();
+  const { activeRoute, resolveUrl } = useDownloadRoute();
 
   const primaryAsset =
     release.assets.find((item) => item.id === detectedPlatform) ?? release.assets[0];
+  const primaryHref = resolveUrl(primaryAsset.url);
 
   return (
     <section id="top" className="relative overflow-hidden pt-16 pb-16 sm:pt-24 sm:pb-24">
@@ -45,7 +48,7 @@ export function HeroSection({ release }: { release: LatestReleaseData }) {
 
           <div className="mt-9 flex flex-col items-center justify-center gap-3 sm:flex-row">
             <a
-              href={primaryAsset.url}
+              href={primaryHref}
               className="inline-flex w-full items-center justify-center gap-2.5 rounded-xl bg-[#007aff] px-6 py-3.5 text-sm font-semibold text-white shadow-[0_12px_30px_rgba(0,122,255,0.28)] transition hover:-translate-y-0.5 hover:bg-[#0066d6] dark:bg-[#0a84ff] dark:shadow-[0_12px_32px_rgba(10,132,255,0.36)] dark:hover:bg-[#2994ff] sm:w-auto"
             >
               <Download className="h-4 w-4" />
@@ -71,7 +74,7 @@ export function HeroSection({ release }: { release: LatestReleaseData }) {
           </div>
 
           <p className="mt-4 text-xs text-slate-500 dark:text-white/45">
-            全部发行包由 GitHub Actions 在四平台自动编译与校验 ·{" "}
+            当前下载通道：{DOWNLOAD_ROUTES[activeRoute].shortLabel} ·{" "}
             <a
               href={release.releaseUrl}
               target="_blank"
