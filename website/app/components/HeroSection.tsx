@@ -4,7 +4,7 @@ import { useState } from "react";
 import Image from "next/image";
 import { Download, Terminal, Layers } from "lucide-react";
 import { LatestReleaseData } from "../data/portus";
-import { DOWNLOAD_ROUTES, useDownloadRoute } from "./DownloadRouteContext";
+import { useDownloadRoute } from "./DownloadRouteContext";
 import { useDetectedPlatform } from "./useDetectedPlatform";
 
 type ShowcaseView = "terminal" | "hosts";
@@ -12,7 +12,7 @@ type ShowcaseView = "terminal" | "hosts";
 export function HeroSection({ release }: { release: LatestReleaseData }) {
   const [activeView, setActiveView] = useState<ShowcaseView>("terminal");
   const detectedPlatform = useDetectedPlatform();
-  const { activeRoute, resolveUrl } = useDownloadRoute();
+  const { resolveUrl } = useDownloadRoute();
 
   const primaryAsset =
     release.assets.find((item) => item.id === detectedPlatform) ?? release.assets[0];
@@ -74,7 +74,7 @@ export function HeroSection({ release }: { release: LatestReleaseData }) {
           </div>
 
           <p className="mt-4 text-xs text-slate-500 dark:text-white/45">
-            当前下载通道：{DOWNLOAD_ROUTES[activeRoute].shortLabel} ·{" "}
+            全部发行包由 GitHub Actions 在四平台自动编译与校验 ·{" "}
             <a
               href={release.releaseUrl}
               target="_blank"

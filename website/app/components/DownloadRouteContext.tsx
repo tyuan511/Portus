@@ -8,104 +8,74 @@ import {
   type ReactNode,
 } from "react";
 
-export type DownloadRouteId = "direct" | "ghfast" | "ghproxy";
-export type DownloadRouteMode = "auto" | DownloadRouteId;
-
-export interface DownloadRouteOption {
-  id: DownloadRouteId;
-  label: string;
-  shortLabel: string;
-  prefix: string;
-}
-
-export const DOWNLOAD_ROUTES: Record<DownloadRouteId, DownloadRouteOption> = {
-  direct: {
-    id: "direct",
-    label: "GitHub 官方直连",
-    shortLabel: "GitHub 直连",
-    prefix: "",
-  },
-  ghfast: {
-    id: "ghfast",
-    label: "ghfast.top 国内加速",
-    shortLabel: "ghfast.top 加速",
-    prefix: "https://ghfast.top/",
-  },
-  ghproxy: {
-    id: "ghproxy",
-    label: "gh-proxy.com 镜像",
-    shortLabel: "gh-proxy 镜像",
-    prefix: "https://gh-proxy.com/",
-  },
-};
+const CHINA_MIRROR_PREFIXES = [
+  "https://ghfast.top/",
+  "https://gh-proxy.com/",
+] as const;
 
 interface DownloadRouteContextValue {
-  mode: DownloadRouteMode;
-  setMode: (mode: DownloadRouteMode) => void;
-  activeRoute: DownloadRouteId;
-  detectedRoute: DownloadRouteId;
-  probing: boolean;
   resolveUrl: (githubUrl: string) => string;
 }
 
-const DownloadRouteContext = createContext<DownloadRouteContextValue | null>(null);
+const DownloadRouteContext = createContext<DownloadRouteContextValue | null>(
+  null
+);
+
+async function probeUrl(url: string, timeoutMs: number): Promise<void> {
+  await fetch(url, {
+    mode: "no-cors",
+    cache: "no-store",
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+}
 
 export function DownloadRouteProvider({ children }: { children: ReactNode }) {
-  const [mode, setMode] = useState<DownloadRouteMode>("auto");
-  const [detectedRoute, setDetectedRoute] = useState<DownloadRouteId>("direct");
-  const [probing, setProbing] = useState<boolean>(true);
+  const [mirrorPrefix, setMirrorPrefix] = useState<string>("");
 
   useEffect(() => {
     let active = true;
 
-    async function probeGitHub() {
+    async function selectOptimalRoute() {
       try {
-        await fetch("https://github.com/favicon.ico", {
-          mode: "no-cors",
-          cache: "no-store",
-          signal: AbortSignal.timeout(2500),
-        });
+        await probeUrl("https://github.com/favicon.ico", 1500);
+        if (active) setMirrorPrefix("");
+        return;
+      } catch {
+        // GitHub direct is unreachable or slow; race domestic mirrors
+      }
+
+      try {
+        const fastestMirror = await Promise.any(
+          CHINA_MIRROR_PREFIXES.map(async (prefix) => {
+            await probeUrl(`${prefix}https://github.com/favicon.ico`, 2500);
+            return prefix;
+          })
+        );
         if (active) {
-          setDetectedRoute("direct");
+          setMirrorPrefix(fastestMirror);
         }
       } catch {
         if (active) {
-          setDetectedRoute("ghfast");
-        }
-      } finally {
-        if (active) {
-          setProbing(false);
+          setMirrorPrefix(CHINA_MIRROR_PREFIXES[0]);
         }
       }
     }
 
-    probeGitHub();
+    selectOptimalRoute();
     return () => {
       active = false;
     };
   }, []);
 
-  const activeRoute: DownloadRouteId = mode === "auto" ? detectedRoute : mode;
-  const prefix = DOWNLOAD_ROUTES[activeRoute].prefix;
-
   function resolveUrl(githubUrl: string): string {
-    if (!prefix || !githubUrl.startsWith("https://")) {
+    if (!mirrorPrefix || !githubUrl.startsWith("https://")) {
       return githubUrl;
     }
-    return `${prefix}${githubUrl}`;
+    return `${mirrorPrefix}${githubUrl}`;
   }
 
   return (
-    <DownloadRouteContext.Provider
-      value={{
-        mode,
-        setMode,
-        activeRoute,
-        detectedRoute,
-        probing,
-        resolveUrl,
-      }}
-    >
+    <DownloadRouteContext.Provider value={{ resolveUrl }}>
       {children}
     </DownloadRouteContext.Provider>
   );
@@ -113,15 +83,9 @@ export function DownloadRouteProvider({ children }: { children: ReactNode }) {
 
 export function useDownloadRoute() {
   const ctx = useContext(DownloadRouteContext);
-  if (!ctx) {
-    return {
-      mode: "auto" as DownloadRouteMode,
-      setMode: () => {},
-      activeRoute: "direct" as DownloadRouteId,
-      detectedRoute: "direct" as DownloadRouteId,
-      probing: false,
+  return (
+    ctx ?? {
       resolveUrl: (url: string) => url,
-    };
-  }
-  return ctx;
+    }
+  );
 }
