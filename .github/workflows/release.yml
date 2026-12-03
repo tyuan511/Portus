@@ -360,6 +360,50 @@ jobs:
           merge-multiple: true
           path: dist
 
+      - name: Generate latest.json manifest
+        run: |
+          python3 - <<'PY'
+          import datetime
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          dist = Path("dist")
+          repo = os.environ["GH_REPO"]
+          tag = os.environ["GITHUB_REF_NAME"]
+          version = tag.lstrip("vV")
+
+          files = sorted(
+              p for p in dist.iterdir()
+              if p.is_file() and p.name != "latest.json"
+          )
+          if not files:
+              raise SystemExit("No release assets found in dist/")
+
+          assets = []
+          for p in files:
+              h = hashlib.sha256()
+              with p.open("rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      h.update(chunk)
+              assets.append({
+                  "name": p.name,
+                  "size": p.stat().st_size,
+                  "sha256": h.hexdigest(),
+                  "url": f"https://github.com/{repo}/releases/download/{tag}/{p.name}",
+              })
+
+          manifest = {
+              "version": version,
+              "tag": tag,
+              "releaseUrl": f"https://github.com/{repo}/releases/tag/{tag}",
+              "publishedAt": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "assets": assets,
+          }
+          (dist / "latest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          PY
+
       - name: Publish GitHub Release
         run: |
           shopt -s nullglob
