@@ -717,7 +717,7 @@ impl Default for WebDavSyncConfig {
             endpoint: String::new(),
             username: String::new(),
             password: String::new(),
-            remote_path: "portus-config.json".to_owned(),
+            remote_path: "Portus/portus-config.json".to_owned(),
         }
     }
 }

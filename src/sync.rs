@@ -477,7 +477,37 @@ pub fn apply_remote_settings(
 
 struct HttpResponse {
     status: u16,
+    headers: Vec<(String, String)>,
     body: Vec<u8>,
+}
+
+impl HttpResponse {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+fn parse_http_headers(raw: &[u8]) -> Vec<(String, String)> {
+    let text = String::from_utf8_lossy(raw);
+    let mut current = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed.starts_with("HTTP/") {
+            current.clear();
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let key = k.trim();
+            if !key.is_empty() {
+                current.push((key.to_owned(), v.trim().to_owned()));
+            }
+        }
+    }
+    current
 }
 
 fn curl_escape(value: &str) -> String {
@@ -505,6 +535,8 @@ fn send_http(
         .map_err(|e| format!("Failed to create temp curl config: {e}"))?;
     let out_file = tempfile::NamedTempFile::new()
         .map_err(|e| format!("Failed to create temp response file: {e}"))?;
+    let hdr_file = tempfile::NamedTempFile::new()
+        .map_err(|e| format!("Failed to create temp response header file: {e}"))?;
 
     let body_file = if let Some(data) = body {
         let mut f = tempfile::NamedTempFile::new()
@@ -533,6 +565,8 @@ fn send_http(
         curl_escape(&format!("User-Agent: Portus/{CURRENT_VERSION}"))
     )
     .map_err(|e| e.to_string())?;
+    // Disable `Expect: 100-continue` which some WebDAV servers/proxies reject or mishandle.
+    writeln!(cfg, "header = \"Expect:\"").map_err(|e| e.to_string())?;
     for (k, v) in headers {
         writeln!(cfg, "header = {}", curl_escape(&format!("{k}: {v}")))
             .map_err(|e| e.to_string())?;
@@ -542,6 +576,12 @@ fn send_http(
         writeln!(cfg, "data-binary = {}", curl_escape(&format!("@{path_str}")))
             .map_err(|e| e.to_string())?;
     }
+    writeln!(
+        cfg,
+        "dump-header = {}",
+        curl_escape(&hdr_file.path().to_string_lossy())
+    )
+    .map_err(|e| e.to_string())?;
     writeln!(
         cfg,
         "output = {}",
@@ -570,12 +610,41 @@ fn send_http(
     let status: u16 = code_str
         .parse()
         .map_err(|_| format!("Invalid HTTP status code: {code_str}"))?;
+    let resp_headers = parse_http_headers(&fs::read(hdr_file.path()).unwrap_or_default());
     let resp_body = fs::read(out_file.path()).unwrap_or_default();
 
     Ok(HttpResponse {
         status,
+        headers: resp_headers,
         body: resp_body,
     })
+}
+
+fn send_webdav_http(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: Option<&[u8]>,
+) -> Result<HttpResponse, String> {
+    let mut current_url = url.to_owned();
+    for _ in 0..5 {
+        let resp = send_http(method, &current_url, headers, body)?;
+        if matches!(resp.status, 301 | 302 | 307 | 308)
+            && let Some(location) = resp.header("location")
+            && let Ok(base) = Url::parse(&current_url)
+            && let Ok(next) = base.join(location)
+        {
+            let same_host = next.host_str() == base.host_str()
+                && next.port_or_known_default() == base.port_or_known_default();
+            let safe_scheme = !(base.scheme() == "https" && next.scheme() == "http");
+            if same_host && safe_scheme && next.as_str() != current_url {
+                current_url = next.to_string();
+                continue;
+            }
+        }
+        return Ok(resp);
+    }
+    send_http(method, &current_url, headers, body)
 }
 
 // ---------------------------------------------------------------------------
@@ -825,33 +894,57 @@ fn webdav_auth_headers(cfg: &WebDavSyncConfig) -> Vec<(String, String)> {
     vec![("Authorization".to_owned(), format!("Basic {token}"))]
 }
 
-fn webdav_join_url(endpoint: &str, relative_path: &str) -> Result<String, String> {
-    let parsed = normalize_url(endpoint)?;
-    let base = parsed.as_str().trim_end_matches('/');
-    let rel = relative_path.trim().trim_start_matches('/');
-    if rel.is_empty() {
-        return Ok(format!("{base}/portus-config.json"));
-    }
-    let encoded_segments: Vec<String> = rel
+fn webdav_base_url(endpoint: &str) -> Result<Url, String> {
+    let mut parsed = normalize_url(endpoint)?;
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    Ok(parsed)
+}
+
+fn webdav_normalized_segments(relative_path: &str) -> Vec<String> {
+    let normalized = relative_path.trim().replace('\\', "/");
+    let ends_with_slash = normalized.ends_with('/');
+    let mut segments: Vec<String> = normalized
+        .trim_start_matches('/')
         .split('/')
         .filter(|s| !s.is_empty())
-        .map(|seg| aws_uri_encode(seg, true))
+        .map(str::to_owned)
         .collect();
-    if encoded_segments.is_empty() {
-        return Ok(format!("{base}/portus-config.json"));
+    if segments.is_empty() {
+        return vec!["Portus".to_owned(), "portus-config.json".to_owned()];
     }
+    if ends_with_slash {
+        segments.push("portus-config.json".to_owned());
+    }
+    segments
+}
+
+fn is_jianguoyun_root_write(base_url: &Url, relative_path: &str) -> bool {
+    let is_jgy = base_url
+        .host_str()
+        .is_some_and(|h| h.eq_ignore_ascii_case("dav.jianguoyun.com"));
+    if !is_jgy {
+        return false;
+    }
+    let base_path = base_url.path().trim_matches('/');
+    let rel_segments = webdav_normalized_segments(relative_path);
+    (base_path.is_empty() || base_path.eq_ignore_ascii_case("dav")) && rel_segments.len() <= 1
+}
+
+fn webdav_join_url(endpoint: &str, relative_path: &str) -> Result<String, String> {
+    let parsed = webdav_base_url(endpoint)?;
+    let base = parsed.as_str().trim_end_matches('/');
+    let encoded_segments: Vec<String> = webdav_normalized_segments(relative_path)
+        .into_iter()
+        .map(|seg| aws_uri_encode(&seg, true))
+        .collect();
     Ok(format!("{base}/{}", encoded_segments.join("/")))
 }
 
 fn webdav_parent_dirs(endpoint: &str, relative_path: &str) -> Result<Vec<String>, String> {
-    let parsed = normalize_url(endpoint)?;
+    let parsed = webdav_base_url(endpoint)?;
     let base = parsed.as_str().trim_end_matches('/');
-    let segments: Vec<&str> = relative_path
-        .trim()
-        .trim_start_matches('/')
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .collect();
+    let segments = webdav_normalized_segments(relative_path);
     if segments.len() <= 1 {
         return Ok(Vec::new());
     }
@@ -865,57 +958,278 @@ fn webdav_parent_dirs(endpoint: &str, relative_path: &str) -> Result<Vec<String>
     Ok(dirs)
 }
 
-fn webdav_test(cfg: &WebDavSyncConfig) -> Result<String, String> {
-    let base_url = normalize_url(&cfg.endpoint)?;
-    let mut headers = webdav_auth_headers(cfg);
-    headers.push(("Depth".to_owned(), "0".to_owned()));
-
-    let resp = send_http("PROPFIND", base_url.as_str(), &headers, None)?;
-    if matches!(resp.status, 200 | 204 | 207) {
-        return Ok("Connected to WebDAV server.".to_owned());
+fn webdav_endpoint_ancestors(endpoint: &str) -> Result<Vec<String>, String> {
+    let parsed = webdav_base_url(endpoint)?;
+    let origin = parsed.origin().ascii_serialization();
+    if origin == "null" {
+        return Ok(Vec::new());
     }
-    if resp.status == 405 {
-        let auth = webdav_auth_headers(cfg);
-        let opt = send_http("OPTIONS", base_url.as_str(), &auth, None)?;
-        if (200..300).contains(&opt.status) {
-            return Ok("Connected to WebDAV server.".to_owned());
+    let segments: Vec<&str> = parsed
+        .path()
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut dirs = Vec::new();
+    let mut acc = origin;
+    for seg in segments {
+        acc.push('/');
+        acc.push_str(seg);
+        dirs.push(acc.clone());
+    }
+    Ok(dirs)
+}
+
+fn has_webdav_headers(resp: &HttpResponse) -> bool {
+    if resp.header("dav").is_some() {
+        return true;
+    }
+    for name in ["allow", "public"] {
+        if let Some(val) = resp.header(name) {
+            let upper = val.to_ascii_uppercase();
+            if upper.contains("PROPFIND") || upper.contains("MKCOL") {
+                return true;
+            }
         }
     }
-    if matches!(resp.status, 401 | 403) {
+    false
+}
+
+fn is_xml_content_type(resp: &HttpResponse) -> bool {
+    resp.header("content-type")
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("xml"))
+}
+
+fn sanitize_url_for_error(raw: &str) -> String {
+    match Url::parse(raw) {
+        Ok(mut u) => {
+            let _ = u.set_username("");
+            let _ = u.set_password(None);
+            u.to_string()
+        }
+        Err(_) => raw.to_owned(),
+    }
+}
+
+fn extract_webdav_error(body: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(body);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    for tag in ["message", "responsedescription", "error", "title"] {
+        let lower = trimmed.to_ascii_lowercase();
+        let mut search_from = 0;
+        while let Some(open_rel) = lower[search_from..].find('<') {
+            let open_pos = search_from + open_rel;
+            let Some(close_angle_rel) = lower[open_pos..].find('>') else {
+                break;
+            };
+            let close_angle = open_pos + close_angle_rel;
+            let tag_header = &lower[open_pos + 1..close_angle];
+            let tag_name = tag_header.split_whitespace().next().unwrap_or("");
+            let local_name = tag_name.rsplit(':').next().unwrap_or(tag_name);
+            if local_name == tag && !tag_header.ends_with('/') {
+                let content_start = close_angle + 1;
+                if let Some(end_rel) = lower[content_start..].find("</") {
+                    let candidate = trimmed[content_start..content_start + end_rel].trim();
+                    if !candidate.is_empty() {
+                        return Some(candidate.chars().take(180).collect());
+                    }
+                }
+            }
+            search_from = close_angle + 1;
+        }
+    }
+    if let Ok(json) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        for key in ["message", "error", "detail"] {
+            if let Some(s) = json.get(key).and_then(|v| v.as_str()) {
+                let s = s.trim();
+                if !s.is_empty() {
+                    return Some(s.chars().take(180).collect());
+                }
+            }
+        }
+    }
+    if !trimmed.starts_with('<') {
+        let one_line: String = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !one_line.is_empty() {
+            return Some(one_line.chars().take(180).collect());
+        }
+    }
+    None
+}
+
+fn webdav_ensure_dir(dir_url: &str, auth: &[(String, String)]) -> Result<u16, String> {
+    let mut headers = auth.to_vec();
+    headers.push(("Content-Length".to_owned(), "0".to_owned()));
+
+    // Prefer trailing slash for WebDAV collections (required by servers like Nginx ngx_http_dav_module).
+    let with_slash = format!("{}/", dir_url.trim_end_matches('/'));
+    let resp = send_webdav_http("MKCOL", &with_slash, &headers, None)?;
+    if matches!(resp.status, 200 | 201 | 204 | 405) {
+        return Ok(resp.status);
+    }
+
+    // Fallback without trailing slash for servers that reject trailing slashes on MKCOL.
+    let without_slash = dir_url.trim_end_matches('/');
+    let fallback = send_webdav_http("MKCOL", without_slash, &headers, None)?;
+    if matches!(fallback.status, 200 | 201 | 204 | 405) {
+        return Ok(fallback.status);
+    }
+    Ok(resp.status)
+}
+
+fn webdav_test(cfg: &WebDavSyncConfig) -> Result<String, String> {
+    let base_url = webdav_base_url(&cfg.endpoint)?;
+    let auth = webdav_auth_headers(cfg);
+    let mut propfind_headers = auth.clone();
+    propfind_headers.push(("Depth".to_owned(), "0".to_owned()));
+    propfind_headers.push(("Content-Length".to_owned(), "0".to_owned()));
+
+    let resp = send_webdav_http("PROPFIND", base_url.as_str(), &propfind_headers, None)?;
+    let confirmed_webdav = match resp.status {
+        207 => true,
+        200 | 204 => {
+            if has_webdav_headers(&resp) || is_xml_content_type(&resp) {
+                true
+            } else {
+                let opt = send_webdav_http("OPTIONS", base_url.as_str(), &auth, None)?;
+                (200..300).contains(&opt.status) && has_webdav_headers(&opt)
+            }
+        }
+        405 => {
+            let opt = send_webdav_http("OPTIONS", base_url.as_str(), &auth, None)?;
+            if (200..300).contains(&opt.status) {
+                if has_webdav_headers(&opt) {
+                    true
+                } else {
+                    return Err(
+                        "Endpoint responded to OPTIONS, but does not appear to be a WebDAV URL (missing DAV header). Check the WebDAV path (e.g. /dav or /remote.php/dav/files/<user>/)."
+                            .to_owned(),
+                    );
+                }
+            } else {
+                false
+            }
+        }
+        401 | 403 => {
+            return Err(format!(
+                "WebDAV authentication failed (HTTP {}). Check username and password.",
+                resp.status
+            ));
+        }
+        404 => {
+            return Err(format!(
+                "WebDAV path not found (HTTP 404) at {}. Check the server URL and make sure the folder exists.",
+                sanitize_url_for_error(base_url.as_str())
+            ));
+        }
+        _ => {
+            return Err(match extract_webdav_error(&resp.body) {
+                Some(detail) => format!("WebDAV returned HTTP {}: {detail}", resp.status),
+                None => format!("WebDAV returned HTTP {}.", resp.status),
+            });
+        }
+    };
+
+    if !confirmed_webdav {
         return Err(format!(
-            "WebDAV authentication failed (HTTP {}). Check username and password.",
+            "Endpoint responded with HTTP {}, but does not appear to be a WebDAV URL (missing DAV header). Check the WebDAV path (e.g. /dav or /remote.php/dav/files/<user>/).",
             resp.status
         ));
     }
-    Err(format!("WebDAV returned HTTP {}.", resp.status))
+
+    if is_jianguoyun_root_write(&base_url, &cfg.remote_path) {
+        return Err(
+            "Connected to Jianguoyun, but Jianguoyun does not allow uploading files directly under /dav/. Set Remote File Path to a subfolder such as Portus/portus-config.json."
+                .to_owned(),
+        );
+    }
+
+    let target_url = webdav_join_url(&cfg.endpoint, &cfg.remote_path)?;
+    if let Ok(head) = send_webdav_http("HEAD", &target_url, &auth, None) {
+        return match head.status {
+            200..=299 => Ok("Connected to WebDAV server. Remote config exists.".to_owned()),
+            404 => Ok("Connected to WebDAV server. Ready for first upload.".to_owned()),
+            401 | 403 => Err(format!(
+                "Connected to WebDAV server, but access to {} was denied (HTTP {}).",
+                sanitize_url_for_error(&target_url),
+                head.status
+            )),
+            _ => Ok("Connected to WebDAV server.".to_owned()),
+        };
+    }
+
+    Ok("Connected to WebDAV server.".to_owned())
 }
 
 fn webdav_put(cfg: &WebDavSyncConfig, data: &[u8]) -> Result<(), String> {
     let auth = webdav_auth_headers(cfg);
     for dir_url in webdav_parent_dirs(&cfg.endpoint, &cfg.remote_path)? {
-        let _ = send_http("MKCOL", &dir_url, &auth, None);
+        let _ = webdav_ensure_dir(&dir_url, &auth);
     }
 
     let url = webdav_join_url(&cfg.endpoint, &cfg.remote_path)?;
-    let mut headers = auth;
+    let mut headers = auth.clone();
     headers.push(("Content-Type".to_owned(), "application/json".to_owned()));
-    let resp = send_http("PUT", &url, &headers, Some(data))?;
+    let mut resp = send_webdav_http("PUT", &url, &headers, Some(data))?;
+
+    // If upload fails with 404/409, the endpoint's own subpath or an intermediate parent
+    // collection may not exist yet; attempt to create missing collections and retry once.
+    if matches!(resp.status, 404 | 409) {
+        let mut created_any = false;
+        for dir_url in webdav_endpoint_ancestors(&cfg.endpoint)? {
+            if matches!(webdav_ensure_dir(&dir_url, &auth), Ok(200 | 201 | 204)) {
+                created_any = true;
+            }
+        }
+        for dir_url in webdav_parent_dirs(&cfg.endpoint, &cfg.remote_path)? {
+            if matches!(webdav_ensure_dir(&dir_url, &auth), Ok(200 | 201 | 204)) {
+                created_any = true;
+            }
+        }
+        if created_any {
+            resp = send_webdav_http("PUT", &url, &headers, Some(data))?;
+        }
+    }
+
     if matches!(resp.status, 200 | 201 | 204) {
         Ok(())
     } else if matches!(resp.status, 401 | 403) {
-        Err(format!(
-            "WebDAV authentication failed (HTTP {}).",
-            resp.status
-        ))
+        Err(match extract_webdav_error(&resp.body) {
+            Some(detail) => format!(
+                "WebDAV authentication/permission failed (HTTP {}): {detail}",
+                resp.status
+            ),
+            None => format!("WebDAV authentication/permission failed (HTTP {}).", resp.status),
+        })
+    } else if resp.status == 404 {
+        let safe_url = sanitize_url_for_error(&url);
+        let hint = if webdav_base_url(&cfg.endpoint)
+            .is_ok_and(|base| is_jianguoyun_root_write(&base, &cfg.remote_path))
+        {
+            "Jianguoyun does not allow uploading files directly under /dav/. Set Remote File Path to a subfolder such as Portus/portus-config.json."
+        } else {
+            "Check that the WebDAV URL path and a writable subfolder exist (e.g. Portus/portus-config.json)."
+        };
+        Err(match extract_webdav_error(&resp.body) {
+            Some(detail) => format!(
+                "WebDAV upload failed with HTTP 404 at {safe_url} ({detail}). {hint}"
+            ),
+            None => format!("WebDAV upload failed with HTTP 404 at {safe_url}. {hint}"),
+        })
     } else {
-        Err(format!("WebDAV upload failed with HTTP {}.", resp.status))
+        Err(match extract_webdav_error(&resp.body) {
+            Some(detail) => format!("WebDAV upload failed with HTTP {}: {detail}", resp.status),
+            None => format!("WebDAV upload failed with HTTP {}.", resp.status),
+        })
     }
 }
 
 fn webdav_get(cfg: &WebDavSyncConfig) -> Result<Option<Vec<u8>>, String> {
     let url = webdav_join_url(&cfg.endpoint, &cfg.remote_path)?;
     let headers = webdav_auth_headers(cfg);
-    let resp = send_http("GET", &url, &headers, None)?;
+    let resp = send_webdav_http("GET", &url, &headers, None)?;
     if resp.status == 404 {
         return Ok(None);
     }
@@ -927,7 +1241,10 @@ fn webdav_get(cfg: &WebDavSyncConfig) -> Result<Option<Vec<u8>>, String> {
             resp.status
         ))
     } else {
-        Err(format!("WebDAV download failed with HTTP {}.", resp.status))
+        Err(match extract_webdav_error(&resp.body) {
+            Some(detail) => format!("WebDAV download failed with HTTP {}: {detail}", resp.status),
+            None => format!("WebDAV download failed with HTTP {}.", resp.status),
+        })
     }
 }
 
@@ -1295,6 +1612,17 @@ mod tests {
         let url = webdav_join_url("https://dav.example.com/dav/", "/portus/sub/config.json").unwrap();
         assert_eq!(url, "https://dav.example.com/dav/portus/sub/config.json");
 
+        let with_query =
+            webdav_join_url("https://dav.example.com/dav?foo=1#bar", "portus-config.json").unwrap();
+        assert_eq!(with_query, "https://dav.example.com/dav/portus-config.json");
+
+        let dir_only = webdav_join_url("https://dav.example.com/dav", "Portus/").unwrap();
+        assert_eq!(dir_only, "https://dav.example.com/dav/Portus/portus-config.json");
+
+        let win_sep =
+            webdav_join_url("https://dav.example.com/dav", r"Portus\sub\config.json").unwrap();
+        assert_eq!(win_sep, "https://dav.example.com/dav/Portus/sub/config.json");
+
         let parents =
             webdav_parent_dirs("https://dav.example.com/dav", "portus/sub/config.json").unwrap();
         assert_eq!(
@@ -1304,6 +1632,224 @@ mod tests {
                 "https://dav.example.com/dav/portus/sub"
             ]
         );
+
+        let empty_default = webdav_join_url("https://dav.jianguoyun.com/dav/", "").unwrap();
+        assert_eq!(
+            empty_default,
+            "https://dav.jianguoyun.com/dav/Portus/portus-config.json"
+        );
+
+        let jgy_root = webdav_base_url("https://dav.jianguoyun.com/dav/").unwrap();
+        assert!(is_jianguoyun_root_write(&jgy_root, "portus-config.json"));
+        assert!(!is_jianguoyun_root_write(
+            &jgy_root,
+            "Portus/portus-config.json"
+        ));
+        let jgy_sub = webdav_base_url("https://dav.jianguoyun.com/dav/Portus").unwrap();
+        assert!(!is_jianguoyun_root_write(&jgy_sub, "portus-config.json"));
+
+        let dir_only_parents =
+            webdav_parent_dirs("https://dav.example.com/dav", "Portus/").unwrap();
+        assert_eq!(dir_only_parents, vec!["https://dav.example.com/dav/Portus"]);
+    }
+
+    #[test]
+    fn webdav_error_and_header_parsers_work() {
+        let raw_hdr = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 207 Multi-Status\r\nDAV: 1, 2\r\nContent-Type: application/xml\r\n\r\n";
+        let headers = parse_http_headers(raw_hdr);
+        let resp = HttpResponse {
+            status: 207,
+            headers,
+            body: Vec::new(),
+        };
+        assert_eq!(resp.header("dav"), Some("1, 2"));
+        assert!(has_webdav_headers(&resp));
+        assert!(is_xml_content_type(&resp));
+
+        let sabre_xml = br#"<?xml version="1.0" encoding="utf-8"?>
+<d:error xmlns:d="DAV:" xmlns:s="http://sabredav.org/ns">
+  <s:exception>Sabre\DAV\Exception\NotFound</s:exception>
+  <s:message>Parent node does not exist</s:message>
+</d:error>"#;
+        assert_eq!(
+            extract_webdav_error(sabre_xml).as_deref(),
+            Some("Parent node does not exist")
+        );
+
+        let json_err = br#"{"code":404,"message":"object not found"}"#;
+        assert_eq!(
+            extract_webdav_error(json_err).as_deref(),
+            Some("object not found")
+        );
+    }
+
+    #[test]
+    fn webdav_put_creates_trailing_slash_collections_and_handles_redirects() {
+        use std::io::{BufRead as _, BufReader, Read as _};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_stop = Arc::clone(&stop);
+
+        let state = Arc::new(Mutex::new((
+            HashSet::<String>::from(["/dav".to_owned()]),
+            HashMap::<String, Vec<u8>>::new(),
+        )));
+        let server_state = Arc::clone(&state);
+
+        let handle = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if server_stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Ok(mut stream) = stream else { break };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut parts = request_line.split_whitespace();
+                let method = parts.next().unwrap_or("").to_owned();
+                let path = parts.next().unwrap_or("/").to_owned();
+
+                let mut content_length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n"
+                    {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        content_length = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; content_length];
+                if content_length > 0 {
+                    let _ = reader.read_exact(&mut body);
+                }
+
+                let mut guard = server_state.lock().unwrap();
+                let (dirs, files) = &mut *guard;
+
+                let response: Vec<u8> = match (method.as_str(), path.as_str()) {
+                    // Simulate redirect when /dav lacks trailing slash
+                    ("PROPFIND", "/dav") => {
+                        b"HTTP/1.1 301 Moved Permanently\r\nLocation: /dav/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+                    }
+                    ("PROPFIND", "/dav/") => {
+                        b"HTTP/1.1 207 Multi-Status\r\nDAV: 1, 2\r\nContent-Type: application/xml\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+                    }
+                    // Simulate non-WebDAV HTML homepage at /web
+                    ("PROPFIND", "/web") | ("OPTIONS", "/web") => {
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 13\r\nConnection: close\r\n\r\n<html></html>".to_vec()
+                    }
+                    // Simulate Nginx ngx_http_dav_module: MKCOL without trailing slash fails with 409
+                    ("MKCOL", p) if !p.ends_with('/') => {
+                        b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+                    }
+                    ("MKCOL", p) => {
+                        let norm = p.trim_end_matches('/').to_owned();
+                        let parent = norm.rsplit_once('/').map(|(a, _)| a).unwrap_or("");
+                        if dirs.contains(&norm) {
+                            b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+                        } else if dirs.contains(parent) {
+                            dirs.insert(norm);
+                            b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+                        } else {
+                            b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+                        }
+                    }
+                    ("PUT", p) => {
+                        let parent = p.rsplit_once('/').map(|(a, _)| a).unwrap_or("");
+                        if dirs.contains(parent) {
+                            files.insert(p.to_owned(), body);
+                            b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+                        } else {
+                            let msg = b"parent collection not found";
+                            format!(
+                                "HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                msg.len()
+                            )
+                            .into_bytes()
+                            .into_iter()
+                            .chain(msg.iter().copied())
+                            .collect()
+                        }
+                    }
+                    ("HEAD", p) => {
+                        if files.contains_key(p) {
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+                        } else {
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+                        }
+                    }
+                    ("GET", p) => {
+                        if let Some(data) = files.get(p) {
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                data.len()
+                            )
+                            .into_bytes()
+                            .into_iter()
+                            .chain(data.iter().copied())
+                            .collect()
+                        } else {
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+                        }
+                    }
+                    _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                };
+                let _ = stream.write_all(&response);
+            }
+        });
+
+        // 1. Non-WebDAV HTML page should NOT falsely pass webdav_test
+        let bad_cfg = WebDavSyncConfig {
+            endpoint: format!("http://{addr}/web"),
+            username: String::new(),
+            password: String::new(),
+            remote_path: "portus-config.json".into(),
+        };
+        let bad_err = webdav_test(&bad_cfg).unwrap_err();
+        assert!(
+            bad_err.contains("not appear to be a WebDAV URL"),
+            "unexpected error: {bad_err}"
+        );
+
+        // 2. Valid WebDAV endpoint with 301 redirect passes webdav_test
+        let ok_cfg = WebDavSyncConfig {
+            endpoint: format!("http://{addr}/dav"),
+            username: String::new(),
+            password: String::new(),
+            remote_path: "Portus/sub/portus-config.json".into(),
+        };
+        let test_msg = webdav_test(&ok_cfg).unwrap();
+        assert!(test_msg.contains("Ready for first upload"), "{test_msg}");
+
+        // 3. PUT creates nested directories with trailing slash and uploads payload
+        webdav_put(&ok_cfg, br#"{"ok":true}"#).unwrap();
+        let downloaded = webdav_get(&ok_cfg).unwrap().unwrap();
+        assert_eq!(downloaded, br#"{"ok":true}"#);
+
+        // 4. PUT when endpoint itself points to a missing subfolder auto-creates it on 404 retry
+        let missing_endpoint_dir_cfg = WebDavSyncConfig {
+            endpoint: format!("http://{addr}/dav/AutoCreated"),
+            username: String::new(),
+            password: String::new(),
+            remote_path: "portus-config.json".into(),
+        };
+        webdav_put(&missing_endpoint_dir_cfg, br#"{"auto":1}"#).unwrap();
+        let downloaded2 = webdav_get(&missing_endpoint_dir_cfg).unwrap().unwrap();
+        assert_eq!(downloaded2, br#"{"auto":1}"#);
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(addr);
+        let _ = handle.join();
     }
 
     #[test]

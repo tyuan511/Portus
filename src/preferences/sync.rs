@@ -96,7 +96,7 @@ impl SyncPage {
 
         let webdav_endpoint = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("https://dav.jianguoyun.com/dav/Portus")
+                .placeholder("https://dav.jianguoyun.com/dav/")
                 .default_value(sync.webdav.endpoint.clone())
         });
         let webdav_username = cx.new(|cx| {
@@ -112,7 +112,7 @@ impl SyncPage {
         });
         let webdav_remote_path = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("portus-config.json")
+                .placeholder("Portus/portus-config.json")
                 .default_value(sync.webdav.remote_path.clone())
         });
 
@@ -215,7 +215,7 @@ impl SyncPage {
                     username: webdav_username,
                     password: webdav_pass_enc,
                     remote_path: if webdav_remote_path.is_empty() {
-                        "portus-config.json".to_owned()
+                        "Portus/portus-config.json".to_owned()
                     } else {
                         webdav_remote_path
                     },
