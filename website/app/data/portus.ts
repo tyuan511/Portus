@@ -16,7 +16,7 @@ export interface ReleaseAsset {
   sha256: string;
 }
 
-export const PORTUS_VERSION = "0.2.1";
+export const PORTUS_VERSION = "0.2.2";
 export const PORTUS_TAG = `v${PORTUS_VERSION}`;
 export const REPO_URL = "https://github.com/tyuan511/Portus";
 export const RELEASES_URL = `${REPO_URL}/releases`;
@@ -28,44 +28,44 @@ export const RELEASE_ASSETS: ReleaseAsset[] = [
     osLabel: "macOS · Apple Silicon",
     archLabel: "arm64",
     fileName: `Portus-${PORTUS_TAG}-macos-arm64.dmg`,
-    sizeLabel: "4.72 MiB",
+    sizeLabel: "4.68 MiB",
     description: "适用 M1 / M2 / M3 / M4 系列 Mac，Metal 硬件加速",
     buttonLabel: "下载 macOS (Apple Silicon)",
     url: `${REPO_URL}/releases/download/${PORTUS_TAG}/Portus-${PORTUS_TAG}-macos-arm64.dmg`,
-    sha256: "f62cbf7acbec25473afb8f37d1579820e60d58ca791b7d24f8994d59cc938d4b",
+    sha256: "00017c593b1ac4e8247160bdc5ac08db073aee41969854249daf26d8240d46b8",
   },
   {
     id: "macos-x86_64",
     osLabel: "macOS · Intel",
     archLabel: "x86_64",
     fileName: `Portus-${PORTUS_TAG}-macos-x86_64.dmg`,
-    sizeLabel: "5.26 MiB",
+    sizeLabel: "5.23 MiB",
     description: "适用 Intel 处理器 Mac，原生 DMG 镜像包",
     buttonLabel: "下载 macOS (Intel)",
     url: `${REPO_URL}/releases/download/${PORTUS_TAG}/Portus-${PORTUS_TAG}-macos-x86_64.dmg`,
-    sha256: "8430318d91964c713011134f822ab5e828152954da68b3b6189315f5c3840ae6",
+    sha256: "d3d7a1c0b67e9347f64492249ec57dc1b0e38e57beb2c49120260db228b0cf37",
   },
   {
     id: "windows-x86_64",
     osLabel: "Windows x64",
     archLabel: "x86_64",
     fileName: `Portus-${PORTUS_TAG}-windows-x86_64.zip`,
-    sizeLabel: "5.80 MiB",
+    sizeLabel: "5.82 MiB",
     description: "解压后运行 Portus.exe，本地终端默认使用 ConPTY",
     buttonLabel: "下载 Windows x64",
     url: `${REPO_URL}/releases/download/${PORTUS_TAG}/Portus-${PORTUS_TAG}-windows-x86_64.zip`,
-    sha256: "835e6547dc8b7810aa79842d16ebf0592e077566ddc3d3a40aba9a77f4b2808a",
+    sha256: "840e270ce07bb15ad6978b90120df42b60b6047b1e8a6ea7845ca14d9ab3434e",
   },
   {
     id: "linux-x86_64",
     osLabel: "Linux x64",
     archLabel: "x86_64",
     fileName: `Portus-${PORTUS_TAG}-linux-x86_64.tar.gz`,
-    sizeLabel: "10.40 MiB",
+    sizeLabel: "10.43 MiB",
     description: "含 .desktop 文件与图标，支持 Wayland / X11 + Vulkan / OpenGL",
     buttonLabel: "下载 Linux x64",
     url: `${REPO_URL}/releases/download/${PORTUS_TAG}/Portus-${PORTUS_TAG}-linux-x86_64.tar.gz`,
-    sha256: "dd2e95a1201964469c2b48ef1edd52f733937bbc727ec00d5238e4f6ba2a6dbd",
+    sha256: "50c9c655a582d6ee4f524972c4cc10c9d6a2fb388a21cacc1675b338a96e8458",
   },
 ];
 
@@ -76,7 +76,7 @@ export const HIGHLIGHTS = [
     detail: "16 MiB 密集输出 A/B 实测（96 B 分块）",
   },
   {
-    value: "4.72 MiB",
+    value: "4.68 MiB",
     label: "macOS arm64 安装包",
     detail: "Rust Release LTO 极限体积优化，零 Electron 开销",
   },
