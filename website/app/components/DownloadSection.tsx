@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { Check, Copy, Download, Info, Terminal } from "lucide-react";
+import { Check, Copy, Download, Terminal } from "lucide-react";
 import {
   LatestReleaseData,
   RELEASES_URL,
@@ -152,24 +152,17 @@ export function DownloadSection({ release }: { release: LatestReleaseData }) {
           })}
         </div>
 
-        {/* Signing & Release History Notice */}
-        <div className="mt-6 flex items-start gap-3 rounded-xl border border-amber-500/30 bg-amber-50 p-4 text-xs leading-relaxed text-amber-900 dark:border-amber-400/25 dark:bg-amber-500/[0.07] dark:text-amber-100/85 sm:text-sm">
-          <Info className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-300" />
-          <div>
-            <strong className="font-semibold text-amber-950 dark:text-amber-200">
-              签名与安装说明：
-            </strong>
-            macOS DMG 使用 ad-hoc 签名，尚未进行 Apple 公证（首次启动如遇系统提示，可在「系统设置 → 隐私与安全性」中选择「仍要打开」）；Windows 与 Linux 安装包目前未签名。需要历史版本可前往{" "}
-            <a
-              href={RELEASES_URL}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="font-medium text-amber-950 underline decoration-amber-700/40 underline-offset-4 hover:text-sky-700 dark:text-white dark:decoration-white/35 dark:hover:text-sky-200"
-            >
-              全部 GitHub Releases
-            </a>
-            。
-          </div>
+        <div className="mt-6 text-center text-xs text-slate-500 dark:text-white/50 sm:text-sm">
+          需要历史版本？前往{" "}
+          <a
+            href={RELEASES_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="font-medium text-sky-600 underline decoration-sky-500/35 underline-offset-4 transition hover:text-sky-700 dark:text-sky-300 dark:decoration-sky-400/35 dark:hover:text-sky-200"
+          >
+            全部 GitHub Releases
+          </a>{" "}
+          查看完整发布记录。
         </div>
 
         {/* Source Build Block */}
