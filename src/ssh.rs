@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use async_channel::Sender;
+use base64::Engine as _;
 use gpui_terminal::{ExitReport, GridSize, TerminalSink, Transport};
+use rand::Rng as _;
 use russh::keys::known_hosts::{check_known_hosts, learn_known_hosts};
 use russh::keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate, load_secret_key};
 use russh::{ChannelMsg, Disconnect, client};
@@ -194,6 +196,15 @@ pub struct DockerLogRequest {
     pub reply: oneshot::Sender<Result<String, String>>,
 }
 
+pub struct DockerLogStreamRequest {
+    pub container: String,
+    pub tail: usize,
+    pub timestamps: bool,
+    /// Chunks of already-cleaned log text; an `Err` ends the stream.
+    /// Dropping the receiver tells the sender to close the SSH channel.
+    pub events: mpsc::UnboundedSender<Result<String, String>>,
+}
+
 pub struct ExecCommandRequest {
     pub command: String,
     pub reply: oneshot::Sender<Result<String, String>>,
@@ -207,6 +218,7 @@ pub struct UploadBytesRequest {
 
 pub enum SshControlRequest {
     DockerLogs(DockerLogRequest),
+    DockerLogsStream(DockerLogStreamRequest),
     ExecCommand(ExecCommandRequest),
     UploadBytes(UploadBytesRequest),
     OpenSftp(oneshot::Sender<Result<SftpSession, String>>),
@@ -254,6 +266,27 @@ impl SshControl {
             && let SshControlRequest::DockerLogs(req) = err.0
         {
             let _ = req.reply.send(Err("SSH session is closed".to_owned()));
+        }
+        rx
+    }
+
+    pub fn stream_docker_logs(
+        &self,
+        container: String,
+        tail: usize,
+        timestamps: bool,
+    ) -> mpsc::UnboundedReceiver<Result<String, String>> {
+        let (events, rx) = mpsc::unbounded_channel();
+        let req = DockerLogStreamRequest {
+            container,
+            tail,
+            timestamps,
+            events,
+        };
+        if let Err(err) = self.tx.send(SshControlRequest::DockerLogsStream(req))
+            && let SshControlRequest::DockerLogsStream(req) = err.0
+        {
+            let _ = req.events.send(Err("SSH session is closed".to_owned()));
         }
         rx
     }
@@ -549,6 +582,28 @@ fn is_password_prompt(text: &str) -> bool {
         || lower.contains("passwd")
         || line.contains("密码")
         || line.contains("口令")
+}
+
+fn is_host_key_prompt(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("are you sure you want to continue connecting")
+        || lower.contains("continue connecting (yes/no")
+}
+
+fn is_ssh_connect_failure(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "could not resolve hostname",
+        "connection refused",
+        "connection timed out",
+        "no route to host",
+        "host key verification failed",
+        "network is unreachable",
+        "ssh: connect to host",
+        "temporary failure in name resolution",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
 
 fn is_relay_auth_failure(text: &str) -> bool {
@@ -1008,6 +1063,100 @@ async fn connect_jump_chain(
         last_endpoint = endpoint;
     }
     Ok(current_session.map(|session| (session, last_endpoint)))
+}
+
+pub(crate) struct RelayExecOutput {
+    pub(crate) exit_code: Option<u32>,
+    pub(crate) output: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RelayDirEntry {
+    pub(crate) name: String,
+    pub(crate) is_dir: bool,
+    pub(crate) size: u64,
+    pub(crate) permissions: Option<u32>,
+}
+
+pub(crate) struct RelaySession {
+    jump_ssh: Arc<client::Handle<ClientHandler>>,
+    relay_commands: Vec<String>,
+    relay_password: Option<String>,
+    target_cmd: String,
+    target_password: Option<String>,
+    channel: tokio::sync::Mutex<Option<russh::Channel<russh::client::Msg>>>,
+}
+
+#[derive(Clone)]
+pub(crate) enum McpSshSession {
+    Direct(Arc<client::Handle<ClientHandler>>),
+    Relay(Arc<RelaySession>),
+}
+
+impl McpSshSession {
+    pub(crate) fn mode(&self) -> &'static str {
+        match self {
+            Self::Direct(_) => "direct",
+            Self::Relay(_) => "relay",
+        }
+    }
+
+    pub(crate) async fn disconnect(&self) {
+        match self {
+            Self::Direct(ssh) => {
+                let _ = ssh.disconnect(Disconnect::ByApplication, "", "en").await;
+            }
+            Self::Relay(relay) => {
+                relay.disconnect().await;
+            }
+        }
+    }
+}
+
+pub(crate) async fn connect_mcp_target(
+    host: &HostProfile,
+    settings: &Settings,
+    events: &Sender<SshUiEvent>,
+) -> Result<McpSshSession, String> {
+    let (resolved, route) = SshRoute::prepare(host, settings);
+    let relay_commands: Vec<String> = relay_command_lines(&resolved.jump_relay_command)
+        .map(str::to_owned)
+        .collect();
+    let use_relay = !route.0.is_empty() && !relay_commands.is_empty();
+
+    if !use_relay {
+        let handle = connect_target_through(&resolved, &route.0, events, None).await?;
+        return Ok(McpSshSession::Direct(Arc::new(handle)));
+    }
+
+    let config = client_config();
+    let (jump_ssh, _) = connect_jump_chain(&route.0, &resolved.identity_file, &config, events)
+        .await?
+        .ok_or_else(|| "No jump host configured for relay.".to_owned())?;
+
+    let relay_password =
+        crate::vault::decrypt_secret(&resolved.jump_relay_password).filter(|pw| !pw.is_empty());
+    let target_password =
+        crate::vault::decrypt_secret(&resolved.password).filter(|pw| !pw.is_empty());
+    let target_cmd = build_target_ssh_command(&resolved);
+
+    let ch = open_relay_target_shell(
+        &jump_ssh,
+        &relay_commands,
+        relay_password.as_deref(),
+        &target_cmd,
+        target_password.as_deref(),
+    )
+    .await?;
+
+    Ok(McpSshSession::Relay(Arc::new(RelaySession {
+        jump_ssh: Arc::new(jump_ssh),
+        relay_commands,
+        relay_password,
+        target_cmd,
+        target_password,
+        channel: tokio::sync::Mutex::new(Some(ch)),
+    })))
 }
 
 pub(crate) async fn connect_target(
@@ -1764,6 +1913,19 @@ async fn run_ssh_session(
                             let _ = log_req.reply.send(res);
                         });
                     }
+                    SshControlRequest::DockerLogsStream(stream_req) => {
+                        let s = Arc::clone(&ctrl_session);
+                        tokio::spawn(async move {
+                            stream_docker_logs(
+                                &s,
+                                &stream_req.container,
+                                stream_req.tail,
+                                stream_req.timestamps,
+                                stream_req.events,
+                            )
+                            .await;
+                        });
+                    }
                     SshControlRequest::ExecCommand(exec_req) => {
                         let s = Arc::clone(&ctrl_session);
                         tokio::spawn(async move {
@@ -1816,6 +1978,11 @@ async fn run_ssh_session(
                 match req {
                     SshControlRequest::DockerLogs(log_req) => {
                         let _ = log_req.reply.send(Err(
+                            "Docker logs are unavailable on this relay session.".to_owned(),
+                        ));
+                    }
+                    SshControlRequest::DockerLogsStream(stream_req) => {
+                        let _ = stream_req.events.send(Err(
                             "Docker logs are unavailable on this relay session.".to_owned(),
                         ));
                     }
@@ -2015,6 +2182,319 @@ async fn exec_docker_logs(
         }
     }
     Ok(strip_ansi(&out).into_owned())
+}
+
+const DOCKER_LOG_STREAM_END: &str = "__BWK_STREAM_E__";
+
+fn build_docker_logs_follow_cmd(container: &str, tail: usize, timestamps: bool) -> String {
+    let quoted = shell_words::quote(container);
+    let ts_flag = if timestamps { " --timestamps" } else { "" };
+    format!(
+        "DK=''; \
+        if command -v docker >/dev/null 2>&1; then \
+          if docker ps >/dev/null 2>&1; then DK='docker'; \
+          elif sudo -n docker ps >/dev/null 2>&1; then DK='sudo -n docker'; fi; \
+        fi; \
+        if [ -z \"$DK\" ]; then \
+          printf '\\n{DOCKER_LOG_STREAM_END}127\\n'; \
+        else \
+          $DK logs --follow --tail {tail}{ts_flag} -- {quoted} 2>&1; \
+          printf '\\n{DOCKER_LOG_STREAM_END}%s\\n' \"$?\"; \
+        fi"
+    )
+}
+
+/// Incrementally turns raw SSH bytes into clean log text.
+///
+/// Holds back bytes that would be misinterpreted across chunk boundaries:
+/// incomplete UTF-8 sequences, unterminated ANSI escapes, and (for relay
+/// shells) text before the begin marker or a partial end marker.
+struct LogStreamAssembler {
+    pending: Vec<u8>,
+    buf: String,
+    started: bool,
+    finished: bool,
+    end_code: Option<i64>,
+}
+
+impl LogStreamAssembler {
+    fn new(needs_begin: bool) -> Self {
+        Self {
+            pending: Vec::new(),
+            buf: String::new(),
+            started: !needs_begin,
+            finished: false,
+            end_code: None,
+        }
+    }
+
+    fn feed(&mut self, bytes: &[u8]) {
+        let mut all = std::mem::take(&mut self.pending);
+        all.extend_from_slice(bytes);
+        let (text, held) = split_incomplete_utf8(&all);
+        self.pending = all[all.len() - held..].to_vec();
+        let owned = text.into_owned();
+        let (complete, tail) = split_incomplete_escape(&owned);
+        if let Some(tail) = tail {
+            self.pending.extend_from_slice(tail.as_bytes());
+        }
+        self.buf.push_str(&strip_ansi(complete.as_bytes()));
+    }
+
+    /// Returns cleaned text ready to emit, or `None` when nothing new can be
+    /// emitted yet. After the end marker is consumed, always returns `None`;
+    /// the exit code is read with [`Self::take_end_code`].
+    fn drain(&mut self) -> Option<String> {
+        if self.finished {
+            return None;
+        }
+        if !self.started {
+            match self.buf.find(DOCKER_LOG_FRAME_BEGIN) {
+                Some(idx) => {
+                    self.started = true;
+                    self.buf.drain(..idx + DOCKER_LOG_FRAME_BEGIN.len());
+                    let trim = self.buf.len()
+                        - self.buf.trim_start_matches(['\r', '\n']).len();
+                    self.buf.drain(..trim);
+                }
+                None => {
+                    // Nothing can be emitted before the begin marker; keep a
+                    // suffix in case the marker spans chunks.
+                    let keep = marker_prefix_len(&self.buf, DOCKER_LOG_FRAME_BEGIN) + 2;
+                    let start = snap_char_boundary(
+                        &self.buf,
+                        self.buf.len().saturating_sub(keep),
+                    );
+                    self.buf.drain(..start);
+                    return None;
+                }
+            }
+        }
+        if let Some(idx) = self.buf.find(DOCKER_LOG_STREAM_END) {
+            let emitted = self.buf[..idx].to_owned();
+            // Keep whatever follows the marker (possibly just "__", with the
+            // digits still in flight) so the exit code can be parsed later.
+            let after = self.buf[idx + DOCKER_LOG_STREAM_END.len()..].to_owned();
+            self.finished = true;
+            self.buf = after;
+            return Some(emitted);
+        }
+        // Hold back a suffix that could be the start of the end marker.
+        let hold = marker_prefix_len(&self.buf, DOCKER_LOG_STREAM_END);
+        let safe_end = snap_char_boundary(&self.buf, self.buf.len() - hold);
+        let emitted = self.buf[..safe_end].to_owned();
+        self.buf.drain(..safe_end);
+        (!emitted.is_empty()).then_some(emitted)
+    }
+
+    /// Emits everything left, without holding back a possible partial marker.
+    fn flush(&mut self) -> Option<String> {
+        if self.finished {
+            return None;
+        }
+        if let Some(idx) = self.buf.find(DOCKER_LOG_STREAM_END) {
+            let emitted = self.buf[..idx].to_owned();
+            let after = self.buf[idx + DOCKER_LOG_STREAM_END.len()..].to_owned();
+            self.finished = true;
+            self.buf = after;
+            return (!emitted.is_empty()).then_some(emitted);
+        }
+        self.finished = true;
+        let rest = std::mem::take(&mut self.buf);
+        (!rest.is_empty()).then_some(rest)
+    }
+
+    /// Parses (once) the exit code that followed the end marker.
+    fn take_end_code(&mut self) -> Option<i64> {
+        if self.end_code.is_none() && self.finished {
+            let digits: String = self
+                .buf
+                .trim_start_matches(['\r', '\n'])
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect();
+            self.end_code = digits.parse().ok();
+        }
+        self.end_code
+    }
+}
+
+fn marker_prefix_len(buf: &str, marker: &str) -> usize {
+    let max = marker.len().min(buf.len());
+    let bytes = buf.as_bytes();
+    (1..=max)
+        .rev()
+        .find(|len| marker.as_bytes().starts_with(&bytes[bytes.len() - len..]))
+        .unwrap_or(0)
+}
+
+/// Snaps a byte index forward to the next char boundary of `buf`.
+fn snap_char_boundary(buf: &str, mut idx: usize) -> usize {
+    while idx < buf.len() && !buf.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
+
+/// Splits a trailing UTF-8 sequence that is missing continuation bytes.
+/// Returns the decodable prefix and how many trailing bytes were held back.
+fn split_incomplete_utf8(bytes: &[u8]) -> (Cow<'_, str>, usize) {
+    let mut held = 0usize;
+    for i in 1..=bytes.len().min(4) {
+        let b = bytes[bytes.len() - i];
+        if b & 0xC0 == 0x80 {
+            continue;
+        }
+        let expected = if b & 0xE0 == 0xC0 {
+            2
+        } else if b & 0xF0 == 0xE0 {
+            3
+        } else if b & 0xF8 == 0xF0 {
+            4
+        } else {
+            1
+        };
+        held = if expected > i { i } else { 0 };
+        break;
+    }
+    let split = bytes.len() - held;
+    (String::from_utf8_lossy(&bytes[..split]), held)
+}
+
+/// Splits a trailing ANSI escape sequence that has not been terminated yet.
+fn split_incomplete_escape(text: &str) -> (&str, Option<&str>) {
+    let Some(pos) = text.rfind('\x1b') else {
+        return (text, None);
+    };
+    let rest = &text[pos..];
+    let terminated = match rest.as_bytes().get(1) {
+        Some(b'[') => rest
+            .as_bytes()[2..]
+            .iter()
+            .any(|b| (0x40..=0x7e).contains(b)),
+        Some(b']') => {
+            rest.as_bytes()[2..].contains(&0x07) || rest.contains("\x1b\\")
+        }
+        _ => true,
+    };
+    if terminated {
+        (text, None)
+    } else {
+        (&text[..pos], Some(rest))
+    }
+}
+
+async fn stream_docker_logs(
+    session: &client::Handle<ClientHandler>,
+    container: &str,
+    tail: usize,
+    timestamps: bool,
+    events: mpsc::UnboundedSender<Result<String, String>>,
+) {
+    let Ok(ch) = session.channel_open_session().await else {
+        let _ = events.send(Err("Failed to open SSH channel.".to_owned()));
+        return;
+    };
+    let cmd = build_docker_logs_follow_cmd(container, tail, timestamps);
+    if ch.exec(true, cmd).await.is_err() {
+        let _ = events.send(Err("Failed to execute docker logs.".to_owned()));
+        return;
+    }
+    stream_docker_logs_channel(ch, LogStreamAssembler::new(false), events).await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stream_relay_docker_logs(
+    session: Arc<client::Handle<ClientHandler>>,
+    relay_commands: Vec<String>,
+    relay_password: Option<String>,
+    target_cmd: String,
+    target_password: Option<String>,
+    container: &str,
+    tail: usize,
+    timestamps: bool,
+    events: mpsc::UnboundedSender<Result<String, String>>,
+) {
+    let Ok(ch) = open_relay_target_shell(
+        &session,
+        &relay_commands,
+        relay_password.as_deref(),
+        &target_cmd,
+        target_password.as_deref(),
+    )
+    .await
+    else {
+        let _ = events.send(Err("Failed to open the relay target shell.".to_owned()));
+        return;
+    };
+    let command = build_docker_logs_follow_cmd(container, tail, timestamps);
+    let framed = format!("printf '{}\\n'; {command}", DOCKER_LOG_FRAME_BEGIN);
+    if ch.data_bytes(framed.into_bytes()).await.is_err() {
+        let _ = events.send(Err("Failed to start docker logs on the relay target.".to_owned()));
+        return;
+    }
+    stream_docker_logs_channel(ch, LogStreamAssembler::new(true), events).await;
+}
+
+async fn stream_docker_logs_channel(
+    mut ch: russh::Channel<russh::client::Msg>,
+    mut assembler: LogStreamAssembler,
+    events: mpsc::UnboundedSender<Result<String, String>>,
+) {
+    let report_end = |assembler: &mut LogStreamAssembler,
+                      events: &mpsc::UnboundedSender<Result<String, String>>| {
+        match assembler.take_end_code() {
+            None | Some(0) => {}
+            Some(127) => {
+                let _ =
+                    events.send(Err("Docker is not available or permission denied.".to_owned()));
+            }
+            Some(code) => {
+                let _ = events.send(Err(format!("Docker logs exited with code {code}.")));
+            }
+        }
+    };
+    loop {
+        tokio::select! {
+            biased;
+            // The UI stopped following: tear the command down.
+            _ = events.closed() => {
+                let _ = ch.close().await;
+                return;
+            }
+            msg = ch.wait() => {
+                match msg {
+                    Some(ChannelMsg::Data { data })
+                    | Some(ChannelMsg::ExtendedData { data, .. }) => {
+                        assembler.feed(&data);
+                        while let Some(text) = assembler.drain() {
+                            if events.send(Ok(text)).is_err() {
+                                let _ = ch.close().await;
+                                return;
+                            }
+                        }
+                        if assembler.finished {
+                            report_end(&mut assembler, &events);
+                            return;
+                        }
+                    }
+                    Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => {
+                        if let Some(text) = assembler.flush()
+                            && events.send(Ok(text)).is_err()
+                        {
+                            return;
+                        }
+                        report_end(&mut assembler, &events);
+                        // Channel ended without the exit marker (connection
+                        // dropped, or the command was killed): end quietly so
+                        // the UI can reconnect.
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
 }
 
 async fn exec_remote_command(
@@ -2263,44 +2743,541 @@ async fn open_relay_target_shell(
         .await
         .map_err(|error| format!("Failed to open relay shell: {error}"))?;
 
-    if !wait_headless_prompt(&mut ch, None, None, Duration::from_secs(5)).await {
-        return Err("Relay shell did not become ready.".to_owned());
-    }
+    wait_headless_prompt_result(&mut ch, None, None, Duration::from_secs(5))
+        .await
+        .map_err(|reason| format!("Relay shell did not become ready: {reason}"))?;
     for command in relay_commands {
         let line = format!("{command}\r");
         ch.data_bytes(line.into_bytes())
             .await
             .map_err(|error| format!("Failed to run relay command: {error}"))?;
-        if !wait_headless_prompt(
+        wait_headless_prompt_result(
             &mut ch,
             Some(command),
             relay_password,
             Duration::from_secs(10),
         )
         .await
-        {
-            return Err(format!("Relay command did not complete: {command}"));
-        }
+        .map_err(|reason| format!("Relay command '{command}' failed: {reason}"))?;
     }
 
     let line = format!("{target_cmd}\r");
     ch.data_bytes(line.into_bytes())
         .await
         .map_err(|error| format!("Failed to connect to target host: {error}"))?;
-    if !wait_headless_prompt(
+    wait_headless_prompt_result(
         &mut ch,
         Some(target_cmd),
         target_password,
         Duration::from_secs(12),
     )
     .await
-    {
-        return Err("Target shell did not become ready through the relay.".to_owned());
-    }
+    .map_err(|reason| format!("Target shell did not become ready through the relay: {reason}"))?;
 
     let _ = ch.data_bytes(b"stty -echo 2>/dev/null\r".to_vec()).await;
     drain_headless_briefly(&mut ch, Duration::from_millis(250)).await;
     Ok(ch)
+}
+
+enum RelayExecError {
+    ChannelClosed,
+    Message(String),
+}
+
+impl RelayExecError {
+    fn into_message(self) -> String {
+        match self {
+            Self::ChannelClosed => "Relay SSH channel closed unexpectedly.".to_owned(),
+            Self::Message(msg) => msg,
+        }
+    }
+}
+
+struct RelayFrameParser {
+    begin_marker: String,
+    end_prefix: String,
+    max_bytes: usize,
+    started: bool,
+    pending_line: String,
+    body: String,
+    truncated: bool,
+}
+
+impl RelayFrameParser {
+    fn new(nonce: &str, max_bytes: usize) -> Self {
+        Self {
+            begin_marker: format!("__PORTUS_BEGIN_{nonce}__"),
+            end_prefix: format!("__PORTUS_END_{nonce}__:"),
+            max_bytes,
+            started: false,
+            pending_line: String::new(),
+            body: String::with_capacity(max_bytes.min(16384)),
+            truncated: false,
+        }
+    }
+
+    fn push(&mut self, chunk: &str) -> Option<RelayExecOutput> {
+        self.pending_line.push_str(chunk);
+        while let Some(nl_idx) = self.pending_line.find('\n') {
+            let line = self.pending_line[..nl_idx]
+                .strip_suffix('\r')
+                .unwrap_or(&self.pending_line[..nl_idx])
+                .to_owned();
+            self.pending_line.drain(..=nl_idx);
+
+            if !self.started {
+                let trimmed = line.trim();
+                if trimmed == self.begin_marker || trimmed.ends_with(&self.begin_marker) {
+                    self.started = true;
+                }
+                continue;
+            }
+
+            if let Some(rc_str) = line.trim().strip_prefix(&self.end_prefix) {
+                let exit_code = rc_str.trim().parse::<u32>().ok();
+                let mut output = std::mem::take(&mut self.body);
+                if !self.truncated && output.ends_with('\n') {
+                    output.pop();
+                }
+                return Some(RelayExecOutput { exit_code, output });
+            }
+
+            self.append_body_line(&line);
+        }
+
+        // Bound pending_line if a remote command prints a massive line without newlines.
+        if !self.started {
+            if self.pending_line.len() > 8192 {
+                let mut cut = self.pending_line.len() - 4096;
+                while cut < self.pending_line.len() && !self.pending_line.is_char_boundary(cut) {
+                    cut += 1;
+                }
+                self.pending_line.drain(..cut);
+            }
+        } else if self.pending_line.len() > 8192
+            && !self.pending_line.trim_start().starts_with(&self.end_prefix)
+            && !self.end_prefix.starts_with(self.pending_line.trim_start())
+        {
+            let flushed = std::mem::take(&mut self.pending_line);
+            self.append_body_fragment(&flushed);
+        }
+
+        None
+    }
+
+    fn append_body_line(&mut self, line: &str) {
+        if self.truncated {
+            return;
+        }
+        self.append_body_fragment(line);
+        if !self.truncated {
+            if self.body.len() < self.max_bytes {
+                self.body.push('\n');
+            } else {
+                self.truncated = true;
+            }
+        }
+    }
+
+    fn append_body_fragment(&mut self, fragment: &str) {
+        if self.truncated || fragment.is_empty() {
+            return;
+        }
+        let remaining = self.max_bytes.saturating_sub(self.body.len());
+        if remaining == 0 {
+            self.truncated = true;
+            return;
+        }
+        if fragment.len() <= remaining {
+            self.body.push_str(fragment);
+        } else {
+            let mut end = remaining;
+            while end > 0 && !fragment.is_char_boundary(end) {
+                end -= 1;
+            }
+            self.body.push_str(&fragment[..end]);
+            self.truncated = true;
+        }
+    }
+}
+
+fn gen_relay_nonce() -> String {
+    let mut bytes = [0u8; 8];
+    rand::rng().fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}
+
+const MAX_RELAY_WRITE_BYTES: usize = 2 * 1024 * 1024;
+
+fn build_relay_exec_payload(command: &str, nonce: &str) -> String {
+    let b64 = base64::engine::general_purpose::STANDARD.encode(command.as_bytes());
+    if b64.len() <= 2048 {
+        format!(
+            "printf '\\n__PORTUS_BEGIN_%s__\\n' '{nonce}'; ( eval \"$(printf '%s' '{b64}' | (base64 -d 2>/dev/null || base64 -D 2>/dev/null))\" ) </dev/null 2>&1; __portus_rc=$?; printf '\\n__PORTUS_END_%s__:%d\\n' '{nonce}' \"$__portus_rc\"\r"
+        )
+    } else {
+        let eof = format!("__PORTUS_EOF_{nonce}__");
+        let mut wrapped = String::with_capacity(b64.len() + b64.len() / 76 + 16);
+        for chunk in b64.as_bytes().chunks(76) {
+            if let Ok(line) = std::str::from_utf8(chunk) {
+                wrapped.push_str(line);
+                wrapped.push('\r');
+            }
+        }
+        format!(
+            "__portus_cmd=$( (base64 -d 2>/dev/null || base64 -D 2>/dev/null) <<'{eof}'\r{wrapped}{eof}\r)\rprintf '\\n__PORTUS_BEGIN_%s__\\n' '{nonce}'; ( eval \"$__portus_cmd\" ) </dev/null 2>&1; __portus_rc=$?; unset __portus_cmd; printf '\\n__PORTUS_END_%s__:%d\\n' '{nonce}' \"$__portus_rc\"\r"
+        )
+    }
+}
+
+fn build_relay_list_dir_command(path: &str) -> String {
+    let quoted = shell_words::quote(path);
+    let script = r#"
+if [ ! -e "$p" ]; then echo "No such file or directory: $p" >&2; exit 2; fi
+if [ ! -d "$p" ]; then echo "Not a directory: $p" >&2; exit 20; fi
+if command -v python3 >/dev/null 2>&1; then
+  python3 - "$p" <<'__PORTUS_PY__'
+import json, os, stat, sys
+p = sys.argv[1]
+out = []
+for name in sorted(os.listdir(p)):
+    full = os.path.join(p, name)
+    try:
+        st = os.stat(full)
+    except OSError:
+        st = os.lstat(full)
+    out.append({"name": name, "is_dir": stat.S_ISDIR(st.st_mode), "size": st.st_size, "permissions": st.st_mode})
+print("JSON:" + json.dumps(out))
+__PORTUS_PY__
+else
+  ls -A -- "$p" | while IFS= read -r name; do
+    [ -z "$name" ] && continue
+    full="$p/$name"
+    is_dir=0
+    [ -d "$full" ] && is_dir=1
+    meta=$(stat -L -c '%f %s' -- "$full" 2>/dev/null || stat -c '%f %s' -- "$full" 2>/dev/null || stat -L -f '%Xp %z' "$full" 2>/dev/null || stat -f '%Xp %z' "$full" 2>/dev/null || printf 'none 0')
+    mode_hex=$(printf '%s' "$meta" | awk '{print $1}')
+    size=$(printf '%s' "$meta" | awk '{print $2}')
+    [ -z "$size" ] && size=0
+    printf 'TSV:%s\t%s\t%s\t%s\n' "$is_dir" "$size" "$mode_hex" "$name"
+  done
+fi"#;
+    format!("p={quoted}{script}")
+}
+
+fn parse_relay_dir_listing(raw: &str) -> Result<Vec<RelayDirEntry>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    if let Some(json_str) = trimmed.strip_prefix("JSON:") {
+        let items: Vec<serde_json::Value> = serde_json::from_str(json_str)
+            .map_err(|e| format!("Failed to parse relay directory listing: {e}"))?;
+        let entries = items
+            .into_iter()
+            .filter_map(|item| {
+                let name = item.get("name")?.as_str()?.to_owned();
+                if name == "." || name == ".." {
+                    return None;
+                }
+                let is_dir = item.get("is_dir").and_then(|v| v.as_bool()).unwrap_or(false);
+                let size = item.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+                let permissions = item
+                    .get("permissions")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|v| u32::try_from(v).ok());
+                Some(RelayDirEntry {
+                    name,
+                    is_dir,
+                    size,
+                    permissions,
+                })
+            })
+            .collect();
+        return Ok(entries);
+    }
+
+    let mut entries = Vec::new();
+    for line in raw.lines() {
+        let Some(rest) = line.strip_prefix("TSV:") else {
+            continue;
+        };
+        let mut parts = rest.splitn(4, '\t');
+        let Some(is_dir_str) = parts.next() else {
+            continue;
+        };
+        let Some(size_str) = parts.next() else {
+            continue;
+        };
+        let Some(mode_hex) = parts.next() else {
+            continue;
+        };
+        let Some(name) = parts.next() else {
+            continue;
+        };
+        if name == "." || name == ".." || name.is_empty() {
+            continue;
+        }
+        let permissions = u32::from_str_radix(mode_hex.trim(), 16).ok();
+        entries.push(RelayDirEntry {
+            name: name.to_owned(),
+            is_dir: is_dir_str.trim() == "1",
+            size: size_str.trim().parse::<u64>().unwrap_or(0),
+            permissions,
+        });
+    }
+    Ok(entries)
+}
+
+fn build_relay_read_file_command(path: &str, max_bytes: usize) -> String {
+    let safe_path = if path.starts_with('-') {
+        format!("./{path}")
+    } else {
+        path.to_owned()
+    };
+    let quoted = shell_words::quote(&safe_path);
+    let blocks = max_bytes.div_ceil(8192).max(1);
+    format!(
+        "p={quoted}\n\
+         if [ ! -e \"$p\" ]; then echo \"No such file or directory: $p\" >&2; exit 2; fi\n\
+         if [ -d \"$p\" ]; then echo \"Is a directory: $p\" >&2; exit 21; fi\n\
+         if [ ! -r \"$p\" ]; then echo \"Permission denied: $p\" >&2; exit 13; fi\n\
+         if head -c 0 /dev/null >/dev/null 2>&1; then\n\
+           head -c {max_bytes} \"$p\" | base64\n\
+         else\n\
+           dd if=\"$p\" bs=8192 count={blocks} 2>/dev/null | base64\n\
+         fi"
+    )
+}
+
+fn build_relay_write_file_payload(path: &str, content: &[u8], nonce: &str) -> String {
+    let quoted = shell_words::quote(path);
+    if content.is_empty() {
+        return format!(
+            "printf '\\n__PORTUS_BEGIN_%s__\\n' '{nonce}'; ( : > {quoted} ) </dev/null 2>&1; __portus_rc=$?; printf '\\n__PORTUS_END_%s__:%d\\n' '{nonce}' \"$__portus_rc\"\r"
+        );
+    }
+    let b64 = base64::engine::general_purpose::STANDARD.encode(content);
+    let eof = format!("__PORTUS_WEOF_{nonce}__");
+    let mut wrapped = String::with_capacity(b64.len() + b64.len() / 76 + 16);
+    for chunk in b64.as_bytes().chunks(76) {
+        if let Ok(line) = std::str::from_utf8(chunk) {
+            wrapped.push_str(line);
+            wrapped.push('\r');
+        }
+    }
+    format!(
+        "printf '\\n__PORTUS_BEGIN_%s__\\n' '{nonce}'\r( (base64 -d 2>/dev/null || base64 -D 2>/dev/null) > {quoted} <<'{eof}'\r{wrapped}{eof}\r) 2>&1; __portus_rc=$?; printf '\\n__PORTUS_END_%s__:%d\\n' '{nonce}' \"$__portus_rc\"\r"
+    )
+}
+
+impl RelaySession {
+    async fn open_shell(&self) -> Result<russh::Channel<russh::client::Msg>, String> {
+        open_relay_target_shell(
+            &self.jump_ssh,
+            &self.relay_commands,
+            self.relay_password.as_deref(),
+            &self.target_cmd,
+            self.target_password.as_deref(),
+        )
+        .await
+    }
+
+    pub(crate) async fn exec_command(
+        &self,
+        command: &str,
+        max_bytes: usize,
+        timeout: Duration,
+    ) -> Result<RelayExecOutput, String> {
+        self.exec_framed_with(
+            |nonce| build_relay_exec_payload(command, nonce),
+            max_bytes,
+            timeout,
+        )
+        .await
+    }
+
+    pub(crate) async fn list_dir(
+        &self,
+        path: &str,
+        timeout: Duration,
+    ) -> Result<Vec<RelayDirEntry>, String> {
+        let cmd = build_relay_list_dir_command(path);
+        let res = self.exec_command(&cmd, 512 * 1024, timeout).await?;
+        if res.exit_code != Some(0) {
+            let detail = res.output.trim();
+            return Err(if detail.is_empty() {
+                format!("sftp_list failed (exit {:?})", res.exit_code)
+            } else {
+                format!("sftp_list failed: {detail}")
+            });
+        }
+        parse_relay_dir_listing(&res.output)
+    }
+
+    pub(crate) async fn read_file(
+        &self,
+        path: &str,
+        max_bytes: usize,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, String> {
+        let cmd = build_relay_read_file_command(path, max_bytes);
+        let b64_budget = (max_bytes * 4 / 3) + (max_bytes / 40) + 4096;
+        let res = self.exec_command(&cmd, b64_budget, timeout).await?;
+        if res.exit_code != Some(0) {
+            let detail = res.output.trim();
+            return Err(if detail.is_empty() {
+                format!("sftp_read failed (exit {:?})", res.exit_code)
+            } else {
+                format!("sftp_read failed: {detail}")
+            });
+        }
+        let cleaned: String = res
+            .output
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+        let mut bytes = base64::engine::general_purpose::STANDARD
+            .decode(cleaned.as_bytes())
+            .map_err(|e| format!("sftp_read failed to decode remote file payload: {e}"))?;
+        if bytes.len() > max_bytes {
+            bytes.truncate(max_bytes);
+        }
+        Ok(bytes)
+    }
+
+    pub(crate) async fn write_file(
+        &self,
+        path: &str,
+        content: &[u8],
+        timeout: Duration,
+    ) -> Result<(), String> {
+        if content.len() > MAX_RELAY_WRITE_BYTES {
+            return Err(format!(
+                "sftp_write failed: payload exceeds {} bytes relay limit",
+                MAX_RELAY_WRITE_BYTES
+            ));
+        }
+        let res = self
+            .exec_framed_with(
+                |nonce| build_relay_write_file_payload(path, content, nonce),
+                16 * 1024,
+                timeout,
+            )
+            .await?;
+        if res.exit_code != Some(0) {
+            let detail = res.output.trim();
+            return Err(if detail.is_empty() {
+                format!("sftp_write failed (exit {:?})", res.exit_code)
+            } else {
+                format!("sftp_write failed: {detail}")
+            });
+        }
+        Ok(())
+    }
+
+    async fn exec_framed_with(
+        &self,
+        build_payload: impl Fn(&str) -> String,
+        max_bytes: usize,
+        timeout: Duration,
+    ) -> Result<RelayExecOutput, String> {
+        let mut guard = self.channel.lock().await;
+        let had_existing = guard.is_some();
+        if guard.is_none() {
+            let ch = self.open_shell().await?;
+            *guard = Some(ch);
+        }
+
+        match self
+            .exec_on_locked(&mut guard, &build_payload, max_bytes, timeout)
+            .await
+        {
+            Ok(output) => Ok(output),
+            Err(RelayExecError::ChannelClosed) if had_existing => {
+                let ch = self.open_shell().await?;
+                *guard = Some(ch);
+                self.exec_on_locked(&mut guard, &build_payload, max_bytes, timeout)
+                    .await
+                    .map_err(RelayExecError::into_message)
+            }
+            Err(err) => Err(err.into_message()),
+        }
+    }
+
+    async fn exec_on_locked(
+        &self,
+        guard: &mut Option<russh::Channel<russh::client::Msg>>,
+        build_payload: &impl Fn(&str) -> String,
+        max_bytes: usize,
+        timeout: Duration,
+    ) -> Result<RelayExecOutput, RelayExecError> {
+        let ch = guard.as_mut().ok_or(RelayExecError::ChannelClosed)?;
+        let nonce = gen_relay_nonce();
+        let payload = build_payload(&nonce);
+
+        for chunk in payload.as_bytes().chunks(4096) {
+            if ch.data_bytes(chunk.to_vec()).await.is_err() {
+                if let Some(old) = guard.take() {
+                    let _ = old.close().await;
+                }
+                return Err(RelayExecError::ChannelClosed);
+            }
+        }
+
+        let mut parser = RelayFrameParser::new(&nonce, max_bytes);
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if tokio::time::Instant::now() >= deadline {
+                if let Some(old) = guard.take() {
+                    let _ = old.close().await;
+                }
+                return Err(RelayExecError::Message(format!(
+                    "Command timed out after {}s on relay session (channel reset for subsequent commands).",
+                    timeout.as_secs()
+                )));
+            }
+            tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => {
+                    if let Some(old) = guard.take() {
+                        let _ = old.close().await;
+                    }
+                    return Err(RelayExecError::Message(format!(
+                        "Command timed out after {}s on relay session (channel reset for subsequent commands).",
+                        timeout.as_secs()
+                    )));
+                }
+                msg = ch.wait() => {
+                    match msg {
+                        Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
+                            let stripped = strip_ansi(&data);
+                            if let Some(result) = parser.push(&stripped) {
+                                return Ok(result);
+                            }
+                        }
+                        Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => {
+                            let _ = guard.take();
+                            return Err(RelayExecError::ChannelClosed);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) async fn disconnect(&self) {
+        let mut guard = self.channel.lock().await;
+        if let Some(ch) = guard.take() {
+            let _ = ch.eof().await;
+            let _ = ch.close().await;
+        }
+        drop(guard);
+        let _ = self
+            .jump_ssh
+            .disconnect(Disconnect::ByApplication, "", "en")
+            .await;
+    }
 }
 
 async fn exec_relay_docker_logs(
@@ -2424,6 +3401,27 @@ async fn poll_relay_telemetry_loop(
                         let _ = log_req.reply.send(result);
                     });
                 }
+                SshControlRequest::DockerLogsStream(stream_req) => {
+                    let log_session = Arc::clone(&session);
+                    let log_relay_commands = relay_commands.clone();
+                    let log_relay_password = relay_password.clone();
+                    let log_target_cmd = target_cmd.clone();
+                    let log_target_password = target_password.clone();
+                    tokio::spawn(async move {
+                        stream_relay_docker_logs(
+                            log_session,
+                            log_relay_commands,
+                            log_relay_password,
+                            log_target_cmd,
+                            log_target_password,
+                            &stream_req.container,
+                            stream_req.tail,
+                            stream_req.timestamps,
+                            stream_req.events,
+                        )
+                        .await;
+                    });
+                }
                 SshControlRequest::ExecCommand(exec_req) => {
                     let _ = exec_req.reply.send(Err(
                         "Remote command execution is unavailable on relay sessions.".to_owned(),
@@ -2443,12 +3441,12 @@ async fn poll_relay_telemetry_loop(
     tokio::join!(monitor, controls);
 }
 
-async fn wait_headless_prompt(
+async fn wait_headless_prompt_result(
     ch: &mut russh::Channel<russh::client::Msg>,
     sent_cmd: Option<&str>,
     password: Option<&str>,
     timeout: Duration,
-) -> bool {
+) -> Result<(), String> {
     let mut buf = String::new();
     let mut pw_sent = false;
     let mut saw_output = false;
@@ -2460,24 +3458,45 @@ async fn wait_headless_prompt(
             None => buf.as_str(),
         };
 
+        if sent_cmd.is_some() && is_host_key_prompt(effective) {
+            return Err(
+                "remote host key is not yet trusted on the jump host; connect once in an interactive Portus terminal to trust it, then retry"
+                    .to_owned(),
+            );
+        }
+
         if is_password_prompt(effective) {
             if pw_sent {
-                return false;
+                return Err("authentication failed (saved password was rejected)".to_owned());
             }
             let Some(pw) = password.filter(|p| !p.is_empty()) else {
-                return false;
+                return Err(
+                    "password prompt encountered, but no saved password is configured".to_owned(),
+                );
             };
             pw_sent = true;
             let payload = format!("{pw}\r");
             if ch.data_bytes(payload.into_bytes()).await.is_err() {
-                return false;
+                return Err("relay channel closed while sending password".to_owned());
             }
             buf.clear();
             continue;
         }
 
-        if pw_sent && is_relay_auth_failure(effective) {
-            return false;
+        if sent_cmd.is_some() && is_relay_auth_failure(effective) {
+            return Err(
+                "authentication failed (check saved relay/target credentials or key permissions)"
+                    .to_owned(),
+            );
+        }
+
+        if sent_cmd.is_some() && is_ssh_connect_failure(effective) {
+            let detail = effective
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty() && is_ssh_connect_failure(line))
+                .unwrap_or("SSH connection failed");
+            return Err(detail.to_owned());
         }
 
         let prompt_ready = is_shell_prompt(effective);
@@ -2492,7 +3511,10 @@ async fn wait_headless_prompt(
 
         tokio::select! {
             _ = tokio::time::sleep_until(sleep_until) => {
-                return prompt_ready || (sent_cmd.is_none() && saw_output);
+                if prompt_ready || (sent_cmd.is_none() && saw_output) {
+                    return Ok(());
+                }
+                return Err(format!("timed out after {}s waiting for shell prompt", timeout.as_secs()));
             }
             msg = ch.wait() => {
                 match msg {
@@ -2501,7 +3523,7 @@ async fn wait_headless_prompt(
                         append_tail(&mut buf, &strip_ansi(&data), 4096);
                     }
                     Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => {
-                        return false;
+                        return Err("relay SSH channel closed unexpectedly".to_owned());
                     }
                     _ => {}
                 }
@@ -3555,5 +4577,281 @@ mod tests {
         local_terminate.mark_terminated();
         let _ = local_terminate.on_channel_msg(Some(&ChannelMsg::Close));
         assert!(!local_terminate.is_clean_remote_exit());
+    }
+}
+
+#[cfg(test)]
+mod log_stream_tests {
+    use super::*;
+
+    fn drained(a: &mut LogStreamAssembler) -> String {
+        let mut out = String::new();
+        while let Some(text) = a.drain() {
+            out.push_str(&text);
+        }
+        out
+    }
+
+    #[test]
+    fn direct_stream_emits_text_and_exit_marker_code() {
+        let mut a = LogStreamAssembler::new(false);
+        a.feed(b"hello ");
+        assert_eq!(drained(&mut a), "hello ");
+        a.feed(b"world\n");
+        assert_eq!(drained(&mut a), "world\n");
+        // Exit marker split across chunks still yields the code.
+        a.feed(b"line\n\n__BWK_STREA");
+        assert_eq!(drained(&mut a), "line\n\n");
+        a.feed(b"M_E__0\n");
+        assert_eq!(drained(&mut a), "");
+        assert!(a.finished);
+        assert_eq!(a.take_end_code(), Some(0));
+    }
+
+    #[test]
+    fn relay_stream_skips_text_before_begin_marker() {
+        let mut a = LogStreamAssembler::new(true);
+        a.feed(b"Last login: ... \r\nsome-junk\r\n__BWK_LO");
+        assert_eq!(drained(&mut a), "");
+        assert!(!a.started);
+        a.feed(b"G_B__\r\n2026-01-01 boot\r\n");
+        assert_eq!(drained(&mut a), "2026-01-01 boot\r\n");
+        a.feed(b"more\r\n\r\n__BWK_STREAM_E__");
+        assert_eq!(drained(&mut a), "more\r\n\r\n");
+        a.feed(b"127\n");
+        assert_eq!(drained(&mut a), "");
+        assert!(a.finished);
+        assert_eq!(a.take_end_code(), Some(127));
+    }
+
+    #[test]
+    fn ansi_escapes_split_across_chunks_are_stripped() {
+        let mut a = LogStreamAssembler::new(false);
+        a.feed(b"\x1b[31m");
+        assert_eq!(drained(&mut a), "");
+        a.feed(b"red\x1b[0m done\n");
+        assert_eq!(drained(&mut a), "red done\n");
+    }
+
+    #[test]
+    fn utf8_split_across_chunks_survives() {
+        let word = "容器\n";
+        let bytes = word.as_bytes();
+        let (head, tail) = bytes.split_at(4); // splits the first 3-byte char
+        let mut a = LogStreamAssembler::new(false);
+        a.feed(head);
+        assert_eq!(drained(&mut a), "容"); // first char was already complete
+        a.feed(tail);
+        assert_eq!(drained(&mut a), "器\n");
+    }
+
+    #[test]
+    fn flush_emits_buffer_without_waiting_for_more_chunks() {
+        let mut a = LogStreamAssembler::new(false);
+        a.feed(b"partial line with __");
+        // "__" could be the start of the end marker, so it stays held back.
+        assert_eq!(drained(&mut a), "partial line with ");
+        a.feed(b" prefix\n");
+        assert_eq!(drained(&mut a), "__ prefix\n");
+        assert_eq!(a.flush(), None);
+
+        let mut a = LogStreamAssembler::new(false);
+        a.feed(b"ends with __");
+        let _ = drained(&mut a);
+        assert_eq!(a.flush().as_deref(), Some("__"));
+        assert!(a.finished);
+    }
+
+    #[test]
+    fn relay_frame_parser_handles_exact_output_exit_code_and_truncation() {
+        // Output with trailing newline + indentation + CRLF + prompt before begin marker.
+        let mut p = RelayFrameParser::new("deadbeef", 1024);
+        assert!(p.push("admin@ai2:~$ __PORTUS_BEGIN_dead").is_none());
+        assert!(p.push("beef__\r\n  line1\r\nline2\r\n\r\n__PORTUS_END_dead").is_none());
+        let res = p.push("beef__:0\r\n").expect("frame should complete");
+        assert_eq!(res.exit_code, Some(0));
+        assert_eq!(res.output, "  line1\nline2\n");
+
+        // Output without trailing newline.
+        let mut p = RelayFrameParser::new("1122", 1024);
+        let res = p
+            .push("\n__PORTUS_BEGIN_1122__\nno-newline\n__PORTUS_END_1122__:42\n")
+            .expect("frame should complete");
+        assert_eq!(res.exit_code, Some(42));
+        assert_eq!(res.output, "no-newline");
+
+        // Empty output.
+        let mut p = RelayFrameParser::new("3344", 1024);
+        let res = p
+            .push("__PORTUS_BEGIN_3344__\n\n__PORTUS_END_3344__:0\n")
+            .expect("frame should complete");
+        assert_eq!(res.exit_code, Some(0));
+        assert_eq!(res.output, "");
+
+        // Truncated output still finds end marker and preserves exit code.
+        let mut p = RelayFrameParser::new("5566", 16);
+        assert!(p.push("__PORTUS_BEGIN_5566__\n").is_none());
+        for _ in 0..20 {
+            assert!(p.push("0123456789abcdef\n").is_none());
+        }
+        let res = p
+            .push("\n__PORTUS_END_5566__:7\n")
+            .expect("truncated frame should still complete");
+        assert_eq!(res.exit_code, Some(7));
+        assert_eq!(res.output.len(), 16);
+    }
+
+    #[test]
+    fn relay_exec_payload_runs_cleanly_in_posix_sh_and_isolates_exit() {
+        let nonce = "a1b2c3d4";
+        let cmd = "printf '  hello \"world\"\\n'; echo 'second line' >&2; exit 7";
+        let payload = build_relay_exec_payload(cmd, nonce).replace('\r', "\n");
+        let script = format!("{payload}\necho STILL_ALIVE\n");
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&script)
+            .output()
+            .expect("sh should execute");
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(combined.contains("STILL_ALIVE"), "subshell exit must not kill parent shell: {combined}");
+        let mut parser = RelayFrameParser::new(nonce, 4096);
+        let parsed = parser.push(&combined).expect("should parse sh output");
+        assert_eq!(parsed.exit_code, Some(7));
+        assert_eq!(parsed.output, "  hello \"world\"\nsecond line\n");
+    }
+
+    #[test]
+    fn relay_exec_payload_large_command_uses_heredoc_and_runs() {
+        let nonce = "f0e1d2c3";
+        let padding = "# ".to_owned() + &"x".repeat(2400) + "\n";
+        let cmd = format!("{padding}echo LARGE_OK");
+        let payload = build_relay_exec_payload(&cmd, nonce);
+        assert!(payload.contains("__PORTUS_EOF_f0e1d2c3__"));
+        assert!(payload.split('\r').all(|line| line.len() < 512));
+
+        let script = payload.replace('\r', "\n");
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&script)
+            .output()
+            .expect("sh should execute large payload");
+        let combined = String::from_utf8_lossy(&out.stdout).into_owned();
+        let mut parser = RelayFrameParser::new(nonce, 4096);
+        let parsed = parser.push(&combined).expect("should parse large sh output");
+        assert_eq!(parsed.exit_code, Some(0));
+        assert_eq!(parsed.output, "LARGE_OK\n");
+    }
+
+    #[test]
+    fn host_key_and_ssh_failure_detectors_match_expected_prompts() {
+        assert!(is_host_key_prompt(
+            "The authenticity of host 'hw-sh3-ai2' can't be established.\nAre you sure you want to continue connecting (yes/no/[fingerprint])?"
+        ));
+        assert!(is_ssh_connect_failure(
+            "ssh: Could not resolve hostname hw-sh3-ai99: Name or service not known"
+        ));
+        assert!(is_ssh_connect_failure("ssh: connect to host 10.0.0.2 port 22: Connection refused"));
+        assert!(!is_ssh_connect_failure("Welcome to Ubuntu 22.04 LTS"));
+    }
+
+    #[test]
+    fn relay_dir_listing_parses_json_and_tsv_and_runs_locally() {
+        let parsed_json = parse_relay_dir_listing(
+            r#"JSON:[{"name":"alpha","is_dir":true,"size":4096,"permissions":16877},{"name":"a.txt","is_dir":false,"size":12,"permissions":33188}]"#,
+        )
+        .expect("json listing should parse");
+        assert_eq!(parsed_json.len(), 2);
+        assert!(parsed_json[0].is_dir);
+        assert_eq!(parsed_json[0].permissions, Some(16877));
+        assert_eq!(parsed_json[1].name, "a.txt");
+        assert_eq!(parsed_json[1].size, 12);
+
+        let parsed_tsv = parse_relay_dir_listing("TSV:1\t4096\t41ed\tsub dir\nTSV:0\t7\tnone\tfile.txt\n")
+            .expect("tsv listing should parse");
+        assert_eq!(parsed_tsv.len(), 2);
+        assert_eq!(parsed_tsv[0].name, "sub dir");
+        assert!(parsed_tsv[0].is_dir);
+        assert_eq!(parsed_tsv[0].permissions, Some(0x41ed));
+        assert_eq!(parsed_tsv[1].name, "file.txt");
+        assert_eq!(parsed_tsv[1].permissions, None);
+
+        // Execute list_dir, write_file, read_file payloads end-to-end against local /bin/sh.
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join("nested")).unwrap();
+        let file_path = dir.path().join("hello world.txt");
+        let file_str = file_path.to_str().unwrap();
+
+        // 1. Write content with CRLF, quotes, unicode, and special chars.
+        let sample = "line1\r\n  'quoted' \"$VAR\" 中文\n".as_bytes();
+        let w_nonce = "w12345";
+        let w_script = build_relay_write_file_payload(file_str, sample, w_nonce).replace('\r', "\n");
+        let w_out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&w_script)
+            .output()
+            .expect("write sh should run");
+        let mut wp = RelayFrameParser::new(w_nonce, 4096);
+        let w_res = wp
+            .push(&String::from_utf8_lossy(&w_out.stdout))
+            .expect("write frame should parse");
+        assert_eq!(w_res.exit_code, Some(0), "write error: {}", w_res.output);
+        assert_eq!(std::fs::read(&file_path).unwrap(), sample);
+
+        // 2. Read content back via base64 read_file command.
+        let r_nonce = "r12345";
+        let r_cmd = build_relay_read_file_command(file_str, 1024);
+        let r_script = build_relay_exec_payload(&r_cmd, r_nonce).replace('\r', "\n");
+        let r_out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&r_script)
+            .output()
+            .expect("read sh should run");
+        let mut rp = RelayFrameParser::new(r_nonce, 8192);
+        let r_res = rp
+            .push(&String::from_utf8_lossy(&r_out.stdout))
+            .expect("read frame should parse");
+        assert_eq!(r_res.exit_code, Some(0));
+        let cleaned: String = r_res.output.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(cleaned.as_bytes())
+            .expect("base64 decode");
+        assert_eq!(decoded, sample);
+
+        // 3. List directory via list_dir command.
+        let l_nonce = "l12345";
+        let l_cmd = build_relay_list_dir_command(dir.path().to_str().unwrap());
+        let l_script = build_relay_exec_payload(&l_cmd, l_nonce).replace('\r', "\n");
+        let l_out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&l_script)
+            .output()
+            .expect("list sh should run");
+        let mut lp = RelayFrameParser::new(l_nonce, 16384);
+        let l_res = lp
+            .push(&String::from_utf8_lossy(&l_out.stdout))
+            .expect("list frame should parse");
+        assert_eq!(l_res.exit_code, Some(0), "list error: {}", l_res.output);
+        let entries = parse_relay_dir_listing(&l_res.output).expect("parse dir");
+        assert!(entries.iter().any(|e| e.name == "nested" && e.is_dir));
+        assert!(entries.iter().any(|e| e.name == "hello world.txt" && !e.is_dir && e.size == sample.len() as u64));
+
+        // 4. Write empty file.
+        let e_nonce = "e12345";
+        let e_script = build_relay_write_file_payload(file_str, b"", e_nonce).replace('\r', "\n");
+        let e_out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&e_script)
+            .output()
+            .expect("empty write sh should run");
+        let mut ep = RelayFrameParser::new(e_nonce, 4096);
+        let e_res = ep
+            .push(&String::from_utf8_lossy(&e_out.stdout))
+            .expect("empty write frame should parse");
+        assert_eq!(e_res.exit_code, Some(0));
+        assert_eq!(std::fs::read(&file_path).unwrap(), b"");
     }
 }

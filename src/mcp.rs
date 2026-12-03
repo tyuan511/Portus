@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rand::Rng as _;
-use russh::{ChannelMsg, Disconnect, client};
+use russh::{ChannelMsg, client};
 use russh_sftp::client::SftpSession;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -16,9 +16,12 @@ use crate::settings::{
     HostProfile, HostProtocol, Language, McpGuardAction, McpGuardRule, McpHostGrant, McpSettings,
     Settings, SettingsStore,
 };
-use crate::ssh::{ClientHandler, SshUiEvent, connect_target, runtime as ssh_runtime};
+use crate::ssh::{
+    ClientHandler, McpSshSession, SshUiEvent, connect_mcp_target, runtime as ssh_runtime,
+};
 
 const MAX_READ_BYTES: usize = 256 * 1024;
+const RELAY_COMMAND_TIMEOUT_SECS: u64 = 60;
 pub(crate) const APPROVAL_TIMEOUT_SECS: u64 = 180;
 pub(crate) const MAX_AUDIT_SESSIONS: usize = 64;
 
@@ -233,7 +236,7 @@ struct ActiveSessionEntry {
     expires_at: Instant,
     cmds: u32,
     started: String,
-    ssh: Arc<client::Handle<ClientHandler>>,
+    ssh: McpSshSession,
 }
 
 struct ServerInner {
@@ -378,7 +381,7 @@ impl McpServer {
             self.close_session(&sess.id);
             let ssh = sess.ssh;
             ssh_runtime().spawn(async move {
-                let _ = ssh.disconnect(Disconnect::ByApplication, "", "en").await;
+                ssh.disconnect().await;
             });
         }
     }
@@ -409,10 +412,7 @@ impl McpServer {
                 .collect()
         };
         for sess in sessions {
-            let _ = sess
-                .ssh
-                .disconnect(Disconnect::ByApplication, "", "en")
-                .await;
+            sess.ssh.disconnect().await;
             self.close_session(&sess.id);
         }
     }
@@ -443,7 +443,7 @@ impl McpServer {
         self.close_session(session_id);
         if let Some(ssh) = ssh {
             ssh_runtime().spawn(async move {
-                let _ = ssh.disconnect(Disconnect::ByApplication, "", "en").await;
+                ssh.disconnect().await;
             });
         }
     }
@@ -717,7 +717,6 @@ impl McpServer {
             ));
         }
 
-        let resolved = settings.resolve_host_auth(&host);
         let (ssh_tx, ssh_rx) = async_channel::unbounded::<SshUiEvent>();
         // Auto-decline interactive prompts in headless MCP connections unless host key is already known.
         tokio::spawn(async move {
@@ -728,9 +727,10 @@ impl McpServer {
             }
         });
 
-        let handle = connect_target(&resolved, &settings.hosts, &ssh_tx)
+        let ssh = connect_mcp_target(&host, settings, &ssh_tx)
             .await
             .map_err(|e| format!("Failed to connect to '{}': {e}", host.name))?;
+        let mode = ssh.mode();
 
         let session_id = gen_session_id();
         let ttl_mins = settings.mcp.session_ttl_mins.max(5);
@@ -749,7 +749,7 @@ impl McpServer {
                     expires_at: Instant::now() + Duration::from_secs(u64::from(ttl_mins) * 60),
                     cmds: 0,
                     started: started.clone(),
-                    ssh: Arc::new(handle),
+                    ssh,
                 },
             );
             push_audit_event_locked(
@@ -764,7 +764,7 @@ impl McpServer {
                     summary: format!("签发会话 (TTL {ttl_mins}m)"),
                     verdict: AuditVerdict::Allow,
                     output: format!(
-                        "session_id={session_id} host={} grant={}",
+                        "session_id={session_id} host={} grant={} mode={mode}",
                         host.name,
                         grant.code()
                     ),
@@ -779,6 +779,8 @@ impl McpServer {
             "host": host.name,
             "grant": grant.code(),
             "ttl_minutes": ttl_mins,
+            "mode": mode,
+            "sftp_supported": true,
         }))
         .map_err(|e| e.to_string())
     }
@@ -816,10 +818,7 @@ impl McpServer {
         };
 
         self.close_session(session_id);
-        let _ = sess
-            .ssh
-            .disconnect(Disconnect::ByApplication, "", "en")
-            .await;
+        sess.ssh.disconnect().await;
         Ok(format!("Session {session_id} closed."))
     }
 
@@ -997,52 +996,67 @@ impl McpServer {
         &self,
         settings: &Settings,
         session_id: &str,
-        ssh: &Arc<client::Handle<ClientHandler>>,
+        ssh: &McpSshSession,
         client_name: &str,
         host_name: &str,
         tool_name: &str,
         command: &str,
         verdict: AuditVerdict,
     ) -> Result<String, String> {
-        let mut ch = ssh
-            .channel_open_session()
-            .await
-            .map_err(|e| format!("Failed to open SSH exec channel: {e}"))?;
-        ch.exec(true, command)
-            .await
-            .map_err(|e| format!("Failed to exec command: {e}"))?;
+        let (mut combined, exit_code) = match ssh {
+            McpSshSession::Direct(handle) => {
+                let mut ch = handle
+                    .channel_open_session()
+                    .await
+                    .map_err(|e| format!("Failed to open SSH exec channel: {e}"))?;
+                ch.exec(true, command)
+                    .await
+                    .map_err(|e| format!("Failed to exec command: {e}"))?;
 
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        let mut exit_code: Option<u32> = None;
+                let mut stdout = Vec::new();
+                let mut stderr = Vec::new();
+                let mut exit_code: Option<u32> = None;
 
-        while let Some(msg) = ch.wait().await {
-            match msg {
-                ChannelMsg::Data { data } => {
-                    if stdout.len() < MAX_READ_BYTES {
-                        stdout.extend_from_slice(&data);
+                while let Some(msg) = ch.wait().await {
+                    match msg {
+                        ChannelMsg::Data { data } => {
+                            if stdout.len() < MAX_READ_BYTES {
+                                stdout.extend_from_slice(&data);
+                            }
+                        }
+                        ChannelMsg::ExtendedData { data, .. } => {
+                            if stderr.len() < MAX_READ_BYTES {
+                                stderr.extend_from_slice(&data);
+                            }
+                        }
+                        ChannelMsg::ExitStatus { exit_status } => {
+                            exit_code = Some(exit_status);
+                        }
+                        ChannelMsg::Eof | ChannelMsg::Close => break,
+                        _ => {}
                     }
                 }
-                ChannelMsg::ExtendedData { data, .. } => {
-                    if stderr.len() < MAX_READ_BYTES {
-                        stderr.extend_from_slice(&data);
-                    }
-                }
-                ChannelMsg::ExitStatus { exit_status } => {
-                    exit_code = Some(exit_status);
-                }
-                ChannelMsg::Eof | ChannelMsg::Close => break,
-                _ => {}
-            }
-        }
 
-        let mut combined = String::from_utf8_lossy(&stdout).into_owned();
-        if !stderr.is_empty() {
-            if !combined.is_empty() && !combined.ends_with('\n') {
-                combined.push('\n');
+                let mut combined = String::from_utf8_lossy(&stdout).into_owned();
+                if !stderr.is_empty() {
+                    if !combined.is_empty() && !combined.ends_with('\n') {
+                        combined.push('\n');
+                    }
+                    combined.push_str(&String::from_utf8_lossy(&stderr));
+                }
+                (combined, exit_code)
             }
-            combined.push_str(&String::from_utf8_lossy(&stderr));
-        }
+            McpSshSession::Relay(relay) => {
+                let res = relay
+                    .exec_command(
+                        command,
+                        MAX_READ_BYTES,
+                        Duration::from_secs(RELAY_COMMAND_TIMEOUT_SECS),
+                    )
+                    .await?;
+                (res.output, res.exit_code)
+            }
+        };
         if settings.mcp.mask_secrets {
             combined = mask_secrets_text(&combined);
         }
@@ -1106,26 +1120,42 @@ impl McpServer {
         let (ssh, host_name, _) = self.lookup_active_session(session_id).await?;
         let client_name = self.session_client(session_id);
 
-        let sftp = open_sftp_session(&ssh).await?;
-        let dir = sftp
-            .read_dir(path)
-            .await
-            .map_err(|e| format!("sftp_list failed: {e}"))?;
-        let entries: Vec<Value> = dir
-            .filter_map(|e| {
-                let name = e.file_name();
-                if name == "." || name == ".." {
-                    return None;
-                }
-                let meta = e.metadata();
-                Some(json!({
-                    "name": name,
-                    "is_dir": meta.is_dir(),
-                    "size": meta.size.unwrap_or(0),
-                    "permissions": meta.permissions,
-                }))
-            })
-            .collect();
+        let entries: Vec<Value> = match &ssh {
+            McpSshSession::Direct(handle) => {
+                let sftp = open_sftp_session(handle).await?;
+                let dir = sftp
+                    .read_dir(path)
+                    .await
+                    .map_err(|e| format!("sftp_list failed: {e}"))?;
+                dir.filter_map(|e| {
+                    let name = e.file_name();
+                    if name == "." || name == ".." {
+                        return None;
+                    }
+                    let meta = e.metadata();
+                    Some(json!({
+                        "name": name,
+                        "is_dir": meta.is_dir(),
+                        "size": meta.size.unwrap_or(0),
+                        "permissions": meta.permissions,
+                    }))
+                })
+                .collect()
+            }
+            McpSshSession::Relay(relay) => relay
+                .list_dir(path, Duration::from_secs(RELAY_COMMAND_TIMEOUT_SECS))
+                .await?
+                .into_iter()
+                .map(|entry| {
+                    json!({
+                        "name": entry.name,
+                        "is_dir": entry.is_dir,
+                        "size": entry.size,
+                        "permissions": entry.permissions,
+                    })
+                })
+                .collect(),
+        };
 
         let _ = settings;
         let out = serde_json::to_string_pretty(&json!({ "path": path, "entries": entries }))
@@ -1158,24 +1188,38 @@ impl McpServer {
         let (ssh, host_name, _) = self.lookup_active_session(session_id).await?;
         let client_name = self.session_client(session_id);
 
-        let sftp = open_sftp_session(&ssh).await?;
-        let mut file = sftp
-            .open(path)
-            .await
-            .map_err(|e| format!("sftp_read failed: {e}"))?;
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 8192];
-        while buf.len() < MAX_READ_BYTES {
-            let n = file
-                .read(&mut chunk)
-                .await
-                .map_err(|e| format!("sftp_read failed: {e}"))?;
-            if n == 0 {
-                break;
+        let buf = match &ssh {
+            McpSshSession::Direct(handle) => {
+                let sftp = open_sftp_session(handle).await?;
+                let mut file = sftp
+                    .open(path)
+                    .await
+                    .map_err(|e| format!("sftp_read failed: {e}"))?;
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 8192];
+                while buf.len() < MAX_READ_BYTES {
+                    let n = file
+                        .read(&mut chunk)
+                        .await
+                        .map_err(|e| format!("sftp_read failed: {e}"))?;
+                    if n == 0 {
+                        break;
+                    }
+                    let take = (MAX_READ_BYTES - buf.len()).min(n);
+                    buf.extend_from_slice(&chunk[..take]);
+                }
+                buf
             }
-            let take = (MAX_READ_BYTES - buf.len()).min(n);
-            buf.extend_from_slice(&chunk[..take]);
-        }
+            McpSshSession::Relay(relay) => {
+                relay
+                    .read_file(
+                        path,
+                        MAX_READ_BYTES,
+                        Duration::from_secs(RELAY_COMMAND_TIMEOUT_SECS),
+                    )
+                    .await?
+            }
+        };
 
         let mut text = String::from_utf8_lossy(&buf).into_owned();
         if settings.mcp.mask_secrets {
@@ -1237,17 +1281,30 @@ impl McpServer {
             AuditVerdict::Allow
         };
 
-        let sftp = open_sftp_session(&ssh).await?;
-        let mut file = sftp
-            .create(path)
-            .await
-            .map_err(|e| format!("sftp_write failed: {e}"))?;
-        file.write_all(content.as_bytes())
-            .await
-            .map_err(|e| format!("sftp_write failed: {e}"))?;
-        file.flush()
-            .await
-            .map_err(|e| format!("sftp_write failed: {e}"))?;
+        match &ssh {
+            McpSshSession::Direct(handle) => {
+                let sftp = open_sftp_session(handle).await?;
+                let mut file = sftp
+                    .create(path)
+                    .await
+                    .map_err(|e| format!("sftp_write failed: {e}"))?;
+                file.write_all(content.as_bytes())
+                    .await
+                    .map_err(|e| format!("sftp_write failed: {e}"))?;
+                file.flush()
+                    .await
+                    .map_err(|e| format!("sftp_write failed: {e}"))?;
+            }
+            McpSshSession::Relay(relay) => {
+                relay
+                    .write_file(
+                        path,
+                        content.as_bytes(),
+                        Duration::from_secs(RELAY_COMMAND_TIMEOUT_SECS),
+                    )
+                    .await?;
+            }
+        }
 
         let msg = format!("Wrote {} bytes to {path}", content.len());
         if verdict == AuditVerdict::Approved {
@@ -1272,7 +1329,7 @@ impl McpServer {
     async fn lookup_active_session(
         &self,
         session_id: &str,
-    ) -> Result<(Arc<client::Handle<ClientHandler>>, String, McpHostGrant), String> {
+    ) -> Result<(McpSshSession, String, McpHostGrant), String> {
         self.reap_expired_sessions();
         let (ssh, host_id, host_name) = {
             let inner = self.lock();
@@ -1281,7 +1338,7 @@ impl McpServer {
                 .get(session_id)
                 .ok_or_else(|| format!("Invalid or expired session_id: {session_id}"))?;
             (
-                Arc::clone(&sess.ssh),
+                sess.ssh.clone(),
                 sess.host_id,
                 sess.host_name.clone(),
             )
@@ -1431,8 +1488,8 @@ impl McpServer {
     }
 }
 
-async fn open_sftp_session(ssh: &Arc<client::Handle<ClientHandler>>) -> Result<SftpSession, String> {
-    let channel = ssh
+async fn open_sftp_session(handle: &Arc<client::Handle<ClientHandler>>) -> Result<SftpSession, String> {
+    let channel = handle
         .channel_open_session()
         .await
         .map_err(|e| format!("Failed to open SFTP channel: {e}"))?;

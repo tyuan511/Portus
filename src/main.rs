@@ -147,6 +147,7 @@ fn main() {
                     appears_transparent: cfg!(target_os = "macos"),
                     ..Default::default()
                 }),
+                app_owns_titlebar_drag: cfg!(target_os = "macos"),
                 window_min_size: Some(size(px(680.), px(400.))),
                 ..Default::default()
             },

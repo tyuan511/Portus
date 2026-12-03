@@ -763,6 +763,17 @@ impl TerminalSession {
             .map(|ctrl| ctrl.fetch_docker_logs(container, tail, timestamps))
     }
 
+    pub fn stream_docker_logs(
+        &self,
+        container: String,
+        tail: usize,
+        timestamps: bool,
+    ) -> Option<tokio::sync::mpsc::UnboundedReceiver<Result<String, String>>> {
+        self.ssh_control
+            .as_ref()
+            .map(|ctrl| ctrl.stream_docker_logs(container, tail, timestamps))
+    }
+
     pub fn exec_remote_command(
         &self,
         command: String,

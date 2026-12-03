@@ -6,14 +6,14 @@ use std::sync::Arc;
 use gpui_kit::{
     App, AppContext as _, ClipboardItem, Context, DragMoveEvent, ElementId, Entity, FocusHandle,
     FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
-    ParentElement as _, Pixels, Point, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window,
+    ParentElement as _, Pixels, Point, Render, ScrollHandle, ScrollWheelEvent, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, anchored,
     component::{
         Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Input, InputEvent, InputState},
     },
-    div, px, rgb, rgba, transparent_black,
+    deferred, div, px, rgb, rgba, transparent_black,
 };
 use gpui_terminal::TerminalProgress;
 
@@ -76,6 +76,12 @@ struct DockerLogsState {
     container_running: bool,
     tail: usize,
     timestamps: bool,
+    /// Live-follow the container: stream via `docker logs --follow`.
+    live: bool,
+    /// Stick to the bottom of the log view as new lines arrive.
+    follow: bool,
+    scroll: ScrollHandle,
+    stream_task: Option<Task<()>>,
     loading: bool,
     error: Option<String>,
     logs: String,
@@ -159,6 +165,7 @@ pub struct Workspace {
     tab_scroll: ScrollHandle,
     dragging_tab_id: Option<u64>,
     tab_drop_target: Option<TabDropTarget>,
+    tab_context_menu: Option<(u64, Point<Pixels>)>,
     settings: Entity<SettingsStore>,
     session_writer: Option<SessionWriter>,
     hosts: Option<Entity<HostsPage>>,
@@ -610,6 +617,7 @@ impl Workspace {
             tab_scroll: ScrollHandle::new(),
             dragging_tab_id: None,
             tab_drop_target: None,
+            tab_context_menu: None,
             settings,
             session_writer,
             hosts: None,
@@ -1711,6 +1719,7 @@ impl Workspace {
         }
         self.dragging_tab_id = None;
         self.tab_drop_target = None;
+        self.tab_context_menu = None;
         if index == self.active {
             self.telemetry_open = false;
         }
@@ -1784,6 +1793,156 @@ impl Workspace {
             target_id,
             insert_after,
         })
+    }
+
+    fn open_tab_context_menu(&mut self, tab_id: u64, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        self.tab_context_menu = Some((tab_id, pos));
+        self.new_tab_menu_open = false;
+        self.telemetry_open = false;
+        cx.notify();
+    }
+
+    fn close_tab_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.tab_context_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn duplicate_tab(&mut self, tab_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            return;
+        };
+        let (host_opt, cwd) = {
+            let tab = &self.tabs[idx];
+            tab.panes
+                .get(tab.active_pane)
+                .or_else(|| tab.panes.first())
+                .map(|p| {
+                    let t = p.terminal.read(cx);
+                    (t.host_profile().cloned(), t.cwd().map(PathBuf::from))
+                })
+                .unwrap_or((None, None))
+        };
+        let cfg = self.terminal_config.clone();
+        let terminal = if let Some(host) = host_opt {
+            let (resolved, route) = SshRoute::prepare(&host, &self.settings.read(cx).current);
+            cx.new(|cx| TerminalSession::ssh(cfg, resolved, route, window, cx))
+        } else {
+            let shell = self.settings.read(cx).current.shell.clone();
+            cx.new(|cx| TerminalSession::local_with_cwd(cfg, &shell, cwd, cx))
+        };
+        let pane = self.make_pane(terminal.clone(), window, cx);
+        let id = self.alloc_tab_id();
+        let insert_idx = idx + 1;
+        self.tabs.insert(
+            insert_idx,
+            Tab {
+                id,
+                panes: vec![pane],
+                active_pane: 0,
+            },
+        );
+        self.active = insert_idx;
+        self.in_vault = false;
+        self.telemetry_open = false;
+        terminal.read(cx).focus_handle().focus(window, cx);
+        self.sync_file_drawer(window, cx);
+        self.sync_agent_bus(cx);
+        self.save_session(cx);
+        cx.notify();
+    }
+
+    fn toggle_split_for_tab(&mut self, tab_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            return;
+        };
+        self.select_tab(idx, window, cx);
+        self.toggle_split_pane(window, cx);
+    }
+
+    fn reconnect_tab(&mut self, tab_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            return;
+        };
+        self.select_tab(idx, window, cx);
+        if let Some(terminal) = self.active_terminal() {
+            terminal.update(cx, |t, cx| t.reconnect(window, cx));
+        }
+    }
+
+    fn close_tab_by_id(&mut self, tab_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) {
+            self.close_tab(idx, window, cx);
+        }
+    }
+
+    fn close_other_tabs(&mut self, keep_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(keep_idx) = self.tabs.iter().position(|t| t.id == keep_id) else {
+            return;
+        };
+        if self.tabs.len() <= 1 {
+            return;
+        }
+        self.dragging_tab_id = None;
+        self.tab_drop_target = None;
+        self.tab_context_menu = None;
+        if self.active != keep_idx {
+            self.telemetry_open = false;
+        }
+        let mut kept = None;
+        for (idx, tab) in self.tabs.drain(..).enumerate() {
+            if idx == keep_idx {
+                kept = Some(tab);
+            } else {
+                for pane in tab.panes {
+                    pane.terminal.update(cx, |t, cx| t.shutdown(cx));
+                }
+            }
+        }
+        if let Some(tab) = kept {
+            self.tabs.push(tab);
+            self.active = 0;
+            if !self.in_vault {
+                self.restore_active_focus(window, cx);
+            }
+        } else {
+            self.active = 0;
+            self.in_vault = true;
+            self.telemetry_open = false;
+        }
+        self.sync_file_drawer(window, cx);
+        self.sync_agent_bus(cx);
+        self.save_session(cx);
+        cx.notify();
+    }
+
+    fn close_tabs_to_right(&mut self, tab_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            return;
+        };
+        if idx + 1 >= self.tabs.len() {
+            return;
+        }
+        self.dragging_tab_id = None;
+        self.tab_drop_target = None;
+        self.tab_context_menu = None;
+        if self.active > idx {
+            self.telemetry_open = false;
+        }
+        let removed: Vec<Tab> = self.tabs.drain(idx + 1..).collect();
+        for tab in removed {
+            for pane in tab.panes {
+                pane.terminal.update(cx, |t, cx| t.shutdown(cx));
+            }
+        }
+        self.active = active_after_close_right(self.active, idx);
+        if !self.in_vault {
+            self.restore_active_focus(window, cx);
+        }
+        self.sync_file_drawer(window, cx);
+        self.sync_agent_bus(cx);
+        self.save_session(cx);
+        cx.notify();
     }
 
     fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1912,6 +2071,7 @@ impl Workspace {
                         .rounded_full()
                         .bg(rgb(0xff5f57))
                         .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.close_window(window, cx);
                         })),
@@ -1923,6 +2083,7 @@ impl Workspace {
                         .rounded_full()
                         .bg(rgb(0xfebc2e))
                         .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(|_, window, _| window.minimize_window()),
                 )
                 .child(
@@ -1932,6 +2093,7 @@ impl Workspace {
                         .rounded_full()
                         .bg(rgb(0x28c840))
                         .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(|_, window, _| window.toggle_fullscreen()),
                 )
         });
@@ -1964,9 +2126,11 @@ impl Workspace {
             } else {
                 colors.secondary
             }))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, _, cx| {
                 this.in_vault = true;
                 this.telemetry_open = false;
+                this.tab_context_menu = None;
                 cx.notify();
             }))
             .child(Icon::Home.render(
@@ -1987,6 +2151,7 @@ impl Workspace {
             .id("session-tabs-strip")
             .flex_1()
             .min_w_0()
+            .h_full()
             .overflow_x_scroll()
             .track_scroll(&self.tab_scroll)
             .flex()
@@ -1996,6 +2161,13 @@ impl Workspace {
                 |this, event: &DragMoveEvent<DraggedTab>, _, cx| {
                     let dragged_id = event.drag(cx).tab_id;
                     let mut changed = false;
+                    if this.tab_context_menu.take().is_some() {
+                        changed = true;
+                    }
+                    if this.new_tab_menu_open {
+                        this.new_tab_menu_open = false;
+                        changed = true;
+                    }
                     if this.dragging_tab_id != Some(dragged_id) {
                         this.dragging_tab_id = Some(dragged_id);
                         changed = true;
@@ -2154,6 +2326,20 @@ impl Workspace {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();
                     })
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &gpui_kit::MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.open_tab_context_menu(tab_id, event.position, cx);
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.close_tab_by_id(tab_id, window, cx);
+                        }),
+                    )
                     .on_drag(drag_payload, |drag, _offset, _, cx| {
                         cx.new(|_| drag.clone())
                     })
@@ -2253,6 +2439,7 @@ impl Workspace {
                         transparent_black().into()
                     })
                     .hover(|s| s.bg(colors.surface_hover_glass()))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_drag_move::<DraggedTab>(cx.listener(
                         |this, event: &DragMoveEvent<DraggedTab>, _, cx| {
                             if !event.bounds.contains(&event.event.position) {
@@ -2282,6 +2469,7 @@ impl Workspace {
                         }
                     }))
                     .on_click(cx.listener(|this, event: &gpui_kit::ClickEvent, _, cx| {
+                        this.tab_context_menu = None;
                         this.new_tab_menu_open = !this.new_tab_menu_open;
                         this.new_tab_menu_pos = Some(event.position());
                         cx.notify();
@@ -2294,6 +2482,41 @@ impl Workspace {
                             colors.secondary
                         },
                     )),
+            )
+            .child(
+                div()
+                    .id("tab-strip-tail-drop")
+                    .flex_1()
+                    .min_w(px(12.))
+                    .h_full()
+                    .on_drag_move::<DraggedTab>(cx.listener(
+                        |this, event: &DragMoveEvent<DraggedTab>, _, cx| {
+                            if !event.bounds.contains(&event.event.position) {
+                                return;
+                            }
+                            let dragged_id = event.drag(cx).tab_id;
+                            let next_target = this
+                                .tabs
+                                .last()
+                                .and_then(|last| this.tab_drop_target_for(dragged_id, last.id, true));
+                            if this.tab_drop_target != next_target
+                                || this.dragging_tab_id != Some(dragged_id)
+                            {
+                                this.dragging_tab_id = Some(dragged_id);
+                                this.tab_drop_target = next_target;
+                                cx.notify();
+                            }
+                        },
+                    ))
+                    .on_drop::<DraggedTab>(cx.listener(|this, drag: &DraggedTab, _, cx| {
+                        if let Some(last_id) = this.tabs.last().map(|t| t.id) {
+                            this.reorder_tab(drag.tab_id, last_id, true, cx);
+                        } else {
+                            this.dragging_tab_id = None;
+                            this.tab_drop_target = None;
+                            cx.notify();
+                        }
+                    })),
             );
 
         let pill_bg = if self.quick_connect_open {
@@ -2336,6 +2559,7 @@ impl Workspace {
             .items_center()
             .justify_between()
             .gap(px(8.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, window, cx| {
                 this.toggle_quick_connect(window, cx);
             }))
@@ -2386,6 +2610,7 @@ impl Workspace {
                 .flex()
                 .items_center()
                 .gap(px(5.))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.jump_next_attention(window, cx);
                 }))
@@ -2622,11 +2847,209 @@ impl Workspace {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
                     this.new_tab_menu_open = false;
                     cx.notify();
                 }),
             )
             .child(menu)
+    }
+
+    fn render_tab_context_menu(
+        &self,
+        tab_id: u64,
+        pos: Point<Pixels>,
+        colors: Colors,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            return div().into_any_element();
+        };
+        let language = self.language;
+        let tab = &self.tabs[idx];
+        let is_split = tab.panes.len() > 1;
+        let active_term = tab
+            .panes
+            .get(tab.active_pane)
+            .or_else(|| tab.panes.first())
+            .map(|p| p.terminal.read(cx));
+        let is_ssh = active_term.is_some_and(|t| t.is_ssh());
+        let cwd = active_term.and_then(|t| t.cwd().map(str::to_owned));
+        let can_close_others = self.tabs.len() > 1;
+        let can_close_right = idx + 1 < self.tabs.len();
+
+        let menu_item = |id: &'static str, icon: Icon, label: &'static str, enabled: bool| {
+            let text_color = if enabled {
+                colors.foreground
+            } else {
+                colors.muted
+            };
+            let icon_color = if enabled {
+                colors.secondary
+            } else {
+                colors.muted
+            };
+            let mut row = div()
+                .id(id)
+                .h(px(28.))
+                .px(px(9.))
+                .rounded(px(6.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .text_size(px(12.5))
+                .text_color(rgb(text_color))
+                .child(icon.render(px(13.), icon_color))
+                .child(label);
+            if enabled {
+                row = row.cursor_pointer().hover(|s| s.bg(colors.accent_soft()));
+            }
+            row
+        };
+
+        let duplicate_row = menu_item(
+            "tab-ctx-duplicate",
+            Icon::Duplicate,
+            language.text("Duplicate Tab", "复制标签"),
+            true,
+        )
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.close_tab_context_menu(cx);
+            this.duplicate_tab(tab_id, window, cx);
+        }));
+
+        let split_row = menu_item(
+            "tab-ctx-split",
+            Icon::Split,
+            if is_split {
+                language.text("Close Split", "关闭分屏")
+            } else {
+                language.text("Split Pane", "左右分屏")
+            },
+            true,
+        )
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.close_tab_context_menu(cx);
+            this.toggle_split_for_tab(tab_id, window, cx);
+        }));
+
+        let reconnect_row = is_ssh.then(|| {
+            menu_item(
+                "tab-ctx-reconnect",
+                Icon::Refresh,
+                language.text("Reconnect", "重新连接"),
+                true,
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.close_tab_context_menu(cx);
+                this.reconnect_tab(tab_id, window, cx);
+            }))
+        });
+
+        let copy_cwd_row = cwd.map(|cwd| {
+            menu_item(
+                "tab-ctx-copy-cwd",
+                Icon::Copy,
+                language.text("Copy Working Directory", "复制工作目录"),
+                true,
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.close_tab_context_menu(cx);
+                cx.write_to_clipboard(ClipboardItem::new_string(cwd.clone()));
+                crate::notify::info(
+                    this.language
+                        .text("Working directory copied.", "已复制工作目录。"),
+                    window,
+                    cx,
+                );
+            }))
+        });
+
+        let close_row = menu_item(
+            "tab-ctx-close",
+            Icon::Close,
+            language.text("Close Tab", "关闭标签"),
+            true,
+        )
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.close_tab_context_menu(cx);
+            this.close_tab_by_id(tab_id, window, cx);
+        }));
+
+        let mut close_others_row = menu_item(
+            "tab-ctx-close-others",
+            Icon::Close,
+            language.text("Close Other Tabs", "关闭其他标签"),
+            can_close_others,
+        );
+        if can_close_others {
+            close_others_row = close_others_row.on_click(cx.listener(move |this, _, window, cx| {
+                this.close_tab_context_menu(cx);
+                this.close_other_tabs(tab_id, window, cx);
+            }));
+        }
+
+        let mut close_right_row = menu_item(
+            "tab-ctx-close-right",
+            Icon::Close,
+            language.text("Close Tabs to the Right", "关闭右侧标签"),
+            can_close_right,
+        );
+        if can_close_right {
+            close_right_row = close_right_row.on_click(cx.listener(move |this, _, window, cx| {
+                this.close_tab_context_menu(cx);
+                this.close_tabs_to_right(tab_id, window, cx);
+            }));
+        }
+
+        let menu_card = div()
+            .id("tab-context-menu")
+            .min_w(px(204.))
+            .p(px(5.))
+            .rounded(px(10.))
+            .bg(colors.popover_bg())
+            .border_1()
+            .border_color(colors.hairline_strong())
+            .shadow_xl()
+            .flex()
+            .flex_col()
+            .gap(px(1.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(duplicate_row)
+            .child(split_row)
+            .children(reconnect_row)
+            .children(copy_cwd_row)
+            .child(div().my(px(4.)).h(px(1.)).bg(colors.hairline()))
+            .child(close_row)
+            .child(close_others_row)
+            .child(close_right_row);
+
+        div()
+            .id("tab-context-menu-backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.close_tab_context_menu(cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.close_tab_context_menu(cx);
+                }),
+            )
+            .child(deferred(
+                anchored()
+                    .position(pos)
+                    .snap_to_window_with_margin(px(8.))
+                    .child(menu_card),
+            ))
+            .into_any_element()
     }
 
     fn vault_sidebar(&self, colors: Colors, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3393,6 +3816,10 @@ impl Workspace {
             container_running,
             tail: 500,
             timestamps: false,
+            live: container_running,
+            follow: true,
+            scroll: ScrollHandle::new(),
+            stream_task: None,
             loading: true,
             error: None,
             logs: String::new(),
@@ -3401,7 +3828,11 @@ impl Workspace {
             request_seq: 0,
             focus,
         });
-        self.refresh_docker_logs(window, cx);
+        if container_running {
+            self.start_docker_logs_stream(window, cx);
+        } else {
+            self.refresh_docker_logs(window, cx);
+        }
     }
 
     fn refresh_docker_logs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3457,6 +3888,9 @@ impl Workspace {
                     Ok(logs) => {
                         state.logs = logs;
                         state.error = None;
+                        if state.follow {
+                            state.scroll.scroll_to_bottom();
+                        }
                     }
                     Err(err) => {
                         state.error = Some(err);
@@ -3476,6 +3910,171 @@ impl Workspace {
             handle.focus(window, cx);
         }
         cx.notify();
+    }
+
+    /// Starts streaming live logs with `docker logs --follow`. The previous
+    /// stream (if any) is canceled and the server side channel is closed once
+    /// the dropped receiver is noticed.
+    fn start_docker_logs_stream(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.docker_logs.as_mut() else {
+            return;
+        };
+        state.stream_task = None;
+        state.request_seq = state.request_seq.wrapping_add(1);
+        let seq = state.request_seq;
+        state.loading = true;
+        state.error = None;
+        let container = state.container_name.clone();
+        let tail = state.tail;
+        let timestamps = state.timestamps;
+        let Some(rx) = state
+            .session
+            .read(cx)
+            .stream_docker_logs(container, tail, timestamps)
+        else {
+            state.loading = false;
+            state.error = Some(
+                self.language
+                    .text(
+                        "Docker logs are only available on active SSH sessions.",
+                        "仅在活跃的 SSH 会话中支持查看容器日志。",
+                    )
+                    .into(),
+            );
+            cx.notify();
+            return;
+        };
+
+        state.stream_task = Some(cx.spawn_in(window, async move |ws, cx| {
+            let mut rx = rx;
+            let mut attempts = 0u32;
+            loop {
+                while let Some(chunk) = rx.recv().await {
+                    match chunk {
+                        Ok(text) => {
+                            if text.is_empty() {
+                                continue;
+                            }
+                            let keep_going = ws
+                                .update(cx, |this, cx| {
+                                    let Some(st) = this.docker_logs.as_mut() else {
+                                        return false;
+                                    };
+                                    if st.request_seq != seq {
+                                        return false;
+                                    }
+                                    append_docker_logs_chunk(&mut st.logs, &text);
+                                    st.loading = false;
+                                    st.error = None;
+                                    if st.follow {
+                                        st.scroll.scroll_to_bottom();
+                                    }
+                                    cx.notify();
+                                    true
+                                })
+                                .unwrap_or(false);
+                            if !keep_going {
+                                return;
+                            }
+                        }
+                        Err(err) => {
+                            let _ = ws.update(cx, |this, cx| {
+                                let Some(st) = this.docker_logs.as_mut() else {
+                                    return;
+                                };
+                                if st.request_seq != seq {
+                                    return;
+                                }
+                                st.loading = false;
+                                st.error = Some(err);
+                                cx.notify();
+                            });
+                            return;
+                        }
+                    }
+                }
+
+                // Stream ended without an error: the container may have
+                // stopped or the connection dropped. Retry a few times so a
+                // quick container restart keeps the view live.
+                attempts += 1;
+                let reconnect = ws
+                    .update(cx, |this, cx| {
+                        let Some(st) = this.docker_logs.as_mut() else {
+                            return false;
+                        };
+                        if st.request_seq != seq || !st.live {
+                            return false;
+                        }
+                        if attempts > 3 {
+                            st.loading = false;
+                            st.error = Some(
+                                this.language
+                                    .text(
+                                        "Live stream ended. Refresh to reconnect.",
+                                        "实时流已结束，点击刷新重新连接。",
+                                    )
+                                    .into(),
+                            );
+                            cx.notify();
+                            return false;
+                        }
+                        st.loading = true;
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !reconnect {
+                    return;
+                }
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(2))
+                    .await;
+                let next = ws
+                    .update(cx, |this, cx| {
+                        let st = this.docker_logs.as_mut()?;
+                        if st.request_seq != seq || !st.live {
+                            return None;
+                        }
+                        // The stream re-prints the whole tail; drop the old
+                        // buffer to avoid duplicated lines.
+                        st.logs.clear();
+                        st.session.read(cx).stream_docker_logs(
+                            st.container_name.clone(),
+                            st.tail,
+                            st.timestamps,
+                        )
+                    })
+                    .ok()
+                    .flatten();
+                let Some(next_rx) = next else {
+                    return;
+                };
+                rx = next_rx;
+            }
+        }));
+        cx.notify();
+    }
+
+    fn set_docker_logs_live(&mut self, live: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(st) = self.docker_logs.as_mut() else {
+            return;
+        };
+        if st.live == live || (live && !st.container_running) {
+            return;
+        }
+        st.live = live;
+        if live {
+            st.logs.clear();
+            st.error = None;
+            self.start_docker_logs_stream(window, cx);
+        } else {
+            // Cancel the stream; `refresh_docker_logs` also invalidates any
+            // stale stream task through the request sequence.
+            st.stream_task = None;
+            st.loading = false;
+            self.refresh_docker_logs(window, cx);
+        }
     }
 
     fn render_docker_logs_modal(
@@ -3536,13 +4135,19 @@ impl Workspace {
                         && st.tail != tail
                     {
                         st.tail = tail;
-                        this.refresh_docker_logs(window, cx);
+                        if st.live {
+                            this.start_docker_logs_stream(window, cx);
+                        } else {
+                            this.refresh_docker_logs(window, cx);
+                        }
                     }
                 }))
                 .child(format!("{tail}"))
         };
 
         let ts_active = state.timestamps;
+        let live = state.live;
+        let can_live = state.container_running;
         let modal = div()
             .id("docker-logs-modal")
             .track_focus(&state.focus)
@@ -3653,10 +4258,112 @@ impl Workspace {
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         if let Some(st) = this.docker_logs.as_mut() {
                                             st.timestamps = !st.timestamps;
-                                            this.refresh_docker_logs(window, cx);
+                                            if st.live {
+                                                this.start_docker_logs_stream(window, cx);
+                                            } else {
+                                                this.refresh_docker_logs(window, cx);
+                                            }
                                         }
                                     }))
                                     .child(language.text("Timestamps", "时间戳")),
+                            )
+                            .child({
+                                let mut chip = div()
+                                    .id("dk-log-live")
+                                    .px(px(8.))
+                                    .py(px(4.))
+                                    .rounded(px(6.))
+                                    .border_1()
+                                    .border_color(if live && can_live {
+                                        colors.accent_soft()
+                                    } else {
+                                        colors.hairline()
+                                    })
+                                    .bg(if live && can_live {
+                                        colors.accent_soft()
+                                    } else {
+                                        colors.surface_glass()
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .text_size(px(11.))
+                                    .text_color(rgb(if live && can_live {
+                                        colors.accent
+                                    } else {
+                                        colors.muted
+                                    }));
+                                if can_live {
+                                    chip = chip
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(colors.surface_hover_glass()));
+                                }
+                                chip.on_click(cx.listener(|this, _, window, cx| {
+                                        let live = this
+                                            .docker_logs
+                                            .as_ref()
+                                            .is_some_and(|st| st.live && st.container_running);
+                                        this.set_docker_logs_live(!live, window, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .size(px(6.))
+                                            .rounded_full()
+                                            .flex_shrink_0()
+                                            .bg(rgb(if live && can_live {
+                                                colors.success
+                                            } else {
+                                                colors.muted
+                                            })),
+                                    )
+                                    .child(language.text("Live", "实时"))
+                            })
+                            .child(
+                                div()
+                                    .id("dk-log-follow")
+                                    .px(px(8.))
+                                    .py(px(4.))
+                                    .rounded(px(6.))
+                                    .cursor_pointer()
+                                    .border_1()
+                                    .border_color(if state.follow {
+                                        colors.accent_soft()
+                                    } else {
+                                        colors.hairline()
+                                    })
+                                    .bg(if state.follow {
+                                        colors.accent_soft()
+                                    } else {
+                                        colors.surface_glass()
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .text_size(px(11.))
+                                    .text_color(rgb(if state.follow {
+                                        colors.accent
+                                    } else {
+                                        colors.secondary
+                                    }))
+                                    .hover(|s| s.bg(colors.surface_hover_glass()))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(st) = this.docker_logs.as_mut() {
+                                            st.follow = !st.follow;
+                                            if st.follow {
+                                                st.scroll.scroll_to_bottom();
+                                            }
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(Icon::ArrowDown.render(
+                                        px(12.),
+                                        if state.follow {
+                                            colors.accent
+                                        } else {
+                                            colors.secondary
+                                        },
+                                    ))
+                                    .child(language.text("Follow", "跟随")),
                             )
                             .child(
                                 Button::new("dk-log-refresh")
@@ -3664,7 +4371,13 @@ impl Workspace {
                                     .xsmall()
                                     .icon(Icon::Refresh)
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.refresh_docker_logs(window, cx);
+                                        let live =
+                                            this.docker_logs.as_ref().is_some_and(|st| st.live);
+                                        if live {
+                                            this.start_docker_logs_stream(window, cx);
+                                        } else {
+                                            this.refresh_docker_logs(window, cx);
+                                        }
                                     })),
                             )
                             .child(
@@ -3735,6 +4448,27 @@ impl Workspace {
             .child(
                 div()
                     .id("docker-logs-body")
+                    .track_scroll(&state.scroll)
+                    .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
+                        let Some(st) = this.docker_logs.as_mut() else {
+                            return;
+                        };
+                        let dy = event.delta.pixel_delta(px(18.)).y;
+                        let at_bottom =
+                            st.scroll.offset().y >= st.scroll.max_offset().y - px(2.);
+                        if dy < px(0.) {
+                            // Scrolling up toward older logs: release follow.
+                            if st.follow {
+                                st.follow = false;
+                                cx.notify();
+                            }
+                        } else if dy > px(0.) && at_bottom && !st.follow {
+                            // Back at the newest line: resume following.
+                            st.follow = true;
+                            st.scroll.scroll_to_bottom();
+                            cx.notify();
+                        }
+                    }))
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
@@ -3748,7 +4482,18 @@ impl Workspace {
                             .text_center()
                             .text_size(px(12.))
                             .text_color(rgb(colors.muted))
-                            .child(language.text("Fetching container logs…", "正在获取容器日志…"))
+                            .child(if live {
+                                language
+                                    .text(
+                                        "Connecting to live logs…",
+                                        "正在连接实时日志…",
+                                    )
+                                    .to_owned()
+                            } else {
+                                language
+                                    .text("Fetching container logs…", "正在获取容器日志…")
+                                    .to_owned()
+                            })
                     }))
                     .children((!state.loading && state.error.is_some()).then(|| {
                         let err = state.error.clone().unwrap_or_default();
@@ -3774,7 +4519,13 @@ impl Workspace {
                                     .icon(Icon::Refresh)
                                     .label(language.text("Retry", "重试"))
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.refresh_docker_logs(window, cx);
+                                        let live =
+                                            this.docker_logs.as_ref().is_some_and(|st| st.live);
+                                        if live {
+                                            this.start_docker_logs_stream(window, cx);
+                                        } else {
+                                            this.refresh_docker_logs(window, cx);
+                                        }
                                     })),
                             )
                     }))
@@ -4367,6 +5118,16 @@ impl Render for Workspace {
 
         let mut root = div()
             .track_focus(&self.focus)
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape"
+                    && (this.tab_context_menu.is_some() || this.new_tab_menu_open)
+                {
+                    this.tab_context_menu = None;
+                    this.new_tab_menu_open = false;
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
             .on_action(cx.listener(|this, _: &NewTab, window, cx| this.new_tab(window, cx)))
             .on_action(cx.listener(|this, _: &NewGitWorktree, window, cx| {
                 this.open_worktree_modal(window, cx);
@@ -4465,6 +5226,9 @@ impl Render for Workspace {
 
         if self.new_tab_menu_open {
             root = root.child(self.render_new_tab_menu(colors, cx));
+        }
+        if let Some((tab_id, pos)) = self.tab_context_menu {
+            root = root.child(self.render_tab_context_menu(tab_id, pos, colors, cx));
         }
         if self.quick_connect_open {
             root = root.child(self.ensure_quick_connect(window, cx));
@@ -4665,9 +5429,28 @@ fn active_after_close(active: usize, removed: usize, remaining: usize) -> usize 
     }
 }
 
+fn active_after_close_right(active: usize, keep_idx: usize) -> usize {
+    active.min(keep_idx)
+}
+
 fn reorder_destination(from: usize, target: usize, insert_after: bool) -> usize {
     let slot = if insert_after { target + 1 } else { target };
     if slot > from { slot - 1 } else { slot }
+}
+
+/// Keeps at most [`MAX_DOCKER_LOGS_UI_BYTES`] of log text, dropping the
+/// oldest complete lines when the cap is exceeded.
+fn append_docker_logs_chunk(logs: &mut String, chunk: &str) {
+    const MAX_DOCKER_LOGS_UI_BYTES: usize = 512 * 1024;
+    logs.push_str(chunk);
+    if logs.len() > MAX_DOCKER_LOGS_UI_BYTES {
+        let excess = logs.len() - MAX_DOCKER_LOGS_UI_BYTES;
+        let cut = logs[excess..]
+            .find('\n')
+            .map(|i| excess + i + 1)
+            .unwrap_or(logs.len());
+        logs.drain(..cut);
+    }
 }
 
 fn active_after_move(active: usize, from: usize, to: usize) -> usize {
@@ -4684,7 +5467,9 @@ fn active_after_move(active: usize, from: usize, to: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{active_after_close, active_after_move, reorder_destination};
+    use super::{
+        active_after_close, active_after_close_right, active_after_move, reorder_destination,
+    };
 
     #[test]
     fn closing_tabs_preserves_the_active_session_or_selects_a_neighbor() {
@@ -4692,6 +5477,9 @@ mod tests {
         assert_eq!(active_after_close(1, 3, 3), 1);
         assert_eq!(active_after_close(1, 1, 3), 1);
         assert_eq!(active_after_close(3, 3, 3), 2);
+        assert_eq!(active_after_close_right(0, 1), 0);
+        assert_eq!(active_after_close_right(1, 1), 1);
+        assert_eq!(active_after_close_right(3, 1), 1);
     }
 
     #[test]
