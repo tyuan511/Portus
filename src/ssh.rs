@@ -4701,6 +4701,7 @@ mod log_stream_tests {
         assert_eq!(res.output.len(), 16);
     }
 
+    #[cfg(unix)]
     #[test]
     fn relay_exec_payload_runs_cleanly_in_posix_sh_and_isolates_exit() {
         let nonce = "a1b2c3d4";
@@ -4733,17 +4734,20 @@ mod log_stream_tests {
         assert!(payload.contains("__PORTUS_EOF_f0e1d2c3__"));
         assert!(payload.split('\r').all(|line| line.len() < 512));
 
-        let script = payload.replace('\r', "\n");
-        let out = std::process::Command::new("/bin/sh")
-            .arg("-c")
-            .arg(&script)
-            .output()
-            .expect("sh should execute large payload");
-        let combined = String::from_utf8_lossy(&out.stdout).into_owned();
-        let mut parser = RelayFrameParser::new(nonce, 4096);
-        let parsed = parser.push(&combined).expect("should parse large sh output");
-        assert_eq!(parsed.exit_code, Some(0));
-        assert_eq!(parsed.output, "LARGE_OK\n");
+        #[cfg(unix)]
+        {
+            let script = payload.replace('\r', "\n");
+            let out = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(&script)
+                .output()
+                .expect("sh should execute large payload");
+            let combined = String::from_utf8_lossy(&out.stdout).into_owned();
+            let mut parser = RelayFrameParser::new(nonce, 4096);
+            let parsed = parser.push(&combined).expect("should parse large sh output");
+            assert_eq!(parsed.exit_code, Some(0));
+            assert_eq!(parsed.output, "LARGE_OK\n");
+        }
     }
 
     #[test]
@@ -4780,78 +4784,91 @@ mod log_stream_tests {
         assert_eq!(parsed_tsv[1].permissions, None);
 
         // Execute list_dir, write_file, read_file payloads end-to-end against local /bin/sh.
-        let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::create_dir(dir.path().join("nested")).unwrap();
-        let file_path = dir.path().join("hello world.txt");
-        let file_str = file_path.to_str().unwrap();
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            std::fs::create_dir(dir.path().join("nested")).unwrap();
+            let file_path = dir.path().join("hello world.txt");
+            let file_str = file_path.to_str().unwrap();
 
-        // 1. Write content with CRLF, quotes, unicode, and special chars.
-        let sample = "line1\r\n  'quoted' \"$VAR\" 中文\n".as_bytes();
-        let w_nonce = "w12345";
-        let w_script = build_relay_write_file_payload(file_str, sample, w_nonce).replace('\r', "\n");
-        let w_out = std::process::Command::new("/bin/sh")
-            .arg("-c")
-            .arg(&w_script)
-            .output()
-            .expect("write sh should run");
-        let mut wp = RelayFrameParser::new(w_nonce, 4096);
-        let w_res = wp
-            .push(&String::from_utf8_lossy(&w_out.stdout))
-            .expect("write frame should parse");
-        assert_eq!(w_res.exit_code, Some(0), "write error: {}", w_res.output);
-        assert_eq!(std::fs::read(&file_path).unwrap(), sample);
+            // 1. Write content with CRLF, quotes, unicode, and special chars.
+            let sample = "line1\r\n  'quoted' \"$VAR\" 中文\n".as_bytes();
+            let w_nonce = "w12345";
+            let w_script =
+                build_relay_write_file_payload(file_str, sample, w_nonce).replace('\r', "\n");
+            let w_out = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(&w_script)
+                .output()
+                .expect("write sh should run");
+            let mut wp = RelayFrameParser::new(w_nonce, 4096);
+            let w_res = wp
+                .push(&String::from_utf8_lossy(&w_out.stdout))
+                .expect("write frame should parse");
+            assert_eq!(w_res.exit_code, Some(0), "write error: {}", w_res.output);
+            assert_eq!(std::fs::read(&file_path).unwrap(), sample);
 
-        // 2. Read content back via base64 read_file command.
-        let r_nonce = "r12345";
-        let r_cmd = build_relay_read_file_command(file_str, 1024);
-        let r_script = build_relay_exec_payload(&r_cmd, r_nonce).replace('\r', "\n");
-        let r_out = std::process::Command::new("/bin/sh")
-            .arg("-c")
-            .arg(&r_script)
-            .output()
-            .expect("read sh should run");
-        let mut rp = RelayFrameParser::new(r_nonce, 8192);
-        let r_res = rp
-            .push(&String::from_utf8_lossy(&r_out.stdout))
-            .expect("read frame should parse");
-        assert_eq!(r_res.exit_code, Some(0));
-        let cleaned: String = r_res.output.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-        let decoded = base64::engine::general_purpose::STANDARD
-            .decode(cleaned.as_bytes())
-            .expect("base64 decode");
-        assert_eq!(decoded, sample);
+            // 2. Read content back via base64 read_file command.
+            let r_nonce = "r12345";
+            let r_cmd = build_relay_read_file_command(file_str, 1024);
+            let r_script = build_relay_exec_payload(&r_cmd, r_nonce).replace('\r', "\n");
+            let r_out = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(&r_script)
+                .output()
+                .expect("read sh should run");
+            let mut rp = RelayFrameParser::new(r_nonce, 8192);
+            let r_res = rp
+                .push(&String::from_utf8_lossy(&r_out.stdout))
+                .expect("read frame should parse");
+            assert_eq!(r_res.exit_code, Some(0));
+            let cleaned: String = r_res
+                .output
+                .chars()
+                .filter(|c| !c.is_ascii_whitespace())
+                .collect();
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(cleaned.as_bytes())
+                .expect("base64 decode");
+            assert_eq!(decoded, sample);
 
-        // 3. List directory via list_dir command.
-        let l_nonce = "l12345";
-        let l_cmd = build_relay_list_dir_command(dir.path().to_str().unwrap());
-        let l_script = build_relay_exec_payload(&l_cmd, l_nonce).replace('\r', "\n");
-        let l_out = std::process::Command::new("/bin/sh")
-            .arg("-c")
-            .arg(&l_script)
-            .output()
-            .expect("list sh should run");
-        let mut lp = RelayFrameParser::new(l_nonce, 16384);
-        let l_res = lp
-            .push(&String::from_utf8_lossy(&l_out.stdout))
-            .expect("list frame should parse");
-        assert_eq!(l_res.exit_code, Some(0), "list error: {}", l_res.output);
-        let entries = parse_relay_dir_listing(&l_res.output).expect("parse dir");
-        assert!(entries.iter().any(|e| e.name == "nested" && e.is_dir));
-        assert!(entries.iter().any(|e| e.name == "hello world.txt" && !e.is_dir && e.size == sample.len() as u64));
+            // 3. List directory via list_dir command.
+            let l_nonce = "l12345";
+            let l_cmd = build_relay_list_dir_command(dir.path().to_str().unwrap());
+            let l_script = build_relay_exec_payload(&l_cmd, l_nonce).replace('\r', "\n");
+            let l_out = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(&l_script)
+                .output()
+                .expect("list sh should run");
+            let mut lp = RelayFrameParser::new(l_nonce, 16384);
+            let l_res = lp
+                .push(&String::from_utf8_lossy(&l_out.stdout))
+                .expect("list frame should parse");
+            assert_eq!(l_res.exit_code, Some(0), "list error: {}", l_res.output);
+            let entries = parse_relay_dir_listing(&l_res.output).expect("parse dir");
+            assert!(entries.iter().any(|e| e.name == "nested" && e.is_dir));
+            assert!(
+                entries
+                    .iter()
+                    .any(|e| e.name == "hello world.txt" && !e.is_dir && e.size == sample.len() as u64)
+            );
 
-        // 4. Write empty file.
-        let e_nonce = "e12345";
-        let e_script = build_relay_write_file_payload(file_str, b"", e_nonce).replace('\r', "\n");
-        let e_out = std::process::Command::new("/bin/sh")
-            .arg("-c")
-            .arg(&e_script)
-            .output()
-            .expect("empty write sh should run");
-        let mut ep = RelayFrameParser::new(e_nonce, 4096);
-        let e_res = ep
-            .push(&String::from_utf8_lossy(&e_out.stdout))
-            .expect("empty write frame should parse");
-        assert_eq!(e_res.exit_code, Some(0));
-        assert_eq!(std::fs::read(&file_path).unwrap(), b"");
+            // 4. Write empty file.
+            let e_nonce = "e12345";
+            let e_script =
+                build_relay_write_file_payload(file_str, b"", e_nonce).replace('\r', "\n");
+            let e_out = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(&e_script)
+                .output()
+                .expect("empty write sh should run");
+            let mut ep = RelayFrameParser::new(e_nonce, 4096);
+            let e_res = ep
+                .push(&String::from_utf8_lossy(&e_out.stdout))
+                .expect("empty write frame should parse");
+            assert_eq!(e_res.exit_code, Some(0));
+            assert_eq!(std::fs::read(&file_path).unwrap(), b"");
+        }
     }
 }
