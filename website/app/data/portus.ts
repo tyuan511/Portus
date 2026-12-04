@@ -29,6 +29,7 @@ export interface LatestReleaseData {
   unverifiedTag?: string;
 }
 
+export const SITE_URL = "https://portus.fastvibe.dev";
 export const GITHUB_REPO = "tyuan511/Portus";
 export const REPO_URL = `https://github.com/${GITHUB_REPO}`;
 export const RELEASES_URL = `${REPO_URL}/releases`;
