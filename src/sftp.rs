@@ -1,12 +1,14 @@
-use std::sync::Arc;
-use std::time::Duration;
-use std::{io, path::PathBuf};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::{io, time::Duration};
 
 use async_channel::Sender;
 use russh::{Disconnect, client};
 use russh_sftp::client::SftpSession;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Semaphore, mpsc};
+use tokio::task::JoinSet;
 
 use crate::settings::HostProfile;
 use crate::ssh::{
@@ -14,7 +16,60 @@ use crate::ssh::{
 };
 
 const SFTP_TRANSFER_BUFFER_SIZE: usize = 256 * 1024;
-const SFTP_MAX_CONCURRENT_TRANSFERS: usize = 4;
+static TRANSFER_SLOTS: Semaphore = Semaphore::const_new(4);
+static TRANSFER_TARGETS: LazyLock<TransferTargets> = LazyLock::new(TransferTargets::default);
+
+type TransferReports = Sender<Result<String, String>>;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum TransferTarget {
+    Remote {
+        address: String,
+        port: u16,
+        path: String,
+    },
+    Local(PathBuf),
+}
+
+#[derive(Default)]
+struct TransferTargets(Mutex<HashSet<TransferTarget>>);
+
+impl TransferTargets {
+    fn reserve(&self, target: TransferTarget) -> Result<TargetReservation<'_>, String> {
+        if !self.0.lock().unwrap().insert(target.clone()) {
+            return Err("Another transfer is already writing to the destination.".into());
+        }
+        Ok(TargetReservation {
+            targets: self,
+            target,
+        })
+    }
+}
+
+struct TargetReservation<'a> {
+    targets: &'a TransferTargets,
+    target: TransferTarget,
+}
+
+impl Drop for TargetReservation<'_> {
+    fn drop(&mut self) {
+        self.targets.0.lock().unwrap().remove(&self.target);
+    }
+}
+
+async fn local_target_key(path: &Path) -> io::Result<PathBuf> {
+    match tokio::fs::canonicalize(path).await {
+        Ok(path) => Ok(path),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let name = path.file_name().ok_or(error)?;
+            let parent = path.parent().filter(|dir| !dir.as_os_str().is_empty());
+            Ok(tokio::fs::canonicalize(parent.unwrap_or(Path::new(".")))
+                .await?
+                .join(name))
+        }
+        Err(error) => Err(error),
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileEntry {
@@ -47,7 +102,6 @@ pub enum SftpEvent {
         path: String,
         entries: Vec<FileEntry>,
     },
-    Status(String),
     Error(String),
     Disconnected,
 }
@@ -70,9 +124,24 @@ pub enum SftpRequest {
     Close,
 }
 
+impl SftpRequest {
+    fn is_transfer(&self) -> bool {
+        matches!(self, Self::UploadFiles { .. } | Self::Download { .. })
+    }
+}
+
+fn report_closed_transfer(request: &SftpRequest, reports: &TransferReports) {
+    if request.is_transfer() {
+        let _ = reports.try_send(Err(
+            "File transfer could not start: SFTP connection closed.".into(),
+        ));
+    }
+}
+
 #[derive(Clone)]
 pub struct SftpClient {
     tx: mpsc::UnboundedSender<SftpRequest>,
+    reports: TransferReports,
 }
 
 impl SftpClient {
@@ -81,16 +150,20 @@ impl SftpClient {
         all_hosts: Vec<HostProfile>,
         reusable: Option<SshControl>,
         events: Sender<SftpEvent>,
+        reports: TransferReports,
     ) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
+        let transfer_reports = reports.clone();
         runtime().spawn(async move {
-            run_sftp(host, all_hosts, reusable, events, rx).await;
+            run_sftp(host, all_hosts, reusable, events, transfer_reports, rx).await;
         });
-        Self { tx }
+        Self { tx, reports }
     }
 
     pub fn send(&self, req: SftpRequest) {
-        let _ = self.tx.send(req);
+        if let Err(error) = self.tx.send(req) {
+            report_closed_transfer(&error.0, &self.reports);
+        }
     }
 }
 
@@ -152,65 +225,122 @@ async fn copy_sftp_file(
     }
 }
 
+async fn upload_file(
+    sftp: &SftpSession,
+    endpoint: &(String, u16),
+    local: &Path,
+    remote_dir: &str,
+    name: &str,
+) -> Result<(), String> {
+    let _slot = TRANSFER_SLOTS
+        .acquire()
+        .await
+        .expect("transfer slots stay open");
+    // Resolve existing destinations (including symlinks) and use the canonical
+    // parent when the destination hasn't been created yet.
+    let parent = sftp
+        .canonicalize(remote_dir)
+        .await
+        .map_err(|e| e.to_string())?;
+    let remote = join_remote_path(&parent, name);
+    let path = sftp
+        .canonicalize(&remote)
+        .await
+        .unwrap_or_else(|_| remote.clone());
+    let _destination = TRANSFER_TARGETS.reserve(TransferTarget::Remote {
+        address: endpoint.0.clone(),
+        port: endpoint.1,
+        path,
+    })?;
+    let mut src = tokio::fs::File::open(local)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut dst = sftp.create(remote).await.map_err(|e| e.to_string())?;
+    let result = copy_sftp_file(&mut src, &mut dst).await;
+    // Wait for the remote file handle to close before releasing the destination
+    // or allowing the transfer's SFTP channel to be torn down.
+    let close = dst.shutdown().await;
+    result.and(close).map_err(|e| e.to_string())
+}
+
 async fn upload_files(
     sftp: Arc<SftpSession>,
-    semaphore: Arc<Semaphore>,
+    endpoint: (String, u16),
     events: Sender<SftpEvent>,
+    reports: TransferReports,
     local_paths: Vec<PathBuf>,
     remote_dir: String,
 ) {
-    let mut handles = Vec::with_capacity(local_paths.len());
+    let mut jobs = JoinSet::new();
     for local in local_paths {
         let sftp = Arc::clone(&sftp);
-        let sem = Arc::clone(&semaphore);
-        let events = events.clone();
+        let endpoint = endpoint.clone();
+        let reports = reports.clone();
         let remote_dir = remote_dir.clone();
-        handles.push(tokio::spawn(async move {
-            let Ok(_permit) = sem.acquire_owned().await else {
-                return false;
-            };
-            let name = local
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned();
-            let remote = join_remote_path(&remote_dir, &name);
-            let mut touched = false;
-            let result = async {
-                let mut src = tokio::fs::File::open(&local)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let mut dst = sftp.create(&remote).await.map_err(|e| e.to_string())?;
-                touched = true;
-                copy_sftp_file(&mut src, &mut dst)
-                    .await
-                    .map_err(|e| e.to_string())
-            }
-            .await;
-            let event = match result {
-                Ok(()) => SftpEvent::Status(format!("Uploaded {name}")),
-                Err(err) => SftpEvent::Error(format!("Upload {name} failed: {err}")),
-            };
-            let _ = events.send(event).await;
-            touched
-        }));
+        jobs.spawn(async move {
+            let name = local.file_name().unwrap_or_default().to_string_lossy();
+            let result = upload_file(&sftp, &endpoint, &local, &remote_dir, &name).await;
+            let _ = reports.try_send(match result {
+                Ok(()) => Ok(format!("Uploaded {name}")),
+                Err(err) => Err(format!("Upload {name} failed: {err}")),
+            });
+        });
     }
+    drain_transfers(&mut jobs, &reports).await;
 
-    let mut needs_refresh = false;
-    for handle in handles {
-        if matches!(handle.await, Ok(true)) {
-            needs_refresh = true;
-        }
+    if !events.is_closed()
+        && let Ok(entries) = read_remote_dir(&sftp, &remote_dir).await
+    {
+        let _ = events.try_send(SftpEvent::Refreshed {
+            path: remote_dir,
+            entries,
+        });
     }
+}
 
-    if needs_refresh && let Ok(entries) = read_remote_dir(&sftp, &remote_dir).await {
-        let _ = events
-            .send(SftpEvent::Refreshed {
-                path: remote_dir,
-                entries,
-            })
-            .await;
+async fn download_file(sftp: &SftpSession, remote: &str, local: &Path) -> Result<(), String> {
+    let _slot = TRANSFER_SLOTS
+        .acquire()
+        .await
+        .expect("transfer slots stay open");
+    let path = local_target_key(local).await.map_err(|e| e.to_string())?;
+    let _destination = TRANSFER_TARGETS.reserve(TransferTarget::Local(path))?;
+    let mut src = sftp.open(remote).await.map_err(|e| e.to_string())?;
+    let mut dst = tokio::fs::File::create(local)
+        .await
+        .map_err(|e| e.to_string())?;
+    copy_sftp_file(&mut src, &mut dst)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+fn report_join(result: Result<(), tokio::task::JoinError>, reports: &TransferReports) {
+    if let Err(error) = result {
+        let _ = reports.try_send(Err(format!("SFTP transfer stopped unexpectedly: {error}")));
     }
+}
+
+async fn drain_transfers(jobs: &mut JoinSet<()>, reports: &TransferReports) {
+    while let Some(result) = jobs.join_next().await {
+        report_join(result, reports);
+    }
+}
+
+fn close_requests(requests: &mut mpsc::UnboundedReceiver<SftpRequest>, reports: &TransferReports) {
+    requests.close();
+    while let Ok(request) = requests.try_recv() {
+        report_closed_transfer(&request, reports);
+    }
+}
+
+async fn finish_requests(
+    requests: &mut mpsc::UnboundedReceiver<SftpRequest>,
+    transfers: &mut JoinSet<()>,
+    reports: &TransferReports,
+) {
+    // Closing the drawer stops browsing, not the transfers it already accepted.
+    close_requests(requests, reports);
+    drain_transfers(transfers, reports).await;
 }
 
 enum SftpConnection {
@@ -260,18 +390,24 @@ async fn run_sftp(
     all_hosts: Vec<HostProfile>,
     reusable: Option<SshControl>,
     events: Sender<SftpEvent>,
+    reports: TransferReports,
     mut rx: mpsc::UnboundedReceiver<SftpRequest>,
 ) {
     let (sftp, connection) = match connect_sftp(&host, &all_hosts, reusable, &events).await {
         Ok(connection) => connection,
         Err(err) => {
             let _ = events.send(SftpEvent::Error(err)).await;
+            close_requests(&mut rx, &reports);
             return;
         }
     };
 
     let sftp = Arc::new(sftp);
-    let transfer_sem = Arc::new(Semaphore::new(SFTP_MAX_CONCURRENT_TRANSFERS));
+    let endpoint = (
+        host.address.trim_end_matches('.').to_ascii_lowercase(),
+        host.port,
+    );
+    let mut transfers = JoinSet::new();
 
     let home = sftp
         .canonicalize(".")
@@ -293,15 +429,22 @@ async fn run_sftp(
     }
 
     loop {
-        let request = match &connection {
-            SftpConnection::Shared(control) => tokio::select! {
-                request = rx.recv() => request,
-                _ = control.closed() => {
-                    let _ = events.send(SftpEvent::Disconnected).await;
-                    break;
-                }
-            },
-            SftpConnection::Dedicated(_) => rx.recv().await,
+        let disconnected = async {
+            match &connection {
+                SftpConnection::Shared(control) => control.closed().await,
+                SftpConnection::Dedicated(_) => std::future::pending().await,
+            }
+        };
+        let request = tokio::select! {
+            request = rx.recv() => request,
+            _ = disconnected => {
+                let _ = events.try_send(SftpEvent::Disconnected);
+                break;
+            }
+            Some(result) = transfers.join_next(), if !transfers.is_empty() => {
+                report_join(result, &reports);
+                continue;
+            }
         };
         let Some(req) = request else {
             break;
@@ -319,51 +462,24 @@ async fn run_sftp(
                 local_paths,
                 remote_dir,
             } => {
-                // Run uploads in a background task so browsing/mkdir/close stay responsive.
-                tokio::spawn(upload_files(
+                transfers.spawn(upload_files(
                     Arc::clone(&sftp),
-                    Arc::clone(&transfer_sem),
+                    endpoint.clone(),
                     events.clone(),
+                    reports.clone(),
                     local_paths,
                     remote_dir,
                 ));
             }
             SftpRequest::Download { remote, local } => {
                 let sftp = Arc::clone(&sftp);
-                let sem = Arc::clone(&transfer_sem);
-                let events = events.clone();
-                tokio::spawn(async move {
-                    let Ok(_permit) = sem.acquire_owned().await else {
-                        return;
-                    };
-                    let name = local
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned();
-                    let res: Result<(), String> = async {
-                        let mut src = sftp.open(&remote).await.map_err(|e| e.to_string())?;
-                        let mut dst = tokio::fs::File::create(&local)
-                            .await
-                            .map_err(|e| e.to_string())?;
-                        copy_sftp_file(&mut src, &mut dst)
-                            .await
-                            .map_err(|e| e.to_string())?;
-                        Ok(())
-                    }
-                    .await;
-                    match res {
-                        Ok(()) => {
-                            let _ = events
-                                .send(SftpEvent::Status(format!("Downloaded {name}")))
-                                .await;
-                        }
-                        Err(err) => {
-                            let _ = events
-                                .send(SftpEvent::Error(format!("Download {name} failed: {err}")))
-                                .await;
-                        }
-                    }
+                let reports = reports.clone();
+                transfers.spawn(async move {
+                    let name = local.file_name().unwrap_or_default().to_string_lossy();
+                    let _ = reports.try_send(match download_file(&sftp, &remote, &local).await {
+                        Ok(()) => Ok(format!("Downloaded {name}")),
+                        Err(err) => Err(format!("Download {name} failed: {err}")),
+                    });
                 });
             }
             SftpRequest::Mkdir(path) => match sftp.create_dir(&path).await {
@@ -409,6 +525,7 @@ async fn run_sftp(
         }
     }
 
+    finish_requests(&mut rx, &mut transfers, &reports).await;
     let _ = sftp.close().await;
     if let SftpConnection::Dedicated(session) = connection {
         let _ = session.disconnect(Disconnect::ByApplication, "", "en").await;
@@ -430,6 +547,80 @@ mod tests {
         assert_eq!(parent_remote_path("/var/log/syslog"), "/var/log");
         assert_eq!(parent_remote_path("/var"), "/");
         assert_eq!(parent_remote_path("/"), "/");
+    }
+
+    #[test]
+    fn concurrent_transfers_cannot_reserve_the_same_destination() {
+        runtime().block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let targets = TransferTargets::default();
+            let local = dir.path().join("file");
+            let alias = dir.path().join(".").join("file");
+            let key = TransferTarget::Local(local_target_key(&local).await.unwrap());
+            let writing = targets.reserve(key.clone()).unwrap();
+            assert!(
+                targets
+                    .reserve(TransferTarget::Local(
+                        local_target_key(&alias).await.unwrap()
+                    ))
+                    .is_err()
+            );
+            let other =
+                TransferTarget::Local(local_target_key(&dir.path().join("other")).await.unwrap());
+            assert!(targets.reserve(other).is_ok());
+            std::fs::write(&local, b"started").unwrap();
+            assert!(
+                targets
+                    .reserve(TransferTarget::Local(
+                        local_target_key(&local).await.unwrap()
+                    ))
+                    .is_err()
+            );
+            drop(writing);
+            assert!(targets.reserve(key).is_ok());
+
+            let remote = TransferTarget::Remote {
+                address: "host.example".into(),
+                port: 22,
+                path: "/uploads/file".into(),
+            };
+            let uploading = targets.reserve(remote.clone()).unwrap();
+            assert!(targets.reserve(remote.clone()).is_err());
+            drop(uploading);
+            assert!(targets.reserve(remote).is_ok());
+        });
+    }
+
+    #[test]
+    fn closing_request_stream_waits_for_active_transfers_and_reports_results() {
+        runtime().block_on(async {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let (reports, results) = async_channel::unbounded();
+            // A request from a file picker completing after Close must not be
+            // silently discarded, even while a prior transfer is draining.
+            tx.send(SftpRequest::Download {
+                remote: "/already-closing".into(),
+                local: "file".into(),
+            })
+            .unwrap();
+            let (complete, let_finish) = tokio::sync::oneshot::channel();
+            let mut jobs = JoinSet::new();
+            let transfer_reports = reports.clone();
+            jobs.spawn(async move {
+                let_finish.await.unwrap();
+                transfer_reports
+                    .try_send(Ok("transfer finished".into()))
+                    .unwrap();
+            });
+            let mut close = pin!(finish_requests(&mut rx, &mut jobs, &reports));
+            let waiting = poll_fn(|cx| Poll::Ready(close.as_mut().poll(cx))).await;
+            assert!(waiting.is_pending());
+            assert!(tx.is_closed());
+            assert!(results.try_recv().unwrap().is_err());
+            complete.send(()).unwrap();
+            close.await;
+            assert_eq!(results.try_recv().unwrap(), Ok("transfer finished".into()));
+        });
     }
 
     #[test]

@@ -232,7 +232,6 @@ pub struct Preferences {
     updater: Arc<UpdateManager>,
     mcp_page: Entity<McpPage>,
     sync_page: Entity<SyncPage>,
-    persist_seq: u64,
     _subs: Vec<Subscription>,
 }
 
@@ -476,7 +475,6 @@ impl Preferences {
             updater,
             mcp_page,
             sync_page,
-            persist_seq: 0,
             _subs: vec![
                 opacity_sub,
                 font_size_sub,
@@ -586,46 +584,39 @@ impl Preferences {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.store.update(cx, |store, cx| {
-            store.update_in_memory(change);
-            cx.notify();
-        });
-        cx.notify();
-
-        self.persist_seq = self.persist_seq.wrapping_add(1);
-        let seq = self.persist_seq;
         let window_handle = window.window_handle();
-        cx.spawn(async move |view, cx| {
-            cx.background_executor()
-                .timer(std::time::Duration::from_millis(250))
-                .await;
-            let snapshot = view
-                .update(cx, |this, cx| {
-                    if this.persist_seq != seq {
-                        return None;
-                    }
-                    Some(this.store.read(cx).snapshot_for_persist())
-                })
-                .ok()
-                .flatten();
-            let Some(snapshot) = snapshot else {
-                return;
-            };
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    let (path, settings) = snapshot?;
-                    crate::settings::write_config_json(&path, &settings)
-                        .map_err(|error| format!("Could not save settings. {error}"))
-                })
-                .await;
-            if let Err(error) = res {
-                let _ = window_handle.update(cx, |_, window, cx| {
-                    crate::notify::error(error, window, cx);
-                });
-            }
-        })
-        .detach();
+        let result = self.store.update(cx, |store, cx| {
+            let revision = store.update_in_memory(change)?;
+            cx.notify();
+            // The workspace retains the store even when it drops Preferences.
+            cx.spawn(async move |store, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(250))
+                    .await;
+                let Some(write) = store
+                    .update(cx, |store, _| store.pending_write(revision))
+                    .ok()
+                    .flatten()
+                else {
+                    return;
+                };
+                if let Err(error) = cx
+                    .background_executor()
+                    .spawn(async move { write.persist() })
+                    .await
+                {
+                    let _ = window_handle.update(cx, |_, window, cx| {
+                        crate::notify::error(error, window, cx);
+                    });
+                }
+            })
+            .detach();
+            Ok::<_, String>(())
+        });
+        if let Err(error) = result {
+            crate::notify::error(error, window, cx);
+        }
+        cx.notify();
     }
 
     fn save(

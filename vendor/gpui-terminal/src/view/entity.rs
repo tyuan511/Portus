@@ -11,7 +11,7 @@ use gpui_kit::{
 use super::TerminalStyle;
 use super::metrics::CellMetrics;
 use super::render::RowRenderCache;
-use crate::{Result, SelectionSide, Terminal, TerminalEvent, Transport};
+use crate::{GridSize, Result, SelectionSide, Terminal, TerminalEvent, Transport};
 
 const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(530);
 const SYNC_UPDATE_SAFETY_TIMER: Duration = Duration::from_millis(64);
@@ -27,9 +27,16 @@ pub(super) enum MouseDragMode {
     Reporting,
 }
 
+enum TransportInput {
+    Write(Vec<u8>),
+    Resize(GridSize),
+}
+
 /// Draws a [`Terminal`] and routes input to it.
 pub struct TerminalView<T> {
     pub(super) terminal:          Terminal<T>,
+    input:                        async_channel::Sender<TransportInput>,
+    _input_task:                  Task<()>,
     pub(super) focus:             FocusHandle,
     pub(super) style:             TerminalStyle,
     pub(super) metrics:           Option<CellMetrics>,
@@ -68,9 +75,35 @@ impl<T: Transport> TerminalView<T> {
                              }
                          }
                      });
+        let (input, input_rx) = async_channel::unbounded();
+        let input_terminal = terminal.clone();
+        // Enqueue on the UI thread, before spawning any work. The next input
+        // cannot overtake a slow paste or wait on the transport lock in the UI.
+        let input_task = cx.spawn(async move |view, cx| {
+            while let Ok(command) = input_rx.recv().await {
+                let terminal = input_terminal.clone();
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        if terminal.exit_report().is_some() {
+                            return Ok(());
+                        }
+                        match command {
+                            TransportInput::Write(bytes) => terminal.write(&bytes),
+                            TransportInput::Resize(size) => terminal.resize_transport(size),
+                        }
+                    })
+                    .await;
+                if result.is_err() && view.update(cx, |this, cx| this.report(result, cx)).is_err() {
+                    break;
+                }
+            }
+        });
         let focus = cx.focus_handle();
         let keys = Self::take_keys(focus.clone(), cx);
         Self { terminal,
+               input,
+               _input_task: input_task,
                focus,
                style,
                metrics: None,
@@ -114,6 +147,13 @@ impl<T: Transport> TerminalView<T> {
 
     pub fn terminal(&self) -> &Terminal<T> {
         &self.terminal
+    }
+
+    /// Enqueues bytes in the same order as keyboard, mouse and paste input.
+    pub fn send_input(&self, bytes: Vec<u8>) {
+        if !bytes.is_empty() && self.terminal.exit_report().is_none() {
+            let _ = self.input.try_send(TransportInput::Write(bytes));
+        }
     }
 
     pub fn style(&self) -> &TerminalStyle {
@@ -167,13 +207,13 @@ impl<T: Transport> TerminalView<T> {
             let on_focus = cx.on_focus(&focus_handle, window, |this, _, cx| {
                                  this.focused = true;
                                  this.reset_cursor_blink(cx);
-                                 this.send_focus_event(true, cx);
+                                 this.send_focus_event(true);
                                  cx.notify();
                              });
             let on_blur = cx.on_blur(&focus_handle, window, |this, _, cx| {
                                 this.focused = false;
                                 this.stop_cursor_blink();
-                                this.send_focus_event(false, cx);
+                                this.send_focus_event(false);
                                 cx.notify();
                             });
             self.focus_subs = Some((on_focus, on_blur));
@@ -187,18 +227,14 @@ impl<T: Transport> TerminalView<T> {
             else {
                 self.stop_cursor_blink();
             }
-            self.send_focus_event(is_focused, cx);
+            self.send_focus_event(is_focused);
         }
     }
 
-    fn send_focus_event(&self, focused: bool, cx: &mut Context<Self>) {
-        if self.terminal.exit_report().is_some() {
-            return;
-        }
+    fn send_focus_event(&self, focused: bool) {
         if self.terminal.with_grid(|grid| grid.focus_reporting()) {
             let seq = if focused { b"\x1b[I" } else { b"\x1b[O" };
-            let written = self.terminal.write(seq);
-            self.report(written, cx);
+            self.send_input(seq.to_vec());
         }
     }
 
@@ -273,7 +309,10 @@ impl<T: Transport> TerminalView<T> {
     /// changed (deferred while DECSET 2026 synchronized output is active), the
     /// program's requests as events, and the exit, once.
     fn pump(&mut self, cx: &mut Context<Self>) {
-        let (events, sync_active, dirty) = self.terminal.pump_step();
+        let (events, replies, sync_active, dirty) = self.terminal.pump_step();
+        for reply in replies {
+            self.send_input(reply.into_bytes());
+        }
         for event in events {
             cx.emit(event);
         }
@@ -327,8 +366,7 @@ impl<T: Transport> TerminalView<T> {
     }
 
     /// Sizes the terminal to `bounds`, the space its grid was laid out in.
-    pub(super) fn fit(&mut self, bounds: Bounds<Pixels>, _window: &mut Window,
-                      cx: &mut Context<Self>) {
+    pub(super) fn fit(&mut self, bounds: Bounds<Pixels>) {
         self.origin = bounds.origin;
         self.bounds = bounds;
         let Some(metrics) = self.metrics
@@ -337,8 +375,8 @@ impl<T: Transport> TerminalView<T> {
         };
         let size = metrics.grid_size(bounds.size);
         if size != self.terminal.size() {
-            let resized = self.terminal.resize(size);
-            self.report(resized, cx);
+            self.terminal.resize_grid(size);
+            let _ = self.input.try_send(TransportInput::Resize(size));
         }
     }
 

@@ -84,24 +84,7 @@ impl<T: Transport> TerminalView<T> {
             self.clear_selection(cx);
             self.return_to_live_screen(cx);
             self.reset_cursor_blink(cx);
-            // Offload large pastes (> 2 KiB) so a blocked local PTY or slow
-            // serial link can never freeze the GPUI UI thread.
-            if payload.len() > 2048 {
-                let terminal = self.terminal.clone();
-                let bytes = payload.into_bytes();
-                cx.spawn(async move |view, cx| {
-                    let result = cx
-                        .background_executor()
-                        .spawn(async move { terminal.write(&bytes) })
-                        .await;
-                    let _ = view.update(cx, |this, cx| this.report(result, cx));
-                })
-                .detach();
-            }
-            else {
-                let written = self.terminal.write(payload.as_bytes());
-                self.report(written, cx);
-            }
+            self.send_input(payload.into_bytes());
         }
     }
 
@@ -139,8 +122,7 @@ impl<T: Transport> TerminalView<T> {
         self.clear_selection(cx);
         self.return_to_live_screen(cx);
         self.reset_cursor_blink(cx);
-        let written = self.terminal.write(&bytes);
-        self.report(written, cx);
+        self.send_input(bytes);
         true
     }
 
@@ -181,7 +163,7 @@ impl<T: Transport> TerminalView<T> {
             self.drag_anchor_pos = None;
             self.drag_pointer_pos = None;
             self.selection_dragged = false;
-            self.mouse_button(event.position, MouseButton::Left, true, cx);
+            self.mouse_button(event.position, MouseButton::Left, true);
             return;
         }
 
@@ -221,7 +203,7 @@ impl<T: Transport> TerminalView<T> {
         self.focus.focus(window, cx);
         self.reset_cursor_blink(cx);
         if self.mouse_reporting() && !event.modifiers.shift {
-            self.mouse_button(event.position, MouseButton::Right, true, cx);
+            self.mouse_button(event.position, MouseButton::Right, true);
             return;
         }
         cx.emit(TerminalEvent::ContextMenuRequested(event.position));
@@ -229,9 +211,9 @@ impl<T: Transport> TerminalView<T> {
     }
 
     pub(super) fn on_right_up(&mut self, event: &MouseUpEvent, _window: &mut Window,
-                              cx: &mut Context<Self>) {
+                              _cx: &mut Context<Self>) {
         if self.mouse_reporting() && !event.modifiers.shift {
-            self.mouse_button(event.position, MouseButton::Right, false, cx);
+            self.mouse_button(event.position, MouseButton::Right, false);
         }
     }
 
@@ -284,7 +266,7 @@ impl<T: Transport> TerminalView<T> {
         match self.drag_mode {
             MouseDragMode::Reporting => {
                 self.drag_mode = MouseDragMode::None;
-                self.mouse_button(event.position, MouseButton::Left, false, cx);
+                self.mouse_button(event.position, MouseButton::Left, false);
             }
             MouseDragMode::Selecting => {
                 self.finish_selection_drag(cx);
@@ -435,7 +417,7 @@ impl<T: Transport> TerminalView<T> {
             else {
                 MouseButton::WheelDown
             };
-            self.mouse_button(event.position, button, true, cx);
+            self.mouse_button(event.position, button, true);
             return;
         }
 
@@ -464,8 +446,7 @@ impl<T: Transport> TerminalView<T> {
             for _ in 0..count {
                 payload.extend_from_slice(seq);
             }
-            let written = self.terminal.write(&payload);
-            self.report(written, cx);
+            self.send_input(payload);
             return;
         }
 
@@ -495,8 +476,7 @@ impl<T: Transport> TerminalView<T> {
         whole as i32
     }
 
-    fn mouse_button(&mut self, position: Point<Pixels>, button: MouseButton, pressed: bool,
-                    cx: &mut Context<Self>) {
+    fn mouse_button(&self, position: Point<Pixels>, button: MouseButton, pressed: bool) {
         let Some((column, row)) = self.cell_at(position)
         else {
             return;
@@ -510,8 +490,7 @@ impl<T: Transport> TerminalView<T> {
                                  button,
                                  pressed };
         if let Some(bytes) = mouse_to_bytes(input, sgr) {
-            let written = self.terminal.write(&bytes);
-            self.report(written, cx);
+            self.send_input(bytes);
         }
     }
 

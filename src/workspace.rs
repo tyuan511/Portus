@@ -778,6 +778,9 @@ impl Workspace {
     }
 
     fn finish_session(&mut self, cx: &Context<Self>) {
+        if let Err(error) = self.settings.read(cx).flush_pending() {
+            eprintln!("{error}");
+        }
         if let Some(writer) = self.session_writer.take() {
             writer.finish(self.snapshot_session(cx));
         }

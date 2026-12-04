@@ -156,8 +156,8 @@ impl<T: Transport> Render for TerminalView<T> {
         let grid_canvas = canvas(
             move |bounds, window, cx| {
                 let mut prepared = None;
-                let _ = view.update(cx, |view, cx| {
-                    view.fit(bounds, window, cx);
+                let _ = view.update(cx, |view, _| {
+                    view.fit(bounds);
                     prepared = Some(view.prepare_grid(metrics, cursor_render, window));
                 });
                 prepared

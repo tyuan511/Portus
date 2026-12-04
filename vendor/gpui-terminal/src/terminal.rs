@@ -107,7 +107,15 @@ impl<T: Transport> Terminal<T> {
 
     /// Resizes the grid and tells the far end.
     pub fn resize(&self, size: GridSize) -> Result<()> {
+        self.resize_grid(size);
+        self.resize_transport(size)
+    }
+
+    pub(crate) fn resize_grid(&self, size: GridSize) {
         self.sink.grid().lock().resize(size);
+    }
+
+    pub(crate) fn resize_transport(&self, size: GridSize) -> Result<()> {
         self.transport.lock().resize(size)
     }
 
@@ -207,7 +215,9 @@ impl<T: Transport> Terminal<T> {
     /// Single-lock snapshot for `TerminalView::pump`: drains events, checks
     /// synchronized output state, and takes the dirty flag without acquiring
     /// the grid lock three separate times.
-    pub(crate) fn pump_step(&self) -> (Vec<TerminalEvent>, bool, bool) {
+    /// Returns the program's replies for the view to queue alongside user
+    /// input without blocking the UI on the transport lock.
+    pub(crate) fn pump_step(&self) -> (Vec<TerminalEvent>, Vec<String>, bool, bool) {
         let (raised, osc_events, replies, sync_active, dirty) = {
             let mut grid = self.sink.grid().lock();
             let raised = grid.drain_events();
@@ -236,11 +246,6 @@ impl<T: Transport> Terminal<T> {
         };
 
         let mut events = Vec::new();
-        for reply in replies {
-            if let Err(error) = self.write(reply.as_bytes()) {
-                events.push(TerminalEvent::TransportFailed(Arc::new(error)));
-            }
-        }
         for event in raised {
             match event {
                 Event::Title(title) => events.push(TerminalEvent::Title(title)),
@@ -262,7 +267,7 @@ impl<T: Transport> Terminal<T> {
                 OscEvent::ShellMark(mark) => events.push(TerminalEvent::ShellMark(mark)),
             }
         }
-        (events, sync_active, dirty)
+        (events, replies, sync_active, dirty)
     }
 
     /// The program's requests since the last call, as events for the host.

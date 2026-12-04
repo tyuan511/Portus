@@ -829,11 +829,8 @@ impl TerminalSession {
     }
 
     pub fn send_bytes(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
-        if let Some(view) = &self.terminal
-            && let Err(error) = view.read(cx).terminal().write(bytes)
-        {
-            self.status = Some(TerminalStatus::IoError(error.to_string()));
-            cx.notify();
+        if let Some(view) = &self.terminal {
+            view.read(cx).send_input(bytes.to_vec());
         }
     }
 

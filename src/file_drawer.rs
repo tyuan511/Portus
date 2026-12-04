@@ -343,9 +343,28 @@ impl FileDrawer {
         );
         let all_hosts = self.store.read(cx).current.hosts.clone();
         let (tx, rx) = async_channel::unbounded::<SftpEvent>();
+        let (report_tx, report_rx) = async_channel::unbounded::<Result<String, String>>();
         self.sftp_control.clone_from(&reusable);
-        let client = SftpClient::spawn(host, all_hosts, reusable, tx);
+        let client = SftpClient::spawn(host, all_hosts, reusable, tx, report_tx);
         self.client = Some(client);
+
+        // Keep completion toasts alive independently of the drawer and its
+        // connection-specific listing task. This ends when the client and
+        // its outstanding transfers release their report senders.
+        cx.spawn_in(window, async move |_, cx| {
+            while let Ok(report) = report_rx.recv().await {
+                if cx
+                    .update(|window, cx| match report {
+                        Ok(message) => crate::notify::success(message, window, cx),
+                        Err(error) => crate::notify::error(error, window, cx),
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
 
         self.sftp_events = Some(cx.spawn_in(window, async move |view, cx| {
             while let Ok(ev) = rx.recv().await {
@@ -406,9 +425,6 @@ impl FileDrawer {
                 }
                 self.selected_path = None;
                 self.entries = entries;
-            }
-            SftpEvent::Status(msg) => {
-                crate::notify::success(msg, window, cx);
             }
             SftpEvent::Error(err) => {
                 self.prompt_sub = None;

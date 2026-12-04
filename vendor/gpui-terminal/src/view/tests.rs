@@ -113,6 +113,22 @@ fn typing_in_the_focused_view_writes_to_the_transport(cx: &mut TestAppContext) {
     assert_eq!(harness.log.lock().written, b"ls\r");
 }
 
+#[gpui_kit::test]
+fn large_bracketed_paste_precedes_the_next_keystroke(cx: &mut TestAppContext) {
+    let (harness, mut cx) = harness(cx);
+    harness.sink.output(b"\x1b[?2004h");
+    let text = "x".repeat(4096);
+    cx.update(|_, cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text.clone())));
+    // Deliver both events before giving the executor a chance to run the writer.
+    harness.view.update(&mut cx, |view, cx| {
+        view.paste_clipboard(cx);
+        assert!(view.handle_key(&gpui_kit::Keystroke::parse("enter").unwrap(), cx));
+    });
+    cx.run_until_parked();
+    let expected = format!("\x1b[200~{text}\x1b[201~\r");
+    assert_eq!(harness.log.lock().written, expected.as_bytes());
+}
+
 /// Scrolls the wheel over the view, `lines` up (negative: down).
 fn wheel(cx: &mut VisualTestContext, lines: f32) {
     use gpui_kit::{ScrollDelta, ScrollWheelEvent, point};

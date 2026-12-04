@@ -7,6 +7,7 @@ use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
@@ -947,7 +948,43 @@ impl Settings {
 pub struct SettingsStore {
     path: Result<PathBuf, String>,
     revision: u64,
+    persisted_revision: Arc<Mutex<u64>>,
     pub current: Settings,
+}
+
+pub(crate) struct PendingSettingsWrite {
+    path: PathBuf,
+    revision: u64,
+    persisted_revision: Arc<Mutex<u64>>,
+    settings: Settings,
+}
+
+impl PendingSettingsWrite {
+    pub(crate) fn persist(self) -> Result<(), String> {
+        persist_settings(
+            &self.path,
+            self.revision,
+            &self.persisted_revision,
+            &self.settings,
+        )
+    }
+}
+
+// Hold the same lock through the atomic replacement for both normal and
+// debounced saves. A queued snapshot can no longer replace a newer file.
+fn persist_settings(
+    path: &Path,
+    revision: u64,
+    persisted_revision: &Mutex<u64>,
+    settings: &Settings,
+) -> Result<(), String> {
+    let mut persisted = persisted_revision.lock().unwrap();
+    if revision > *persisted {
+        write_config_json(path, settings)
+            .map_err(|error| format!("Could not save settings. {error}"))?;
+        *persisted = revision;
+    }
+    Ok(())
 }
 
 impl SettingsStore {
@@ -962,6 +999,7 @@ impl SettingsStore {
         Self {
             path: Err(error.into()),
             revision: 0,
+            persisted_revision: Arc::default(),
             current: Settings::default(),
         }
     }
@@ -993,6 +1031,7 @@ impl SettingsStore {
         Ok(Self {
             path: Ok(path),
             revision: 0,
+            persisted_revision: Arc::default(),
             current,
         })
     }
@@ -1017,24 +1056,42 @@ impl SettingsStore {
         let path = self.path.as_ref().map_err(Clone::clone)?;
         let mut next = self.current.clone();
         change(&mut next);
-        write_config_json(path, &next).map_err(|error| format!("Could not save settings. {error}"))?;
+        let revision = self.revision + 1;
+        persist_settings(path, revision, &self.persisted_revision, &next)?;
         self.current = next;
-        self.revision = self.revision.wrapping_add(1);
+        self.revision = revision;
         Ok(())
     }
 
-    /// Applies an in-memory settings change without synchronous disk I/O.
-    /// Callers (e.g. live slider drags) must follow up with a debounced
-    /// background write via [`Self::snapshot_for_persist`].
-    pub fn update_in_memory(&mut self, change: impl FnOnce(&mut Settings)) {
+    /// Applies a live preview change and returns the revision to debounce.
+    pub(crate) fn update_in_memory(
+        &mut self,
+        change: impl FnOnce(&mut Settings),
+    ) -> Result<u64, String> {
+        self.path.as_ref().map_err(Clone::clone)?;
         change(&mut self.current);
-        self.revision = self.revision.wrapping_add(1);
+        self.revision += 1;
+        Ok(self.revision)
     }
 
-    /// Returns `(path, snapshot)` for asynchronous persistence off the UI thread.
-    pub fn snapshot_for_persist(&self) -> Result<(PathBuf, Settings), String> {
-        let path = self.path.as_ref().map_err(Clone::clone)?.clone();
-        Ok((path, self.current.clone()))
+    pub(crate) fn pending_write(&self, revision: u64) -> Option<PendingSettingsWrite> {
+        if self.revision != revision {
+            return None;
+        }
+        Some(PendingSettingsWrite {
+            path: self.path.as_ref().ok()?.clone(),
+            revision,
+            persisted_revision: Arc::clone(&self.persisted_revision),
+            settings: self.current.clone(),
+        })
+    }
+
+    /// Saves the latest live preview even if the app quits during debounce.
+    pub(crate) fn flush_pending(&self) -> Result<(), String> {
+        if let Ok(path) = &self.path {
+            persist_settings(path, self.revision, &self.persisted_revision, &self.current)?;
+        }
+        Ok(())
     }
 }
 
@@ -1288,6 +1345,42 @@ mod tests {
     }
 
     #[test]
+    fn delayed_settings_snapshot_cannot_overwrite_a_newer_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SETTINGS_FILE);
+        let mut store = SettingsStore::load(path.clone()).unwrap();
+        let rev = store
+            .update_in_memory(|settings| settings.opacity = 72)
+            .unwrap();
+        let delayed = store.pending_write(rev).unwrap();
+        store
+            .update(|settings| settings.theme = Theme::Paper)
+            .unwrap();
+        assert!(store.pending_write(rev).is_none());
+        delayed.persist().unwrap();
+        let saved = SettingsStore::load(path).unwrap().current;
+        assert_eq!(saved.opacity, 72);
+        assert_eq!(saved.theme, Theme::Paper);
+    }
+
+    #[test]
+    fn quitting_flushes_the_latest_preview_before_its_timer_fires() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SETTINGS_FILE);
+        let mut store = SettingsStore::load(path.clone()).unwrap();
+        let rev = store
+            .update_in_memory(|settings| settings.opacity = 72)
+            .unwrap();
+        let delayed = store.pending_write(rev).unwrap();
+        store
+            .update_in_memory(|settings| settings.opacity = 77)
+            .unwrap();
+        store.flush_pending().unwrap();
+        delayed.persist().unwrap();
+        assert_eq!(SettingsStore::load(path).unwrap().current.opacity, 77);
+    }
+
+    #[test]
     fn failed_write_preserves_live_settings() {
         let directory = tempfile::tempdir().unwrap();
         let parent = directory.path().join("file");
@@ -1295,6 +1388,7 @@ mod tests {
         let mut store = SettingsStore {
             path: Ok(parent.join("settings.json")),
             revision: 0,
+            persisted_revision: Arc::default(),
             current: Settings::default(),
         };
 
