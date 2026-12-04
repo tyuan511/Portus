@@ -1,97 +1,120 @@
 <p align="center">
-  <img src="assets/logo.png" width="112" alt="Portus 图标">
+  <img src="assets/logo.png" width="112" alt="Portus Logo">
 </p>
 
 <h1 align="center">Portus</h1>
 
-<p align="center">原生终端、SSH 和 SFTP 客户端，使用 Rust 和 GPUI 构建，支持 macOS（Apple Silicon 与 Intel）、Windows 和 Linux。</p>
+<p align="center">
+  <strong>Native, GPU-accelerated terminal, SSH &amp; SFTP client built in Rust and GPUI.</strong><br>
+  A lightweight native alternative to Electron-based SSH managers for macOS (Apple Silicon &amp; Intel), Windows, and Linux.
+</p>
 
-## 产品截图
+<p align="center">
+  <a href="https://portus.fastvibe.dev">Website</a> ·
+  <a href="https://github.com/tyuan511/Portus/releases">Downloads</a> ·
+  <strong>English</strong> ·
+  <a href="README.zh-CN.md">简体中文</a>
+</p>
 
-截图来自 [Portus 交互原型](prototype/index.html)，使用示例数据。
+## Screenshots
 
-![Portus 原型中的 SSH 终端和 SFTP 文件抽屉](assets/screenshots/ssh-terminal.png)
+Screenshots are captured from the [Portus interactive prototype](prototype/index.html) using sample data.
 
-![按分组展示主机的 Portus 工作台](assets/screenshots/hosts.png)
+![SSH terminal and SFTP file drawer in Portus](assets/screenshots/ssh-terminal.png)
 
-## 功能
+![Portus workbench showing grouped SSH hosts](assets/screenshots/hosts.png)
 
-- **终端工作区**支持本地 PTY、多标签、分屏、终端搜索和中文输入。
-- **SSH 主机管理**支持快速连接、导入 `~/.ssh/config`、复用密钥或密码，以及通过多级跳板连接。也支持 Telnet、串口和 Mosh。使用 Mosh 时，本机需要有可执行的 `mosh` 命令。
-- **SFTP 文件传输**支持在终端右侧的文件抽屉中浏览远程目录、上传和下载文件。
-- **端口转发和命令片段**支持本地、远程和 SOCKS 动态转发，并可将常用命令从片段库发送到当前终端。
-- **本地 MCP 服务**支持按主机授权、按工具启停，以及在桌面端审批请求、查看会话审计和回放。MCP 服务由 AI 客户端按需以 stdio 拉起，桌面应用不监听端口。
+## Features
 
-## 从源码运行
+- **GPU-Accelerated Terminal Workspace**: Native local PTY, multi-tab workspace, split panes, terminal search, and CJK / IME input support powered by Rust and GPUI.
+- **SSH Host Manager & Multi-Protocol Support**: Quick Connect, `~/.ssh/config` import, reusable SSH keys and credentials, and multi-hop Jump Host (`ProxyJump`) connections. Also supports **Mosh** (requires a local `mosh` executable), **Telnet**, and **Serial** ports.
+- **Integrated SFTP File Browser**: Browse remote directories, upload, and download files directly from the side file drawer alongside your active SSH session.
+- **Port Forwarding (SSH Tunneling) & Command Snippets**: Configure local, remote, and dynamic SOCKS5 port forwarding, and dispatch saved command snippets straight to the current terminal.
+- **Built-in Local MCP Server (Model Context Protocol)**: Let AI agents connect safely with per-host authorization policies, per-tool toggles, desktop human-in-the-loop command approval, session audit logs, and replay. Runs on demand via `stdio` — the desktop app never listens on a network port.
+- **Encrypted Vault & Backup**: Export and import encrypted `.portus-vault` backups covering hosts, keystore, port forwards, and snippets.
 
-需要 Rust 1.98 或更新版本。
+## Downloads
+
+Pre-built binaries are published on [GitHub Releases](https://github.com/tyuan511/Portus/releases):
+
+| Asset | Platform |
+| --- | --- |
+| `Portus-vX.Y.Z-macos-arm64.dmg` | macOS (Apple Silicon) |
+| `Portus-vX.Y.Z-macos-x86_64.dmg` | macOS (Intel) |
+| `Portus-vX.Y.Z-windows-x86_64.zip` | Windows x64 (extract and run `Portus.exe`) |
+| `Portus-vX.Y.Z-linux-x86_64.tar.gz` | Linux x64 (includes `.desktop` entry and icon) |
+
+macOS DMG installers are signed with an Apple Developer ID certificate and notarized. Windows and Linux packages are currently unsigned.
+
+## Build from Source
+
+Requires Rust 1.98 or later.
 
 ```sh
-git clone git@github.com:tyuan511/portus.git
-cd portus
+git clone https://github.com/tyuan511/Portus.git
+cd Portus
 cargo run --locked
 ```
 
-各平台构建要求：
+Platform build prerequisites:
 
-- **macOS**：需要带 Metal 工具链的 Xcode。如果构建时提示缺少 Metal 工具链，可运行 `xcodebuild -downloadComponent metalToolchain`。参见 [Apple 的 Xcode 组件安装说明](https://developer.apple.com/documentation/Xcode/downloading-and-installing-additional-xcode-components)。
-- **Linux**：需要 Wayland 或 X11 会话，以及支持 Vulkan 或 OpenGL 的 GPU 驱动。构建依赖：`sudo apt install libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libudev-dev clang libclang-dev cmake`。
-- **Windows**：需要 MSVC 工具链（Visual Studio Build Tools）。本地终端默认使用 ConPTY。
+- **macOS**: Xcode with the Metal toolchain. If the build reports a missing Metal toolchain, run `xcodebuild -downloadComponent metalToolchain` (see [Apple's documentation on downloading additional Xcode components](https://developer.apple.com/documentation/Xcode/downloading-and-installing-additional-xcode-components)).
+- **Linux**: A Wayland or X11 session with a Vulkan or OpenGL GPU driver. Build dependencies on Debian/Ubuntu:
+  ```sh
+  sudo apt install libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libudev-dev clang libclang-dev cmake
+  ```
+- **Windows**: MSVC toolchain (Visual Studio Build Tools). The local terminal uses ConPTY by default.
 
-macOS（Apple Silicon）上的构建已验证，Windows 和 Linux 为首个跨平台版本，欢迎反馈问题。
+macOS (Apple Silicon) builds are verified; Windows and Linux are initial cross-platform releases — bug reports and feedback are welcome.
 
-在应用中按 `⌘T` 新建本地终端，或按 `⌘K` 打开快速连接，输入 SSH 目标，例如 `user@example.com:22`。批量添加主机可以在 **文件 → SSH 主机** 中选择 **导入 SSH Config**。
+### Quick Start & Shortcuts
 
-| 快捷键 | 操作 |
+Press `⌘T` to open a local terminal or `⌘K` to open Quick Connect and enter an SSH target such as `user@example.com:22`. To batch-import existing hosts, go to **File → SSH Hosts → Import SSH Config**.
+
+| Shortcut | Action |
 | --- | --- |
-| `⌘T` | 新建本地终端 |
-| `⌘K` | 打开快速连接 |
-| `⌘D` | 分屏 |
-| `⌘F` | 搜索终端内容 |
-| `⌘⇧E` | 显示或隐藏文件抽屉 |
-| `⌘,` | 打开设置 |
+| `⌘T` | New local terminal |
+| `⌘K` | Open Quick Connect |
+| `⌘D` | Split pane |
+| `⌘F` | Search terminal output |
+| `⌘⇧E` | Toggle SFTP file drawer |
+| `⌘,` | Open Settings |
 
-## MCP 接入
+## MCP Integration (AI Agents)
 
-MCP 只提供 stdio 传输：AI 客户端按需执行 `Portus --mcp-stdio`，服务随客户端退出，桌面应用不监听任何端口。在 **设置 → MCP 服务** 中选择客户端，再点 **复制配置**。使用源码构建时，配置中的启动命令填写二进制的绝对路径。
+Portus exposes a local **Model Context Protocol (MCP)** server over `stdio` only: your AI client spawns `Portus --mcp-stdio` on demand, the process exits when the client closes, and the desktop app opens no listening ports. To configure a client, open **Settings → MCP Server**, select your client, and click **Copy Config**. When building from source, point the command to the absolute path of your compiled binary.
 
-需要人工审批的命令、活跃会话和审计记录通过桌面应用展示：保持 Portus 运行即可在 **实时会话与审批** 中批准或拒绝；Portus 未运行时，需要审批的请求会被自动拒绝，其余工具不受影响。
+Commands requiring human approval, live sessions, and audit logs are managed in the desktop app: keep Portus running to approve or reject requests under **Live Sessions & Approvals**. When Portus is not running, approval-gated requests are automatically rejected while other allowed tools continue to work.
 
-主机的默认授权为 **禁止**。可在 **主机授权与策略** 中查看或调整各主机的权限。
+Every host defaults to **Deny**. Review or adjust per-host permissions under **Host Authorization & Policies**.
 
-## 设置和备份
+## Settings & Encrypted Backup
 
-macOS 上的设置保存在 `~/Library/Application Support/Portus/settings.json`。**设置 → 安全与备份** 可导出或导入加密备份，覆盖主机、密钥库、端口转发和命令片段。新备份使用 `.portus-vault` 扩展名。
+On macOS, settings are stored at `~/Library/Application Support/Portus/settings.json`. Use **Settings → Security & Backup** to export or import encrypted `.portus-vault` backups containing hosts, keystore entries, port forwards, and snippets.
 
-从 Bulwark 升级时，如果 Portus 配置目录还不存在，首次启动会把旧设置和本地凭据密钥复制到新目录，旧目录可用作备份。已有的 `.bulwark-vault` 文件仍可导入。
+When upgrading from Bulwark, if the Portus config directory does not yet exist, the first launch automatically copies legacy settings and local credential keys to the new directory (leaving the old directory intact as a backup). Existing `.bulwark-vault` files remain importable.
 
-## 开发与验证
+## Development & Benchmarks
 
 ```sh
 cargo build --locked
 cargo test --locked
 ```
 
-桌面入口在 [`src/main.rs`](src/main.rs)。[`src/workspace.rs`](src/workspace.rs) 管理工作区，[`src/terminal.rs`](src/terminal.rs) 和 [`src/ssh.rs`](src/ssh.rs) 分别处理终端与内置 SSH 会话。终端组件及网格实现位于 [`vendor/`](vendor/)。
+- Desktop entry point: [`src/main.rs`](src/main.rs)
+- Workspace manager: [`src/workspace.rs`](src/workspace.rs)
+- Terminal & built-in SSH session: [`src/terminal.rs`](src/terminal.rs), [`src/ssh.rs`](src/ssh.rs)
+- Terminal widget & grid implementation: [`vendor/`](vendor/)
+- Interactive UI prototype: [`prototype/index.html`](prototype/index.html)
+- Terminal throughput benchmarks & methodology: [`benchmarks/pty-grid.md`](benchmarks/pty-grid.md)
 
-可在浏览器中打开 [交互原型](prototype/index.html) 查看界面和操作流程。终端输出性能数据及复测方法见 [PTY 网格基准](benchmarks/pty-grid.md)。
+## Release Process
 
-## 版本发布
-
-将 `Cargo.toml` 和 `Cargo.lock` 中的版本同步后，在包含发布工作流的提交上创建并推送 `vX.Y.Z` 标签。标签必须与 Cargo 包版本一致。
+After syncing the version in `Cargo.toml` and `Cargo.lock`, create and push a `vX.Y.Z` tag matching the Cargo package version:
 
 ```sh
-git tag v0.2.0
-git push origin v0.2.0
+git tag v0.3.1
+git push origin v0.3.1
 ```
 
-[发布工作流](.github/workflows/release.yml) 会在四个平台构建并上传资产到 [GitHub Releases](https://github.com/tyuan511/portus/releases)，Release 正文留空：
-
-| 资产 | 平台 |
-| --- | --- |
-| `Portus-vX.Y.Z-macos-arm64.dmg` | macOS（Apple Silicon） |
-| `Portus-vX.Y.Z-macos-x86_64.dmg` | macOS（Intel） |
-| `Portus-vX.Y.Z-windows-x86_64.zip` | Windows x64（解压后运行 `Portus.exe`） |
-| `Portus-vX.Y.Z-linux-x86_64.tar.gz` | Linux x64（含 `.desktop` 文件与图标） |
-
-macOS DMG 为 ad-hoc 签名，尚未进行 Apple 公证；Windows 和 Linux 包未签名。推送到 `main` 的提交会由 [CI 工作流](.github/workflows/ci.yml) 在四个平台运行测试。
+The [release workflow](.github/workflows/release.yml) builds and publishes assets for all four targets to [GitHub Releases](https://github.com/tyuan511/Portus/releases). Pushes to `main` are tested across all four platforms by the [CI workflow](.github/workflows/ci.yml).
