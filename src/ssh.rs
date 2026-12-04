@@ -22,8 +22,11 @@ static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 
 pub(crate) fn runtime() -> &'static Runtime {
     RUNTIME.get_or_init(|| {
+        let workers = std::thread::available_parallelism()
+            .map(|n| (n.get() / 2).clamp(2, 4))
+            .unwrap_or(2);
         tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(workers)
             .enable_all()
             .thread_name("portus-ssh")
             .build()
@@ -166,7 +169,7 @@ impl CommandQueue {
         loop {
             if let Ok(mut state) = self.state.lock() {
                 if !state.data.is_empty() {
-                    let data = std::mem::replace(&mut state.data, Vec::with_capacity(4096));
+                    let data = std::mem::take(&mut state.data);
                     return Some(SshCommand::Data(data));
                 }
                 if let Some(size) = state.resize.take() {
@@ -829,12 +832,11 @@ fn client_config() -> Arc<client::Config> {
     static CONFIG: OnceLock<Arc<client::Config>> = OnceLock::new();
     Arc::clone(CONFIG.get_or_init(|| {
         Arc::new(client::Config {
-            // Keep interactive sessions responsive while allowing large pastes
-            // and command output to stay in flight without waiting for a
-            // window update after every packet.
-            window_size: 8 * 1024 * 1024,
+            // Balance high throughput with bounded per-channel memory across
+            // terminal, SFTP, telemetry, Docker logs, and port-forwarding channels.
+            window_size: 2 * 1024 * 1024,
             maximum_packet_size: 64 * 1024,
-            channel_buffer_size: 256,
+            channel_buffer_size: 64,
             inactivity_timeout: Some(Duration::from_secs(3600)),
             keepalive_interval: Some(Duration::from_secs(30)),
             keepalive_max: 3,
@@ -2104,6 +2106,13 @@ async fn run_ssh_session(
     sink.exited(ExitReport::new(exit_tracker.exit_code));
 }
 
+const TELEMETRY_FAST_PROBE_CMD: &str = "L=$(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null); \
+    M=$(free -m 2>/dev/null | awk 'NR==2 {print $3, $2}'); \
+    D=$(df -h / 2>/dev/null | awk 'NR==2 {print $5, $3}'); \
+    U=$(uptime -p 2>/dev/null | sed 's/^up //'); \
+    C=$(awk '/^cpu / {u=$2+$4; t=u+$5; if(t>0) printf \"%d\", (u*100)/t}' /proc/stat 2>/dev/null); \
+    printf '%s|%s|%s|%s|%s\\n' \"$C\" \"$M\" \"$D\" \"$L\" \"$U\"";
+
 const TELEMETRY_PROBE_CMD: &str = "L=$(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null); \
     M=$(free -m 2>/dev/null | awk 'NR==2 {print $3, $2}'); \
     D=$(df -h / 2>/dev/null | awk 'NR==2 {print $5, $3}'); \
@@ -2646,6 +2655,7 @@ async fn poll_telemetry_loop(
     mut telemetry_active: watch::Receiver<bool>,
 ) {
     const MAX_PROBE_BYTES: usize = 16384;
+    const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
     let cadence = Duration::from_secs(6);
     let mut interval = tokio::time::interval_at(
         tokio::time::Instant::now() + Duration::from_secs(1),
@@ -2653,31 +2663,52 @@ async fn poll_telemetry_loop(
     );
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut out = Vec::new();
+    let mut tick: u64 = 0;
+    let mut cached_containers: Vec<DockerContainer> = Vec::new();
     while next_telemetry_probe(&mut telemetry_active, &mut interval).await {
+        let include_docker = tick.is_multiple_of(3);
+        tick = tick.wrapping_add(1);
+        let probe_cmd = if include_docker {
+            TELEMETRY_PROBE_CMD
+        } else {
+            TELEMETRY_FAST_PROBE_CMD
+        };
         let started = Instant::now();
         let Ok(mut ch) = session.channel_open_session().await else {
             break;
         };
-        if ch.exec(true, TELEMETRY_PROBE_CMD).await.is_err() {
+        if ch.exec(true, probe_cmd).await.is_err() {
             break;
         }
         out.clear();
-        while let Some(msg) = ch.wait().await {
-            match msg {
-                ChannelMsg::Data { data } => {
-                    if out.len() < MAX_PROBE_BYTES {
-                        let remaining = MAX_PROBE_BYTES - out.len();
-                        out.extend_from_slice(&data[..data.len().min(remaining)]);
+        let read_res = tokio::time::timeout(PROBE_TIMEOUT, async {
+            while let Some(msg) = ch.wait().await {
+                match msg {
+                    ChannelMsg::Data { data } => {
+                        if out.len() < MAX_PROBE_BYTES {
+                            let remaining = MAX_PROBE_BYTES - out.len();
+                            out.extend_from_slice(&data[..data.len().min(remaining)]);
+                        }
                     }
+                    ChannelMsg::Eof | ChannelMsg::Close => break,
+                    _ => {}
                 }
-                ChannelMsg::Eof | ChannelMsg::Close => break,
-                _ => {}
             }
+        })
+        .await;
+        if read_res.is_err() {
+            let _ = ch.close().await;
+            continue;
         }
         let latency_ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
         if let Ok(text) = std::str::from_utf8(&out)
-            && let Some(tele) = parse_telemetry(text.trim(), latency_ms)
+            && let Some(mut tele) = parse_telemetry(text.trim(), latency_ms)
         {
+            if include_docker {
+                cached_containers = tele.containers.clone();
+            } else {
+                tele.containers = cached_containers.clone();
+            }
             if events.send(SshUiEvent::Telemetry(tele)).await.is_err() {
                 break;
             }

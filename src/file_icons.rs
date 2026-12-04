@@ -99,31 +99,62 @@ impl FileIconKind {
 }
 
 pub fn classify_file(name: &str, is_dir: bool, is_expanded: bool) -> FileIconKind {
-    let lower = name.to_lowercase();
     if is_dir {
         if is_expanded {
             return FileIconKind::FolderOpen;
         }
-        return match lower.as_str() {
-            "src" | "lib" | "app" => FileIconKind::FolderSrc,
-            ".git" | ".github" => FileIconKind::FolderGit,
-            ".ssh" | "config" | "etc" | ".vscode" => FileIconKind::FolderConfig,
-            _ => FileIconKind::Folder,
-        };
-    }
-
-    match lower.as_str() {
-        "dockerfile" | "docker-compose.yml" | "docker-compose.yaml" => return FileIconKind::Docker,
-        ".gitignore" | ".gitattributes" | ".gitmodules" => return FileIconKind::Git,
-        "cargo.lock" | "package-lock.json" | "yarn.lock" | "pnpm-lock.yaml" => {
-            return FileIconKind::Lock;
+        if name.eq_ignore_ascii_case("src")
+            || name.eq_ignore_ascii_case("lib")
+            || name.eq_ignore_ascii_case("app")
+        {
+            return FileIconKind::FolderSrc;
         }
-        "makefile" => return FileIconKind::Shell,
-        _ => {}
+        if name.eq_ignore_ascii_case(".git") || name.eq_ignore_ascii_case(".github") {
+            return FileIconKind::FolderGit;
+        }
+        if name.eq_ignore_ascii_case(".ssh")
+            || name.eq_ignore_ascii_case("config")
+            || name.eq_ignore_ascii_case("etc")
+            || name.eq_ignore_ascii_case(".vscode")
+        {
+            return FileIconKind::FolderConfig;
+        }
+        return FileIconKind::Folder;
     }
 
-    let ext = lower.rsplit_once('.').map(|(_, ext)| ext).unwrap_or("");
-    match ext {
+    if name.eq_ignore_ascii_case("dockerfile")
+        || name.eq_ignore_ascii_case("docker-compose.yml")
+        || name.eq_ignore_ascii_case("docker-compose.yaml")
+    {
+        return FileIconKind::Docker;
+    }
+    if name.eq_ignore_ascii_case(".gitignore")
+        || name.eq_ignore_ascii_case(".gitattributes")
+        || name.eq_ignore_ascii_case(".gitmodules")
+    {
+        return FileIconKind::Git;
+    }
+    if name.eq_ignore_ascii_case("cargo.lock")
+        || name.eq_ignore_ascii_case("package-lock.json")
+        || name.eq_ignore_ascii_case("yarn.lock")
+        || name.eq_ignore_ascii_case("pnpm-lock.yaml")
+    {
+        return FileIconKind::Lock;
+    }
+    if name.eq_ignore_ascii_case("makefile") {
+        return FileIconKind::Shell;
+    }
+
+    let ext = name.rsplit_once('.').map(|(_, ext)| ext).unwrap_or("");
+    if ext.len() > 12 {
+        return FileIconKind::DefaultFile;
+    }
+    let mut buf = [0u8; 12];
+    for (dst, &b) in buf.iter_mut().zip(ext.as_bytes()) {
+        *dst = b.to_ascii_lowercase();
+    }
+    let ext_lower = std::str::from_utf8(&buf[..ext.len()]).unwrap_or("");
+    match ext_lower {
         "rs" => FileIconKind::Rust,
         "ts" | "tsx" | "mts" | "cts" => FileIconKind::TypeScript,
         "js" | "jsx" | "mjs" | "cjs" => FileIconKind::JavaScript,

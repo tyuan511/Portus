@@ -84,8 +84,24 @@ impl<T: Transport> TerminalView<T> {
             self.clear_selection(cx);
             self.return_to_live_screen(cx);
             self.reset_cursor_blink(cx);
-            let written = self.terminal.write(payload.as_bytes());
-            self.report(written, cx);
+            // Offload large pastes (> 2 KiB) so a blocked local PTY or slow
+            // serial link can never freeze the GPUI UI thread.
+            if payload.len() > 2048 {
+                let terminal = self.terminal.clone();
+                let bytes = payload.into_bytes();
+                cx.spawn(async move |view, cx| {
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move { terminal.write(&bytes) })
+                        .await;
+                    let _ = view.update(cx, |this, cx| this.report(result, cx));
+                })
+                .detach();
+            }
+            else {
+                let written = self.terminal.write(payload.as_bytes());
+                self.report(written, cx);
+            }
         }
     }
 
@@ -172,6 +188,7 @@ impl<T: Transport> TerminalView<T> {
         self.drag_mode = MouseDragMode::Selecting;
         self.drag_anchor_pos = Some(event.position);
         self.drag_pointer_pos = Some(event.position);
+        self.last_drag_cell = Some((column, row, side));
 
         let extend_existing = !mouse_reporting
                               && event.modifiers.shift
@@ -281,6 +298,7 @@ impl<T: Transport> TerminalView<T> {
         self.drag_mode = MouseDragMode::None;
         self.drag_anchor_pos = None;
         self.drag_pointer_pos = None;
+        self.last_drag_cell = None;
         if self.selection_dragged {
             self.selection_dragged = false;
             if self.style.copy_on_select {
@@ -297,6 +315,11 @@ impl<T: Transport> TerminalView<T> {
         else {
             return;
         };
+        let target = Some((column, row, side));
+        if self.last_drag_cell == target {
+            return;
+        }
+        self.last_drag_cell = target;
         self.terminal
             .with_grid_mut(|grid| grid.update_selection_at(column, row, side));
         cx.notify();
@@ -336,6 +359,9 @@ impl<T: Transport> TerminalView<T> {
                     this.terminal.with_grid_mut(|grid| {
                         grid.scroll_display(step);
                     });
+                    // Scrolling changes the grid content under the same viewport
+                    // cell, so force selection update for the current pointer.
+                    this.last_drag_cell = None;
                     this.update_selection_for_point(pos, cx);
                     true
                 })
@@ -352,16 +378,24 @@ impl<T: Transport> TerminalView<T> {
     }
 
     fn update_url_hover(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
-        let hovered = if event.modifiers.platform
-                         && !event.modifiers.shift
-                         && self.bounds.contains(&event.position)
+        if !event.modifiers.platform
+           || event.modifiers.shift
+           || !self.bounds.contains(&event.position)
         {
-            self.cell_at(event.position)
-                .is_some_and(|(col, row)| self.terminal.with_grid(|grid| grid.url_at(col, row).is_some()))
+            self.last_hover_cell = None;
+            if self.hover_url {
+                self.hover_url = false;
+                cx.notify();
+            }
+            return;
         }
-        else {
-            false
-        };
+        let cell = self.cell_at(event.position);
+        if cell == self.last_hover_cell {
+            return;
+        }
+        self.last_hover_cell = cell;
+        let hovered = cell
+            .is_some_and(|(col, row)| self.terminal.with_grid(|grid| grid.url_at(col, row).is_some()));
         if self.hover_url != hovered {
             self.hover_url = hovered;
             cx.notify();
@@ -442,6 +476,7 @@ impl<T: Transport> TerminalView<T> {
                && let Some(pos) = self.drag_pointer_pos
             {
                 self.selection_dragged = true;
+                self.last_drag_cell = None;
                 self.update_selection_for_point(pos, cx);
             }
             else {

@@ -195,11 +195,15 @@ impl FileDrawer {
                 return;
             }
             (None, Mode::Local { root }) => {
+                let mut needs_reload = self.entries.is_empty();
                 if let Some(dir) = cwd
                     .map(PathBuf::from)
                     .filter(|p| p.is_dir() && p != root)
                 {
                     *root = dir;
+                    needs_reload = true;
+                }
+                if needs_reload {
                     self.reload_local(cx);
                     if self.tab == DrawerTab::Changes {
                         self.refresh_git_changes(cx);
@@ -296,6 +300,28 @@ impl FileDrawer {
         if let Some(client) = self.client.take() {
             client.send(SftpRequest::Close);
         }
+    }
+
+    /// Releases SFTP connections, strong terminal references, and cached file/diff
+    /// buffers when the Files drawer is closed without triggering a new local scan.
+    pub fn close_and_release(&mut self) {
+        self.shutdown_sftp();
+        self.ssh_session = None;
+        self.connected = false;
+        self.local_scan_seq = self.local_scan_seq.wrapping_add(1);
+        self.git_seq = self.git_seq.wrapping_add(1);
+        self.diff_seq = self.diff_seq.wrapping_add(1);
+        self.entries.clear();
+        self.entries.shrink_to_fit();
+        self.git_changes.clear();
+        self.git_changes.shrink_to_fit();
+        self.diff_content.clear();
+        self.diff_content.shrink_to_fit();
+        self.selected_path = None;
+        self.selected_diff_file = None;
+        self.git_branch = None;
+        self.git_loading = false;
+        self.git_error = None;
     }
 
     fn connect_sftp(

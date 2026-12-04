@@ -1022,6 +1022,20 @@ impl SettingsStore {
         self.revision = self.revision.wrapping_add(1);
         Ok(())
     }
+
+    /// Applies an in-memory settings change without synchronous disk I/O.
+    /// Callers (e.g. live slider drags) must follow up with a debounced
+    /// background write via [`Self::snapshot_for_persist`].
+    pub fn update_in_memory(&mut self, change: impl FnOnce(&mut Settings)) {
+        change(&mut self.current);
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Returns `(path, snapshot)` for asynchronous persistence off the UI thread.
+    pub fn snapshot_for_persist(&self) -> Result<(PathBuf, Settings), String> {
+        let path = self.path.as_ref().map_err(Clone::clone)?.clone();
+        Ok((path, self.current.clone()))
+    }
 }
 
 pub(crate) fn write_config_json(path: &Path, value: &impl Serialize) -> io::Result<()> {

@@ -6,14 +6,15 @@ use std::sync::Arc;
 use gpui_kit::{
     App, AppContext as _, ClipboardItem, Context, DragMoveEvent, ElementId, Entity, FocusHandle,
     FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
-    ParentElement as _, Pixels, Point, Render, ScrollHandle, ScrollWheelEvent, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, anchored,
+    ParentElement as _, Pixels, Point, Render, ScrollHandle, ScrollStrategy, ScrollWheelEvent,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    UniformListScrollHandle, Window, anchored,
     component::{
         Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Input, InputEvent, InputState},
     },
-    deferred, div, px, rgb, rgba, transparent_black,
+    deferred, div, px, rgb, rgba, transparent_black, uniform_list,
 };
 use gpui_terminal::TerminalProgress;
 
@@ -80,20 +81,93 @@ struct DockerLogsState {
     live: bool,
     /// Stick to the bottom of the log view as new lines arrive.
     follow: bool,
-    scroll: ScrollHandle,
+    scroll: UniformListScrollHandle,
     stream_task: Option<Task<()>>,
     loading: bool,
     error: Option<String>,
     logs: String,
+    /// Cached filtered lines `(1-based line_no, text, severity: 0=normal, 1=warn, 2=error)`
+    /// rebuilt only when `logs` or the search query changes, rendered via `uniform_list`.
+    total_lines: usize,
+    cached_lines: Vec<(usize, SharedString, u8)>,
+    cached_query: String,
     search: Entity<InputState>,
     _search_sub: Subscription,
     request_seq: u64,
     focus: FocusHandle,
 }
 
+impl DockerLogsState {
+    fn rebuild_line_cache(&mut self, query: &str) {
+        self.cached_query.clear();
+        self.cached_query.push_str(query);
+        self.cached_lines.clear();
+        if self.logs.is_empty() {
+            self.total_lines = 0;
+            return;
+        }
+        let mut total = 0usize;
+        for (idx, line) in self.logs.lines().enumerate() {
+            total = idx + 1;
+            if !query.is_empty() && !contains_ascii_case_insensitive(line, query) {
+                continue;
+            }
+            let severity = if contains_ascii_case_insensitive(line, "error")
+                || contains_ascii_case_insensitive(line, "fatal")
+                || contains_ascii_case_insensitive(line, "panic")
+            {
+                2
+            } else if contains_ascii_case_insensitive(line, "warn") {
+                1
+            } else {
+                0
+            };
+            self.cached_lines.push((total, line.to_owned().into(), severity));
+        }
+        self.total_lines = total;
+    }
+
+    fn scroll_to_bottom(&self) {
+        if !self.cached_lines.is_empty() {
+            self.scroll
+                .scroll_to_item(self.cached_lines.len() - 1, ScrollStrategy::Bottom);
+        }
+    }
+}
+
+fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    let h = haystack.as_bytes();
+    if n.len() > h.len() {
+        return false;
+    }
+    // Fast path for ASCII needles (covers log severities and typical search terms).
+    if needle_lower.is_ascii() {
+        let first = n[0];
+        let limit = h.len() - n.len();
+        let mut i = 0;
+        while i <= limit {
+            if h[i].to_ascii_lowercase() == first
+                && h[i + 1..i + n.len()]
+                    .iter()
+                    .zip(&n[1..])
+                    .all(|(a, b)| a.to_ascii_lowercase() == *b)
+            {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    } else {
+        haystack.to_lowercase().contains(needle_lower)
+    }
+}
+
 struct TerminalPane {
     terminal: Entity<TerminalSession>,
-    _updates: Subscription,
     _events: Subscription,
 }
 
@@ -256,32 +330,41 @@ impl Workspace {
             }
             this.sync_file_drawer(window, cx);
             if saved.sync.auto_sync && saved.sync.is_configured() {
-                let current_hash = compute_snapshot_hash(&saved);
-                if current_hash != saved.sync.last_sync_hash {
-                    this.auto_sync_gen = this.auto_sync_gen.wrapping_add(1);
-                    let expected_gen = this.auto_sync_gen;
-                    let delay = cx
-                        .background_executor()
-                        .timer(std::time::Duration::from_secs(5));
-                    cx.spawn_in(window, async move |ws, cx| {
-                        delay.await;
-                        let _ = cx.update(|_, cx| {
-                            let _ = ws.update(cx, |this, cx| {
-                                if this.auto_sync_gen != expected_gen {
-                                    return;
-                                }
-                                let latest = this.settings.read(cx).current.clone();
-                                if latest.sync.auto_sync
-                                    && latest.sync.is_configured()
-                                    && compute_snapshot_hash(&latest) != latest.sync.last_sync_hash
-                                {
-                                    this.sync_manager.push(latest, true);
-                                }
-                            });
-                        });
-                    })
-                    .detach();
-                }
+                this.auto_sync_gen = this.auto_sync_gen.wrapping_add(1);
+                let expected_gen = this.auto_sync_gen;
+                let delay = cx
+                    .background_executor()
+                    .timer(std::time::Duration::from_secs(5));
+                // Compute snapshot hash off the UI thread after the 5s debounce
+                // so slider drags and settings edits never stall the foreground thread.
+                cx.spawn_in(window, async move |ws, cx| {
+                    delay.await;
+                    let latest = ws
+                        .update(cx, |this, cx| {
+                            if this.auto_sync_gen != expected_gen {
+                                return None;
+                            }
+                            let current = this.settings.read(cx).current.clone();
+                            (current.sync.auto_sync && current.sync.is_configured())
+                                .then_some((current, Arc::clone(&this.sync_manager)))
+                        })
+                        .ok()
+                        .flatten();
+                    if let Some((latest, sync_manager)) = latest {
+                        let should_push = cx
+                            .background_executor()
+                            .spawn(async move {
+                                let changed =
+                                    compute_snapshot_hash(&latest) != latest.sync.last_sync_hash;
+                                (changed, latest)
+                            })
+                            .await;
+                        if should_push.0 {
+                            sync_manager.push(should_push.1, true);
+                        }
+                    }
+                })
+                .detach();
             }
             cx.notify();
         });
@@ -785,7 +868,6 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> TerminalPane {
-        let updates = cx.observe(&terminal, |_, _, cx| cx.notify());
         let events = cx.subscribe_in(&terminal, window, |this, term, event, window, cx| {
             match event {
                 TerminalSessionEvent::Notification { title, body } => {
@@ -796,11 +878,13 @@ impl Workspace {
                         this.sync_file_drawer(window, cx);
                     }
                     this.sync_agent_bus(cx);
+                    cx.notify();
                 }
                 TerminalSessionEvent::SshConnected => {
                     if this.active_terminal().is_some_and(|active| active == *term) {
                         this.sync_file_drawer(window, cx);
                     }
+                    cx.notify();
                 }
                 TerminalSessionEvent::StateChanged => {
                     this.sync_agent_bus(cx);
@@ -827,7 +911,6 @@ impl Workspace {
         });
         TerminalPane {
             terminal,
-            _updates: updates,
             _events: events,
         }
     }
@@ -1202,28 +1285,58 @@ impl Workspace {
         self.monitored_terminal = next;
     }
 
-    fn open_vault(&mut self, section: VaultSection, cx: &mut Context<Self>) {
+    fn trim_inactive_tabs(&self, cx: &mut Context<Self>) {
+        for (idx, tab) in self.tabs.iter().enumerate() {
+            if !self.in_vault && idx == self.active {
+                continue;
+            }
+            for pane in &tab.panes {
+                pane.terminal.update(cx, |t, cx| t.trim_ui_cache(cx));
+            }
+        }
+    }
+
+    /// Drops lazy Vault page entities when returning to terminal mode so their
+    /// Input/Select/Slider states and CoreText buffers do not stay resident.
+    /// (`tunnels` is preserved because it owns active port-forwarding handles.)
+    fn release_vault_pages(&mut self) {
+        self.hosts = None;
+        self._hosts_events = None;
+        self.keychain = None;
+        self.snippets = None;
+        self._snippets_events = None;
+        self.preferences = None;
+        self._preferences_events = None;
+    }
+
+    fn open_vault(&mut self, section: VaultSection, window: &mut Window, cx: &mut Context<Self>) {
         self.in_vault = true;
         self.vault_section = section;
         self.telemetry_open = false;
+        self.close_file_drawer(window, cx);
+        self.trim_inactive_tabs(cx);
+        // Move focus off any hidden terminal so its cursor blink timer stops
+        // and keystroke interception does not fire behind Vault.
+        self.focus.focus(window, cx);
         self.save_session(cx);
+        crate::platform::reclaim_malloc_memory();
         cx.notify();
     }
 
-    pub fn open_hosts(&mut self, _edit_id: Option<u64>, _window: &mut Window, cx: &mut Context<Self>) {
-        self.open_vault(VaultSection::Hosts, cx);
+    pub fn open_hosts(&mut self, _edit_id: Option<u64>, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_vault(VaultSection::Hosts, window, cx);
     }
 
-    pub fn open_snippets(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        self.open_vault(VaultSection::Snippets, cx);
+    pub fn open_snippets(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_vault(VaultSection::Snippets, window, cx);
     }
 
-    pub fn open_tunnels(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        self.open_vault(VaultSection::Tunnels, cx);
+    pub fn open_tunnels(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_vault(VaultSection::Tunnels, window, cx);
     }
 
-    pub fn open_settings(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        self.open_vault(VaultSection::Settings, cx);
+    pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_vault(VaultSection::Settings, window, cx);
     }
 
     fn ensure_hosts(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<HostsPage> {
@@ -1323,6 +1436,8 @@ impl Workspace {
             cx.new(|cx| QuickConnectPalette::new(self.settings.clone(), window, cx));
         let sub = cx.subscribe_in(&quick_connect, window, |this, _, event, window, cx| {
             this.quick_connect_open = false;
+            this.quick_connect = None;
+            this._quick_connect_events = None;
             match event {
                 QuickConnectEvent::ConnectHost(host) => {
                     this.connect_host(host.clone(), window, cx);
@@ -1356,49 +1471,61 @@ impl Workspace {
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| dirs::home_dir().unwrap_or_else(|| PathBuf::from("/")));
 
-        let repo_root = Command::new("git")
-            .arg("-C")
-            .arg(&base_dir)
-            .args(["rev-parse", "--show-toplevel"])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()));
-
-        let Some(repo_root) = repo_root else {
-            crate::notify::warning(
-                self.language.text(
-                    "Current terminal directory is not inside a Git repository.",
-                    "当前本地终端目录不在 Git 仓库中，无法创建 Worktree。",
-                ),
-                window,
-                cx,
-            );
-            return;
-        };
-
-        self.worktree_repo_root = Some(repo_root);
-        self.worktree_modal_open = true;
-        if self.worktree_branch_input.is_none() {
-            let placeholder = self
-                .language
-                .text("Branch / task name, e.g. feat/agent-auth", "分支或任务名，例如 feat/agent-auth");
-            let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
-            let sub = cx.subscribe_in(&input, window, |this, _, event, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.create_git_worktree_tab(window, cx);
-                }
+        let language = self.language;
+        cx.spawn_in(window, async move |ws, cx| {
+            let repo_root = cx
+                .background_executor()
+                .spawn(async move {
+                    Command::new("git")
+                        .arg("-C")
+                        .arg(&base_dir)
+                        .args(["rev-parse", "--show-toplevel"])
+                        .output()
+                        .ok()
+                        .filter(|o| o.status.success())
+                        .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
+                })
+                .await;
+            let _ = cx.update(|window, cx| {
+                let Some(repo_root) = repo_root else {
+                    crate::notify::warning(
+                        language.text(
+                            "Current terminal directory is not inside a Git repository.",
+                            "当前本地终端目录不在 Git 仓库中，无法创建 Worktree。",
+                        ),
+                        window,
+                        cx,
+                    );
+                    return;
+                };
+                let _ = ws.update(cx, |this, cx| {
+                    this.worktree_repo_root = Some(repo_root);
+                    this.worktree_modal_open = true;
+                    if this.worktree_branch_input.is_none() {
+                        let placeholder = this.language.text(
+                            "Branch / task name, e.g. feat/agent-auth",
+                            "分支或任务名，例如 feat/agent-auth",
+                        );
+                        let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+                        let sub = cx.subscribe_in(&input, window, |this, _, event, window, cx| {
+                            if matches!(event, InputEvent::PressEnter { .. }) {
+                                this.create_git_worktree_tab(window, cx);
+                            }
+                        });
+                        this.worktree_branch_input = Some(input);
+                        this._worktree_sub = Some(sub);
+                    }
+                    if let Some(input) = &this.worktree_branch_input {
+                        input.update(cx, |i, cx| {
+                            i.set_value("", window, cx);
+                            i.focus(window, cx);
+                        });
+                    }
+                    cx.notify();
+                });
             });
-            self.worktree_branch_input = Some(input);
-            self._worktree_sub = Some(sub);
-        }
-        if let Some(input) = &self.worktree_branch_input {
-            input.update(cx, |i, cx| {
-                i.set_value("", window, cx);
-                i.focus(window, cx);
-            });
-        }
-        cx.notify();
+        })
+        .detach();
     }
 
     fn create_git_worktree_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1424,44 +1551,55 @@ impl Workspace {
         let parent = repo_root.parent().unwrap_or(&repo_root);
         let target_dir = parent.join(format!("{repo_name}-{safe_slug}"));
 
-        let output = Command::new("git")
-            .arg("-C")
-            .arg(&repo_root)
-            .args(["worktree", "add", "-b", &branch])
-            .arg(&target_dir)
-            .output();
-
         self.worktree_modal_open = false;
-        match output {
-            Ok(out) if out.status.success() => {
-                crate::notify::success(
-                    format!(
-                        "{} {}",
-                        self.language.text("Created Git worktree:", "已创建 Git Worktree："),
-                        target_dir.display()
-                    ),
-                    window,
-                    cx,
-                );
-                self.spawn_local_tab_in_cwd(Some(target_dir), true, window, cx);
-            }
-            Ok(out) => {
-                let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-                crate::notify::error(
-                    if err.is_empty() {
-                        "Failed to create git worktree.".to_owned()
-                    } else {
-                        err
-                    },
-                    window,
-                    cx,
-                );
-            }
-            Err(err) => {
-                crate::notify::error(err.to_string(), window, cx);
-            }
-        }
         cx.notify();
+        let language = self.language;
+        cx.spawn_in(window, async move |ws, cx| {
+            let target_dir_cmd = target_dir.clone();
+            let output = cx
+                .background_executor()
+                .spawn(async move {
+                    Command::new("git")
+                        .arg("-C")
+                        .arg(&repo_root)
+                        .args(["worktree", "add", "-b", &branch])
+                        .arg(&target_dir_cmd)
+                        .output()
+                })
+                .await;
+            let _ = cx.update(|window, cx| match output {
+                Ok(out) if out.status.success() => {
+                    crate::notify::success(
+                        format!(
+                            "{} {}",
+                            language.text("Created Git worktree:", "已创建 Git Worktree："),
+                            target_dir.display()
+                        ),
+                        window,
+                        cx,
+                    );
+                    let _ = ws.update(cx, |this, cx| {
+                        this.spawn_local_tab_in_cwd(Some(target_dir), true, window, cx);
+                    });
+                }
+                Ok(out) => {
+                    let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                    crate::notify::error(
+                        if err.is_empty() {
+                            "Failed to create git worktree.".to_owned()
+                        } else {
+                            err
+                        },
+                        window,
+                        cx,
+                    );
+                }
+                Err(err) => {
+                    crate::notify::error(err.to_string(), window, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     fn render_worktree_modal(&self, colors: Colors, cx: &mut Context<Self>) -> Option<impl IntoElement> {
@@ -1608,7 +1746,7 @@ impl Workspace {
                 }
             }
             FileDrawerEvent::Close => {
-                this.right_drawer = None;
+                this.close_file_drawer(window, cx);
                 cx.notify();
             }
         });
@@ -1620,7 +1758,7 @@ impl Workspace {
     pub fn open_updates(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.ensure_preferences(window, cx)
             .update(cx, |p, cx| p.open_about_tab(cx));
-        self.open_vault(VaultSection::Settings, cx);
+        self.open_vault(VaultSection::Settings, window, cx);
     }
 
     pub fn open_updates_and_check(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1653,9 +1791,14 @@ impl Workspace {
 
     fn select_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if index < self.tabs.len() {
+            let was_in_vault = self.in_vault;
             self.active = index;
             self.in_vault = false;
             self.telemetry_open = false;
+            if was_in_vault {
+                self.release_vault_pages();
+            }
+            self.trim_inactive_tabs(cx);
             if let Some(term) = self.active_terminal() {
                 term.update(cx, |t, cx| t.clear_attention(cx));
             }
@@ -1663,6 +1806,7 @@ impl Workspace {
             self.sync_file_drawer(window, cx);
             self.sync_agent_bus(cx);
             self.save_session(cx);
+            crate::platform::reclaim_malloc_memory();
             cx.notify();
         }
     }
@@ -1724,7 +1868,14 @@ impl Workspace {
             self.telemetry_open = false;
         }
         let removed = self.tabs.remove(index);
-        for pane in removed.panes {
+        for pane in &removed.panes {
+            if self
+                .docker_logs
+                .as_ref()
+                .is_some_and(|st| st.session == pane.terminal)
+            {
+                self.docker_logs = None;
+            }
             pane.terminal.update(cx, |t, cx| t.shutdown(cx));
         }
         if self.tabs.is_empty() {
@@ -1740,6 +1891,7 @@ impl Workspace {
         self.sync_file_drawer(window, cx);
         self.sync_agent_bus(cx);
         self.save_session(cx);
+        crate::platform::reclaim_malloc_memory();
         cx.notify();
     }
 
@@ -1964,9 +2116,24 @@ impl Workspace {
             self.ensure_quick_connect(window, cx)
                 .update(cx, |qc, cx| qc.focus_input(window, cx));
         } else {
+            self.quick_connect = None;
+            self._quick_connect_events = None;
             self.restore_active_focus(window, cx);
+            crate::platform::reclaim_malloc_memory();
         }
         cx.notify();
+    }
+
+    fn close_file_drawer(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.right_drawer == Some(RightDrawer::Files) {
+            self.right_drawer = None;
+        }
+        if let Some(drawer) = &self.file_drawer {
+            drawer.update(cx, |drawer, _| {
+                drawer.close_and_release();
+            });
+            crate::platform::reclaim_malloc_memory();
+        }
     }
 
     fn toggle_right_drawer(
@@ -1976,8 +2143,15 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if self.right_drawer == Some(drawer) {
-            self.right_drawer = None;
+            if drawer == RightDrawer::Files {
+                self.close_file_drawer(window, cx);
+            } else {
+                self.right_drawer = None;
+            }
         } else if drawer != RightDrawer::Files || self.file_drawer_terminal(cx).is_some() {
+            if self.right_drawer == Some(RightDrawer::Files) {
+                self.close_file_drawer(window, cx);
+            }
             self.right_drawer = Some(drawer);
             if drawer == RightDrawer::Files {
                 self.sync_file_drawer(window, cx);
@@ -2127,10 +2301,14 @@ impl Workspace {
                 colors.secondary
             }))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(|this, _, _, cx| {
+            .on_click(cx.listener(|this, _, window, cx| {
                 this.in_vault = true;
                 this.telemetry_open = false;
                 this.tab_context_menu = None;
+                this.close_file_drawer(window, cx);
+                this.trim_inactive_tabs(cx);
+                this.focus.focus(window, cx);
+                crate::platform::reclaim_malloc_memory();
                 cx.notify();
             }))
             .child(Icon::Home.render(
@@ -3801,9 +3979,15 @@ impl Workspace {
         };
         let placeholder = self.language.text("Filter logs…", "过滤日志…");
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
-        let _search_sub = cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
+        let _search_sub = cx.subscribe(&search, |this, input, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
-                cx.notify();
+                let query = input.read(cx).value().trim().to_lowercase();
+                if let Some(st) = this.docker_logs.as_mut()
+                    && st.cached_query != query
+                {
+                    st.rebuild_line_cache(&query);
+                    cx.notify();
+                }
             }
         });
         let focus = cx.focus_handle();
@@ -3818,11 +4002,14 @@ impl Workspace {
             timestamps: false,
             live: container_running,
             follow: true,
-            scroll: ScrollHandle::new(),
+            scroll: UniformListScrollHandle::new(),
             stream_task: None,
             loading: true,
             error: None,
             logs: String::new(),
+            total_lines: 0,
+            cached_lines: Vec::new(),
+            cached_query: String::new(),
             search,
             _search_sub,
             request_seq: 0,
@@ -3888,8 +4075,10 @@ impl Workspace {
                     Ok(logs) => {
                         state.logs = logs;
                         state.error = None;
+                        let query = state.cached_query.clone();
+                        state.rebuild_line_cache(&query);
                         if state.follow {
-                            state.scroll.scroll_to_bottom();
+                            state.scroll_to_bottom();
                         }
                     }
                     Err(err) => {
@@ -3909,6 +4098,7 @@ impl Workspace {
             let handle = term.read(cx).focus_handle();
             handle.focus(window, cx);
         }
+        crate::platform::reclaim_malloc_memory();
         cx.notify();
     }
 
@@ -3951,31 +4141,62 @@ impl Workspace {
             loop {
                 while let Some(chunk) = rx.recv().await {
                     match chunk {
-                        Ok(text) => {
-                            if text.is_empty() {
-                                continue;
+                        Ok(mut text) => {
+                            // Drain any already-queued chunks before notifying GPUI,
+                            // coalescing rapid log bursts into a single UI update.
+                            let mut stream_err: Option<String> = None;
+                            while let Ok(next) = rx.try_recv() {
+                                match next {
+                                    Ok(more) => text.push_str(&more),
+                                    Err(err) => {
+                                        stream_err = Some(err);
+                                        break;
+                                    }
+                                }
                             }
-                            let keep_going = ws
-                                .update(cx, |this, cx| {
+                            if !text.is_empty() {
+                                let keep_going = ws
+                                    .update(cx, |this, cx| {
+                                        let Some(st) = this.docker_logs.as_mut() else {
+                                            return false;
+                                        };
+                                        if st.request_seq != seq {
+                                            return false;
+                                        }
+                                        append_docker_logs_chunk(&mut st.logs, &text);
+                                        let query = st.cached_query.clone();
+                                        st.rebuild_line_cache(&query);
+                                        st.loading = false;
+                                        st.error = None;
+                                        if st.follow {
+                                            st.scroll_to_bottom();
+                                        }
+                                        cx.notify();
+                                        true
+                                    })
+                                    .unwrap_or(false);
+                                if !keep_going {
+                                    return;
+                                }
+                            }
+                            if let Some(err) = stream_err {
+                                let _ = ws.update(cx, |this, cx| {
                                     let Some(st) = this.docker_logs.as_mut() else {
-                                        return false;
+                                        return;
                                     };
                                     if st.request_seq != seq {
-                                        return false;
+                                        return;
                                     }
-                                    append_docker_logs_chunk(&mut st.logs, &text);
                                     st.loading = false;
-                                    st.error = None;
-                                    if st.follow {
-                                        st.scroll.scroll_to_bottom();
-                                    }
+                                    st.error = Some(err);
                                     cx.notify();
-                                    true
-                                })
-                                .unwrap_or(false);
-                            if !keep_going {
+                                });
                                 return;
                             }
+                            // Cap live log re-render rate to ~25 Hz during floods.
+                            cx.background_executor()
+                                .timer(std::time::Duration::from_millis(40))
+                                .await;
                         }
                         Err(err) => {
                             let _ = ws.update(cx, |this, cx| {
@@ -4039,6 +4260,8 @@ impl Workspace {
                         // The stream re-prints the whole tail; drop the old
                         // buffer to avoid duplicated lines.
                         st.logs.clear();
+                        st.cached_lines.clear();
+                        st.total_lines = 0;
                         st.session.read(cx).stream_docker_logs(
                             st.container_name.clone(),
                             st.tail,
@@ -4066,6 +4289,8 @@ impl Workspace {
         st.live = live;
         if live {
             st.logs.clear();
+            st.cached_lines.clear();
+            st.total_lines = 0;
             st.error = None;
             self.start_docker_logs_stream(window, cx);
         } else {
@@ -4089,21 +4314,8 @@ impl Workspace {
         } else {
             colors.muted
         };
-        let query = state.search.read(cx).value().trim().to_lowercase();
-        let all_lines: Vec<&str> = if state.logs.is_empty() {
-            Vec::new()
-        } else {
-            state.logs.lines().collect()
-        };
-        let total_lines = all_lines.len();
-        let filtered_lines: Vec<(usize, String)> = all_lines
-            .into_iter()
-            .enumerate()
-            .filter(|(_, line)| query.is_empty() || line.to_lowercase().contains(&query))
-            .map(|(idx, line)| (idx + 1, line.to_owned()))
-            .collect();
-        let shown_lines = filtered_lines.len();
-        let copy_text = state.logs.clone();
+        let total_lines = state.total_lines;
+        let shown_lines = state.cached_lines.len();
 
         let tail_btn = |tail: usize| {
             let active = state.tail == tail;
@@ -4350,7 +4562,7 @@ impl Workspace {
                                         if let Some(st) = this.docker_logs.as_mut() {
                                             st.follow = !st.follow;
                                             if st.follow {
-                                                st.scroll.scroll_to_bottom();
+                                                st.scroll_to_bottom();
                                             }
                                             cx.notify();
                                         }
@@ -4385,10 +4597,12 @@ impl Workspace {
                                     .ghost()
                                     .xsmall()
                                     .icon(Icon::Copy)
-                                    .on_click(cx.listener(move |_, _, window, cx| {
-                                        if !copy_text.is_empty() {
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if let Some(st) = this.docker_logs.as_ref()
+                                            && !st.logs.is_empty()
+                                        {
                                             cx.write_to_clipboard(ClipboardItem::new_string(
-                                                copy_text.clone(),
+                                                st.logs.clone(),
                                             ));
                                             crate::notify::success(
                                                 language.text(
@@ -4435,7 +4649,7 @@ impl Workspace {
                             .flex_shrink_0()
                             .child(if state.loading {
                                 language.text("Loading…", "加载中…").to_owned()
-                            } else if query.is_empty() {
+                            } else if state.cached_query.is_empty() {
                                 format!("{total_lines} {}", language.text("lines", "行"))
                             } else {
                                 format!(
@@ -4448,30 +4662,23 @@ impl Workspace {
             .child(
                 div()
                     .id("docker-logs-body")
-                    .track_scroll(&state.scroll)
                     .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
                         let Some(st) = this.docker_logs.as_mut() else {
                             return;
                         };
                         let dy = event.delta.pixel_delta(px(18.)).y;
-                        let at_bottom =
-                            st.scroll.offset().y >= st.scroll.max_offset().y - px(2.);
                         if dy < px(0.) {
                             // Scrolling up toward older logs: release follow.
                             if st.follow {
                                 st.follow = false;
                                 cx.notify();
                             }
-                        } else if dy > px(0.) && at_bottom && !st.follow {
-                            // Back at the newest line: resume following.
-                            st.follow = true;
-                            st.scroll.scroll_to_bottom();
-                            cx.notify();
                         }
                     }))
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
                     .p(px(12.))
                     .font_family(self.font_family.clone())
                     .text_size(px(12.))
@@ -4530,7 +4737,7 @@ impl Workspace {
                             )
                     }))
                     .children(
-                        (!state.loading && state.error.is_none() && filtered_lines.is_empty()).then(
+                        (!state.loading && state.error.is_none() && shown_lines == 0).then(
                             || {
                                 div()
                                     .py(px(40.))
@@ -4546,46 +4753,55 @@ impl Workspace {
                         ),
                     )
                     .children(
-                        (!state.loading && state.error.is_none()).then(|| {
-                            div().flex().flex_col().children(filtered_lines.into_iter().map(
-                                |(line_no, line)| {
-                                    let lower = line.to_lowercase();
-                                    let line_color = if lower.contains("error")
-                                        || lower.contains("fatal")
-                                        || lower.contains("panic")
-                                    {
-                                        colors.danger
-                                    } else if lower.contains("warn") {
-                                        colors.warning()
-                                    } else {
-                                        colors.foreground
+                        (!state.loading && state.error.is_none() && shown_lines > 0).then(|| {
+                            uniform_list(
+                                "docker-logs-virtual-list",
+                                shown_lines,
+                                cx.processor(move |this, range: std::ops::Range<usize>, _, _| {
+                                    let Some(st) = this.docker_logs.as_ref() else {
+                                        return Vec::new();
                                     };
-                                    div()
-                                        .flex()
-                                        .items_start()
-                                        .gap(px(10.))
-                                        .px(px(4.))
-                                        .py(px(1.))
-                                        .rounded(px(3.))
-                                        .hover(|s| s.bg(colors.surface_hover_glass()))
-                                        .child(
+                                    range
+                                        .filter_map(|ix| st.cached_lines.get(ix))
+                                        .map(|(line_no, line, severity)| {
+                                            let line_color = match severity {
+                                                2 => colors.danger,
+                                                1 => colors.warning(),
+                                                _ => colors.foreground,
+                                            };
                                             div()
-                                                .w(px(38.))
-                                                .flex_shrink_0()
-                                                .text_right()
-                                                .text_size(px(10.5))
-                                                .text_color(rgb(colors.muted))
-                                                .child(format!("{line_no}")),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .text_color(rgb(line_color))
-                                                .child(line),
-                                        )
-                                },
-                            ))
+                                                .h(px(20.))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(10.))
+                                                .px(px(4.))
+                                                .rounded(px(3.))
+                                                .overflow_hidden()
+                                                .hover(|s| s.bg(colors.surface_hover_glass()))
+                                                .child(
+                                                    div()
+                                                        .w(px(38.))
+                                                        .flex_shrink_0()
+                                                        .text_right()
+                                                        .text_size(px(10.5))
+                                                        .text_color(rgb(colors.muted))
+                                                        .child(format!("{line_no}")),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_color(rgb(line_color))
+                                                        .child(line.clone()),
+                                                )
+                                        })
+                                        .collect()
+                                }),
+                            )
+                            .track_scroll(&state.scroll)
+                            .flex_1()
+                            .size_full()
                         }),
                     ),
             );
@@ -5163,8 +5379,8 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, action: &SelectTab, window, cx| {
                 this.select_tab(action.index, window, cx)
             }))
-            .on_action(cx.listener(|this, _: &ShowVault, _, cx| {
-                this.open_vault(VaultSection::Hosts, cx);
+            .on_action(cx.listener(|this, _: &ShowVault, window, cx| {
+                this.open_vault(VaultSection::Hosts, window, cx);
                 cx.stop_propagation();
             }))
             .on_action(cx.listener(|this, _: &SplitPane, window, cx| {

@@ -92,21 +92,23 @@ impl Default for OscScanner {
 
 impl OscScanner {
     pub fn advance(&mut self, bytes: &[u8], out: &mut Vec<OscEvent>) {
-        let bytes = if bytes.len() >= 32 && self.state == ScanState::Ground {
-            // Ordinary output cannot change the scanner state before an introducer.
-            let Some(first) = memchr3(0x1b, 0x9d, 0x90, bytes) else {
-                return;
-            };
-            &bytes[first..]
-        }
-        else {
-            bytes
-        };
         self.advance_inner(bytes, out, true);
     }
 
     fn advance_inner(&mut self, bytes: &[u8], out: &mut Vec<OscEvent>, allow_dcs: bool) {
-        for &byte in bytes {
+        let mut i = 0;
+        while i < bytes.len() {
+            if self.state == ScanState::Ground {
+                let remaining = &bytes[i..];
+                if remaining.len() >= 16 {
+                    let Some(offset) = memchr3(0x1b, 0x9d, 0x90, remaining) else {
+                        return;
+                    };
+                    i += offset;
+                }
+            }
+            let byte = bytes[i];
+            i += 1;
             match self.state {
                 ScanState::Ground => {
                     if byte == 0x1b {
@@ -205,23 +207,33 @@ impl OscScanner {
     }
 
     fn dispatch_dcs(&mut self, out: &mut Vec<OscEvent>) {
-        let payload = std::mem::take(&mut self.dcs_buf);
-        let Some(rest) = payload.strip_prefix(b"tmux;")
-        else {
-            return;
-        };
-        // Unescape doubled ESC inside tmux passthrough.
-        let mut unwrapped = Vec::with_capacity(rest.len());
-        let mut i = 0;
-        while i < rest.len() {
-            if rest[i] == 0x1b && i + 1 < rest.len() && rest[i + 1] == 0x1b {
-                unwrapped.push(0x1b);
-                i += 2;
-            }
+        let unwrapped = {
+            let Some(rest) = self.dcs_buf.strip_prefix(b"tmux;")
             else {
-                unwrapped.push(rest[i]);
-                i += 1;
+                self.dcs_buf.clear();
+                if self.dcs_buf.capacity() > 4096 {
+                    self.dcs_buf.shrink_to(1024);
+                }
+                return;
+            };
+            // Unescape doubled ESC inside tmux passthrough.
+            let mut unwrapped = Vec::with_capacity(rest.len());
+            let mut i = 0;
+            while i < rest.len() {
+                if rest[i] == 0x1b && i + 1 < rest.len() && rest[i + 1] == 0x1b {
+                    unwrapped.push(0x1b);
+                    i += 2;
+                }
+                else {
+                    unwrapped.push(rest[i]);
+                    i += 1;
+                }
             }
+            unwrapped
+        };
+        self.dcs_buf.clear();
+        if self.dcs_buf.capacity() > 4096 {
+            self.dcs_buf.shrink_to(1024);
         }
         let mut inner = OscScanner { state:         ScanState::Ground,
                                      osc_buf:       Vec::new(),
@@ -232,52 +244,53 @@ impl OscScanner {
     }
 
     fn dispatch_osc(&mut self, out: &mut Vec<OscEvent>) {
-        let raw = std::mem::take(&mut self.osc_buf);
-        let Ok(text) = std::str::from_utf8(&raw)
-        else {
-            return;
-        };
-        let Some((code, rest)) = text.split_once(';')
-        else {
-            return;
-        };
-        match code {
-            "7" => {
-                if let Some(cwd) = parse_osc7_cwd(rest) {
-                    out.push(OscEvent::Cwd(cwd));
-                }
-            }
-            "9" => {
-                if let Some(prog_str) = rest.strip_prefix("4;") {
-                    if let Some(progress) = parse_osc9_4_progress(prog_str) {
-                        out.push(OscEvent::Progress(progress));
+        let mut raw = std::mem::take(&mut self.osc_buf);
+        if let Ok(text) = std::str::from_utf8(&raw)
+            && let Some((code, rest)) = text.split_once(';')
+        {
+            match code {
+                "7" => {
+                    if let Some(cwd) = parse_osc7_cwd(rest) {
+                        out.push(OscEvent::Cwd(cwd));
                     }
                 }
-                else {
-                    let body = rest.trim();
-                    if !body.is_empty() {
-                        out.push(OscEvent::Notification { title: None,
-                                                          body:  body.to_owned(), });
+                "9" => {
+                    if let Some(prog_str) = rest.strip_prefix("4;") {
+                        if let Some(progress) = parse_osc9_4_progress(prog_str) {
+                            out.push(OscEvent::Progress(progress));
+                        }
+                    }
+                    else {
+                        let body = rest.trim();
+                        if !body.is_empty() {
+                            out.push(OscEvent::Notification { title: None,
+                                                              body:  body.to_owned(), });
+                        }
                     }
                 }
-            }
-            "99" => {
-                if let Some(event) = self.parse_osc99_kitty(rest) {
-                    out.push(event);
+                "99" => {
+                    if let Some(event) = self.parse_osc99_kitty(rest) {
+                        out.push(event);
+                    }
                 }
-            }
-            "777" => {
-                if let Some(event) = parse_osc777(rest) {
-                    out.push(event);
+                "777" => {
+                    if let Some(event) = parse_osc777(rest) {
+                        out.push(event);
+                    }
                 }
-            }
-            "133" => {
-                if let Some(mark) = parse_osc133(rest) {
-                    out.push(OscEvent::ShellMark(mark));
+                "133" => {
+                    if let Some(mark) = parse_osc133(rest) {
+                        out.push(OscEvent::ShellMark(mark));
+                    }
                 }
+                _ => {}
             }
-            _ => {}
         }
+        raw.clear();
+        if raw.capacity() > 4096 {
+            raw.shrink_to(1024);
+        }
+        self.osc_buf = raw;
     }
 
     fn parse_osc99_kitty(&mut self, rest: &str) -> Option<OscEvent> {

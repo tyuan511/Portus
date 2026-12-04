@@ -7,7 +7,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
-use argon2::Argon2;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::{DateTime, Utc};
@@ -185,11 +184,7 @@ pub fn compute_snapshot_hash(settings: &Settings) -> String {
 }
 
 fn derive_sync_key(passphrase: &str, salt: &[u8]) -> Result<[u8; 32], String> {
-    let mut key = [0u8; 32];
-    Argon2::default()
-        .hash_password_into(passphrase.as_bytes(), salt, &mut key)
-        .map_err(|e| format!("Key derivation failed: {e}"))?;
-    Ok(key)
+    crate::vault::derive_argon2_key(passphrase, salt)
 }
 
 pub fn seal_envelope(

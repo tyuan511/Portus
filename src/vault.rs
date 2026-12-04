@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Write as _};
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -32,12 +33,95 @@ struct EncryptedVaultFile {
     ciphertext: String,
 }
 
-fn derive_key(passphrase: &str, salt: &[u8]) -> Result<[u8; 32], String> {
+/// Derives a 32-byte key with `Argon2::default()` using an `mmap`-backed
+/// scratch buffer on macOS/Linux so the 19 MiB working memory is immediately
+/// returned to the OS via `munmap` instead of being retained indefinitely by
+/// `libmalloc` / `xzm` as dirty `Malloc Large (empty)` pages.
+pub(crate) fn derive_argon2_key(passphrase: &str, salt: &[u8]) -> Result<[u8; 32], String> {
+    let argon2 = Argon2::default();
     let mut key = [0u8; 32];
-    Argon2::default()
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        use argon2::Block;
+        use std::ffi::c_void;
+
+        const PROT_READ: i32 = 0x01;
+        const PROT_WRITE: i32 = 0x02;
+        const MAP_PRIVATE: i32 = 0x0002;
+        #[cfg(target_os = "macos")]
+        const MAP_ANON: i32 = 0x1000;
+        #[cfg(target_os = "linux")]
+        const MAP_ANON: i32 = 0x0020;
+
+        unsafe extern "C" {
+            fn mmap(
+                addr: *mut c_void,
+                len: usize,
+                prot: i32,
+                flags: i32,
+                fd: i32,
+                offset: i64,
+            ) -> *mut c_void;
+            fn munmap(addr: *mut c_void, len: usize) -> i32;
+        }
+
+        struct MmapBlocks {
+            ptr: *mut c_void,
+            byte_len: usize,
+            blocks_len: usize,
+        }
+
+        impl Drop for MmapBlocks {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = munmap(self.ptr, self.byte_len);
+                }
+            }
+        }
+
+        let blocks_len = argon2.params().block_count();
+        let byte_len = blocks_len
+            .checked_mul(std::mem::size_of::<Block>())
+            .ok_or_else(|| "Argon2 memory size overflow".to_string())?;
+        let ptr = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                byte_len,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANON,
+                -1,
+                0,
+            )
+        };
+        let map_failed = usize::MAX as *mut c_void;
+        if !ptr.is_null() && ptr != map_failed {
+            let guard = MmapBlocks {
+                ptr,
+                byte_len,
+                blocks_len,
+            };
+            // `mmap(MAP_ANON)` returns page-aligned zeroed memory, and
+            // `argon2::Block` is a `[u64; 128]` wrapper where all-zeros is valid.
+            let slice = unsafe {
+                std::slice::from_raw_parts_mut(guard.ptr.cast::<Block>(), guard.blocks_len)
+            };
+            argon2
+                .hash_password_into_with_memory(passphrase.as_bytes(), salt, &mut key, slice)
+                .map_err(|e| format!("Key derivation failed: {e}"))?;
+            drop(guard);
+            return Ok(key);
+        }
+    }
+
+    argon2
         .hash_password_into(passphrase.as_bytes(), salt, &mut key)
         .map_err(|e| format!("Key derivation failed: {e}"))?;
     Ok(key)
+}
+
+fn derive_key(passphrase: &str, salt: &[u8]) -> Result<[u8; 32], String> {
+    derive_argon2_key(passphrase, salt)
 }
 
 pub fn export_vault(settings: &Settings, passphrase: &str) -> Result<Vec<u8>, String> {
@@ -177,17 +261,46 @@ pub fn merge_vault_into(settings: &mut Settings, payload: VaultPayload) -> (usiz
 
 const SECRET_PREFIX: &str = "enc:v1:";
 
+static CACHED_LOCAL_KEY: OnceLock<Mutex<Option<[u8; 32]>>> = OnceLock::new();
+
+fn local_key_cache() -> &'static Mutex<Option<[u8; 32]>> {
+    CACHED_LOCAL_KEY.get_or_init(|| Mutex::new(None))
+}
+
 fn read_local_key(path: &Path) -> io::Result<[u8; 32]> {
     fs::read(path)?
         .try_into()
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Invalid local key length"))
 }
 
+fn cached_read_local_key() -> io::Result<[u8; 32]> {
+    if let Ok(guard) = local_key_cache().lock()
+        && let Some(key) = *guard
+    {
+        return Ok(key);
+    }
+    let key = read_local_key(&config_dir()?.join(LOCAL_KEY_FILE))?;
+    if let Ok(mut guard) = local_key_cache().lock() {
+        *guard = Some(key);
+    }
+    Ok(key)
+}
+
 fn load_or_create_local_key() -> io::Result<[u8; 32]> {
+    if let Ok(guard) = local_key_cache().lock()
+        && let Some(key) = *guard
+    {
+        return Ok(key);
+    }
     let directory = config_dir()?;
     let path = directory.join(LOCAL_KEY_FILE);
     match read_local_key(&path) {
-        Ok(key) => return Ok(key),
+        Ok(key) => {
+            if let Ok(mut guard) = local_key_cache().lock() {
+                *guard = Some(key);
+            }
+            return Ok(key);
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
@@ -198,11 +311,15 @@ fn load_or_create_local_key() -> io::Result<[u8; 32]> {
     let mut file = tempfile::NamedTempFile::new_in(directory)?;
     file.write_all(&key)?;
     file.as_file().sync_all()?;
-    match file.persist_noclobber(&path) {
-        Ok(_) => Ok(key),
-        Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => read_local_key(&path),
-        Err(error) => Err(error.error),
+    let resolved = match file.persist_noclobber(&path) {
+        Ok(_) => key,
+        Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => read_local_key(&path)?,
+        Err(error) => return Err(error.error),
+    };
+    if let Ok(mut guard) = local_key_cache().lock() {
+        *guard = Some(resolved);
     }
+    Ok(resolved)
 }
 
 pub fn encrypt_secret_with_key(plaintext: &str, key: &[u8; 32]) -> Result<String, String> {
@@ -256,7 +373,7 @@ pub fn decrypt_secret(stored: &str) -> Option<String> {
     if !stored.starts_with(SECRET_PREFIX) {
         return Some(stored.to_owned());
     }
-    let key = read_local_key(&config_dir().ok()?.join(LOCAL_KEY_FILE)).ok()?;
+    let key = cached_read_local_key().ok()?;
     decrypt_secret_with_key(stored, &key)
 }
 
@@ -316,5 +433,16 @@ mod tests {
         let (h, s, t) = merge_vault_into(&mut target, opened);
         assert_eq!((h, s, t), (1, 0, 0));
         assert_eq!(target.hosts[0].name, "Edge");
+    }
+
+    #[test]
+    fn derive_argon2_key_matches_default_argon2() {
+        let salt = b"0123456789abcdef";
+        let mut expected = [0u8; 32];
+        Argon2::default()
+            .hash_password_into(b"portus-passphrase", salt, &mut expected)
+            .unwrap();
+        let actual = derive_argon2_key("portus-passphrase", salt).unwrap();
+        assert_eq!(actual, expected);
     }
 }

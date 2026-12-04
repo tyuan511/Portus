@@ -79,14 +79,24 @@ impl<T: Default> Row<T> {
             return None;
         }
 
-        // Split off cells for a new row.
-        let mut new_row = self.inner.split_off(columns);
-        let index = new_row.iter().rposition(|c| !c.is_empty()).map_or(0, |i| i + 1);
-        new_row.truncate(index);
+        // Scan the tail in place so empty trailing cells never allocate a Vec.
+        let index = self.inner[columns..].iter().rposition(|c| !c.is_empty()).map_or(0, |i| i + 1);
+        let new_row = if index == 0 {
+            self.inner.truncate(columns);
+            None
+        } else {
+            let mut split = self.inner.split_off(columns);
+            split.truncate(index);
+            Some(split)
+        };
+
+        if self.inner.capacity() > columns.saturating_mul(2) {
+            self.inner.shrink_to(columns);
+        }
 
         self.occ = min(self.occ, columns);
 
-        if new_row.is_empty() { None } else { Some(new_row) }
+        new_row
     }
 
     /// Reset all cells in the row to the `template` cell.

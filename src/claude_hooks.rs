@@ -4,6 +4,7 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -20,6 +21,16 @@ const HOOKS: [(&str, &str); 2] = [
 ];
 
 pub fn plugin_dirs() -> io::Result<Option<OsString>> {
+    static CACHED: OnceLock<Option<OsString>> = OnceLock::new();
+    if let Some(cached) = CACHED.get() {
+        return Ok(cached.clone());
+    }
+    let resolved = compute_plugin_dirs()?;
+    let _ = CACHED.set(resolved.clone());
+    Ok(resolved)
+}
+
+fn compute_plugin_dirs() -> io::Result<Option<OsString>> {
     let cache = dirs::cache_dir()
         .ok_or_else(|| io::Error::other("Could not locate the application cache directory"))?
         .join("Portus/claude-plugins");

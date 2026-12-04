@@ -1,7 +1,7 @@
 //! The view entity: its state, its pump, and what a host can ask of it.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::{
     App, Bounds, Context, EventEmitter, FocusHandle, Focusable, Pixels, Point, Size, Subscription,
@@ -11,7 +11,7 @@ use gpui_kit::{
 use super::TerminalStyle;
 use super::metrics::CellMetrics;
 use super::render::RowRenderCache;
-use crate::{Result, Terminal, TerminalEvent, Transport};
+use crate::{Result, SelectionSide, Terminal, TerminalEvent, Transport};
 
 const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(530);
 const SYNC_UPDATE_SAFETY_TIMER: Duration = Duration::from_millis(64);
@@ -39,12 +39,15 @@ pub struct TerminalView<T> {
     pub(super) drag_mode:         MouseDragMode,
     pub(super) drag_anchor_pos:   Option<Point<Pixels>>,
     pub(super) drag_pointer_pos:  Option<Point<Pixels>>,
+    pub(super) last_drag_cell:    Option<(usize, usize, SelectionSide)>,
+    pub(super) last_hover_cell:   Option<(usize, usize)>,
     pub(super) selection_dragged: bool,
     pub(super) hover_url:         bool,
     pub(super) focused:           bool,
     pub(super) cursor_blink_on:   bool,
     pub(super) row_cache:         RowRenderCache,
     blink_epoch:                  u64,
+    blink_deadline:               Option<Instant>,
     _blink_task:                  Option<Task<()>>,
     pub(super) _auto_scroll_task: Option<Task<()>>,
     _sync_fallback:               Option<Task<()>>,
@@ -77,12 +80,15 @@ impl<T: Transport> TerminalView<T> {
                drag_mode: MouseDragMode::None,
                drag_anchor_pos: None,
                drag_pointer_pos: None,
+               last_drag_cell: None,
+               last_hover_cell: None,
                selection_dragged: false,
                hover_url: false,
                focused: false,
                cursor_blink_on: true,
                row_cache: RowRenderCache::default(),
                blink_epoch: 0,
+               blink_deadline: None,
                _blink_task: None,
                _auto_scroll_task: None,
                _sync_fallback: None,
@@ -112,6 +118,12 @@ impl<T: Transport> TerminalView<T> {
 
     pub fn style(&self) -> &TerminalStyle {
         &self.style
+    }
+
+    /// Releases cached shaped rows (and their CoreText line buffers) for
+    /// background or hidden tabs; rows will be lazily re-shaped on next paint.
+    pub fn trim_render_cache(&mut self) {
+        self.row_cache.shrink_empty();
     }
 
     /// Measured size of one terminal cell in pixels.
@@ -191,35 +203,60 @@ impl<T: Transport> TerminalView<T> {
     }
 
     /// Resets the cursor to visible and (re)starts the blink timer if focused
-    /// and blinking is enabled.
+    /// and blinking is enabled. Reuses the running timer task when already active
+    /// to avoid spawning a new async task on every keystroke.
     pub(super) fn reset_cursor_blink(&mut self, cx: &mut Context<Self>) {
         self.cursor_blink_on = true;
-        self.blink_epoch = self.blink_epoch.wrapping_add(1);
         if !self.focused || !self.style.cursor_blink {
+            self.blink_epoch = self.blink_epoch.wrapping_add(1);
+            self.blink_deadline = None;
             self._blink_task = None;
             return;
         }
+        let next_deadline = Instant::now() + CURSOR_BLINK_INTERVAL;
+        self.blink_deadline = Some(next_deadline);
+        if self._blink_task.is_some() {
+            return;
+        }
+        self.blink_epoch = self.blink_epoch.wrapping_add(1);
         let epoch = self.blink_epoch;
         self._blink_task = Some(cx.spawn(async move |view, cx| {
+                                    let mut sleep_for = CURSOR_BLINK_INTERVAL;
                                     loop {
-                                        cx.background_executor()
-                                          .timer(CURSOR_BLINK_INTERVAL)
-                                          .await;
-                                        let keep_going =
+                                        cx.background_executor().timer(sleep_for).await;
+                                        let next_sleep =
                                             view.update(cx, |this, cx| {
                                                     if this.blink_epoch != epoch
                                                        || !this.focused
                                                        || !this.style.cursor_blink
                                                     {
-                                                        return false;
+                                                        this._blink_task = None;
+                                                        return None;
                                                     }
-                                                    this.cursor_blink_on = !this.cursor_blink_on;
-                                                    cx.notify();
-                                                    true
+                                                    let now = Instant::now();
+                                                    if let Some(deadline) = this.blink_deadline
+                                                       && now < deadline
+                                                    {
+                                                        return Some(deadline - now);
+                                                    }
+                                                    this.blink_deadline = Some(now + CURSOR_BLINK_INTERVAL);
+                                                    // Skip toggling & repainting when cursor is hidden
+                                                    // (DECTCEM) or scrolled out of view.
+                                                    let cursor_visible = this.terminal.with_grid(|g| g.cursor_in_view().is_some());
+                                                    if cursor_visible {
+                                                        this.cursor_blink_on = !this.cursor_blink_on;
+                                                        cx.notify();
+                                                    }
+                                                    else if !this.cursor_blink_on {
+                                                        this.cursor_blink_on = true;
+                                                    }
+                                                    Some(CURSOR_BLINK_INTERVAL)
                                                 })
-                                                .unwrap_or(false);
-                                        if !keep_going {
-                                            break;
+                                                .ok()
+                                                .flatten();
+                                        match next_sleep {
+                                            Some(d) => sleep_for = d,
+                                            None => break,
                                         }
                                     }
                                 }));
@@ -228,6 +265,7 @@ impl<T: Transport> TerminalView<T> {
     pub(super) fn stop_cursor_blink(&mut self) {
         self.cursor_blink_on = true;
         self.blink_epoch = self.blink_epoch.wrapping_add(1);
+        self.blink_deadline = None;
         self._blink_task = None;
     }
 
@@ -235,7 +273,8 @@ impl<T: Transport> TerminalView<T> {
     /// changed (deferred while DECSET 2026 synchronized output is active), the
     /// program's requests as events, and the exit, once.
     fn pump(&mut self, cx: &mut Context<Self>) {
-        for event in self.terminal.drain_events() {
+        let (events, sync_active, dirty) = self.terminal.pump_step();
+        for event in events {
             cx.emit(event);
         }
         if !self.exit_reported
@@ -245,7 +284,7 @@ impl<T: Transport> TerminalView<T> {
             cx.emit(TerminalEvent::Exited(report));
         }
 
-        if self.terminal.sync_update_active() {
+        if sync_active {
             if self._sync_fallback.is_none() {
                 self._sync_fallback = Some(cx.spawn(async move |view, cx| {
                                                cx.background_executor()
@@ -261,10 +300,11 @@ impl<T: Transport> TerminalView<T> {
         }
 
         self._sync_fallback = None;
-        if self.terminal.take_dirty() {
+        if dirty {
             if self.focused && self.style.cursor_blink {
                 if self._blink_task.is_some() {
                     self.cursor_blink_on = true;
+                    self.blink_deadline = Some(Instant::now() + CURSOR_BLINK_INTERVAL);
                 }
                 else {
                     self.reset_cursor_blink(cx);
@@ -275,8 +315,11 @@ impl<T: Transport> TerminalView<T> {
     }
 
     pub(super) fn cell_metrics(&mut self, cx: &App) -> CellMetrics {
-        let metrics = *self.metrics
-                           .get_or_insert_with(|| CellMetrics::measure(&self.style, cx));
+        if let Some(metrics) = self.metrics {
+            return metrics;
+        }
+        let metrics = CellMetrics::measure(&self.style, cx);
+        self.metrics = Some(metrics);
         self.terminal
             .set_cell_size_px(metrics.width.round().max(1.0) as u16,
                               metrics.height.round().max(1.0) as u16);
@@ -284,7 +327,7 @@ impl<T: Transport> TerminalView<T> {
     }
 
     /// Sizes the terminal to `bounds`, the space its grid was laid out in.
-    pub(super) fn fit(&mut self, bounds: Bounds<Pixels>, window: &mut Window,
+    pub(super) fn fit(&mut self, bounds: Bounds<Pixels>, _window: &mut Window,
                       cx: &mut Context<Self>) {
         self.origin = bounds.origin;
         self.bounds = bounds;
@@ -296,7 +339,6 @@ impl<T: Transport> TerminalView<T> {
         if size != self.terminal.size() {
             let resized = self.terminal.resize(size);
             self.report(resized, cx);
-            window.defer(cx, |window, _| window.refresh());
         }
     }
 

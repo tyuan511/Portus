@@ -19,6 +19,21 @@ pub fn window_background_appearance(opacity: u8) -> WindowBackgroundAppearance {
     }
 }
 
+/// Hints the platform allocator to return freed heap pages back to the OS
+/// (e.g. after closing tabs, drawers, or leaving Vault pages).
+#[cfg(target_os = "macos")]
+pub fn reclaim_malloc_memory() {
+    unsafe extern "C" {
+        fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+    }
+    unsafe {
+        let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn reclaim_malloc_memory() {}
+
 #[cfg(target_os = "macos")]
 pub fn hide_traffic_lights(window: &Window) {
     use objc2_app_kit::{NSView, NSWindowButton};
@@ -152,6 +167,9 @@ fn sync_macos_window_vibrancy(window: &Window, vibrancy: bool, dark: bool) {
         if !vibrancy {
             if !portus_vev.is_null() {
                 let _: () = msg_send![portus_vev, removeFromSuperview];
+            }
+            for bv in gpui_blurred_views {
+                let _: () = msg_send![bv, setHidden: true];
             }
             return;
         }

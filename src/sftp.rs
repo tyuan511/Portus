@@ -1,18 +1,20 @@
-use std::{io, path::PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
+use std::{io, path::PathBuf};
 
 use async_channel::Sender;
 use russh::{Disconnect, client};
 use russh_sftp::client::SftpSession;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 
 use crate::settings::HostProfile;
 use crate::ssh::{
     ClientHandler, SshControl, SshPrompt, SshUiEvent, connect_target, open_sftp_session, runtime,
 };
 
-const SFTP_TRANSFER_BUFFER_SIZE: usize = 64 * 1024;
+const SFTP_TRANSFER_BUFFER_SIZE: usize = 256 * 1024;
+const SFTP_MAX_CONCURRENT_TRANSFERS: usize = 4;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileEntry {
@@ -151,35 +153,57 @@ async fn copy_sftp_file(
 }
 
 async fn upload_files(
-    sftp: &SftpSession,
-    events: &Sender<SftpEvent>,
+    sftp: Arc<SftpSession>,
+    semaphore: Arc<Semaphore>,
+    events: Sender<SftpEvent>,
     local_paths: Vec<PathBuf>,
     remote_dir: String,
 ) {
-    let mut needs_refresh = false;
+    let mut handles = Vec::with_capacity(local_paths.len());
     for local in local_paths {
-        let name = local.file_name().unwrap_or_default().to_string_lossy();
-        let remote = join_remote_path(&remote_dir, &name);
-        let result = async {
-            let mut src = tokio::fs::File::open(&local)
-                .await
-                .map_err(|e| e.to_string())?;
-            let mut dst = sftp.create(&remote).await.map_err(|e| e.to_string())?;
-            // Creating or truncating the destination can change the listing even if copying fails.
-            needs_refresh = true;
-            copy_sftp_file(&mut src, &mut dst)
-                .await
-                .map_err(|e| e.to_string())
-        }
-        .await;
-        let event = match result {
-            Ok(()) => SftpEvent::Status(format!("Uploaded {name}")),
-            Err(err) => SftpEvent::Error(format!("Upload {name} failed: {err}")),
-        };
-        let _ = events.send(event).await;
+        let sftp = Arc::clone(&sftp);
+        let sem = Arc::clone(&semaphore);
+        let events = events.clone();
+        let remote_dir = remote_dir.clone();
+        handles.push(tokio::spawn(async move {
+            let Ok(_permit) = sem.acquire_owned().await else {
+                return false;
+            };
+            let name = local
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            let remote = join_remote_path(&remote_dir, &name);
+            let mut touched = false;
+            let result = async {
+                let mut src = tokio::fs::File::open(&local)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let mut dst = sftp.create(&remote).await.map_err(|e| e.to_string())?;
+                touched = true;
+                copy_sftp_file(&mut src, &mut dst)
+                    .await
+                    .map_err(|e| e.to_string())
+            }
+            .await;
+            let event = match result {
+                Ok(()) => SftpEvent::Status(format!("Uploaded {name}")),
+                Err(err) => SftpEvent::Error(format!("Upload {name} failed: {err}")),
+            };
+            let _ = events.send(event).await;
+            touched
+        }));
     }
 
-    if needs_refresh && let Ok(entries) = read_remote_dir(sftp, &remote_dir).await {
+    let mut needs_refresh = false;
+    for handle in handles {
+        if matches!(handle.await, Ok(true)) {
+            needs_refresh = true;
+        }
+    }
+
+    if needs_refresh && let Ok(entries) = read_remote_dir(&sftp, &remote_dir).await {
         let _ = events
             .send(SftpEvent::Refreshed {
                 path: remote_dir,
@@ -246,6 +270,9 @@ async fn run_sftp(
         }
     };
 
+    let sftp = Arc::new(sftp);
+    let transfer_sem = Arc::new(Semaphore::new(SFTP_MAX_CONCURRENT_TRANSFERS));
+
     let home = sftp
         .canonicalize(".")
         .await
@@ -292,37 +319,52 @@ async fn run_sftp(
                 local_paths,
                 remote_dir,
             } => {
-                upload_files(&sftp, &events, local_paths, remote_dir).await;
+                // Run uploads in a background task so browsing/mkdir/close stay responsive.
+                tokio::spawn(upload_files(
+                    Arc::clone(&sftp),
+                    Arc::clone(&transfer_sem),
+                    events.clone(),
+                    local_paths,
+                    remote_dir,
+                ));
             }
             SftpRequest::Download { remote, local } => {
-                let name = local
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned();
-                let res: Result<(), String> = async {
-                    let mut src = sftp.open(&remote).await.map_err(|e| e.to_string())?;
-                    let mut dst = tokio::fs::File::create(&local)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    copy_sftp_file(&mut src, &mut dst)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    Ok(())
-                }
-                .await;
-                match res {
-                    Ok(()) => {
-                        let _ = events
-                            .send(SftpEvent::Status(format!("Downloaded {name}")))
-                            .await;
+                let sftp = Arc::clone(&sftp);
+                let sem = Arc::clone(&transfer_sem);
+                let events = events.clone();
+                tokio::spawn(async move {
+                    let Ok(_permit) = sem.acquire_owned().await else {
+                        return;
+                    };
+                    let name = local
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned();
+                    let res: Result<(), String> = async {
+                        let mut src = sftp.open(&remote).await.map_err(|e| e.to_string())?;
+                        let mut dst = tokio::fs::File::create(&local)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        copy_sftp_file(&mut src, &mut dst)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        Ok(())
                     }
-                    Err(err) => {
-                        let _ = events
-                            .send(SftpEvent::Error(format!("Download {name} failed: {err}")))
-                            .await;
+                    .await;
+                    match res {
+                        Ok(()) => {
+                            let _ = events
+                                .send(SftpEvent::Status(format!("Downloaded {name}")))
+                                .await;
+                        }
+                        Err(err) => {
+                            let _ = events
+                                .send(SftpEvent::Error(format!("Download {name} failed: {err}")))
+                                .await;
+                        }
                     }
-                }
+                });
             }
             SftpRequest::Mkdir(path) => match sftp.create_dir(&path).await {
                 Ok(()) => {

@@ -219,6 +219,12 @@ impl Cell {
     pub fn hyperlink(&self) -> Option<Hyperlink> {
         self.extra.as_ref()?.hyperlink.clone()
     }
+
+    /// Returns whether this cell has an attached hyperlink without cloning.
+    #[inline]
+    pub fn has_hyperlink(&self) -> bool {
+        self.extra.as_ref().is_some_and(|extra| extra.hyperlink.is_some())
+    }
 }
 
 impl GridCell for Cell {

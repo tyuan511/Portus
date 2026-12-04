@@ -24,6 +24,7 @@ const MAX_READ_BYTES: usize = 256 * 1024;
 const RELAY_COMMAND_TIMEOUT_SECS: u64 = 60;
 pub(crate) const APPROVAL_TIMEOUT_SECS: u64 = 180;
 pub(crate) const MAX_AUDIT_SESSIONS: usize = 64;
+const MAX_AUDIT_EVENTS_PER_SESSION: usize = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum McpToolRisk {
@@ -241,6 +242,7 @@ struct ActiveSessionEntry {
 
 struct ServerInner {
     settings: Settings,
+    settings_stamp: Option<(SystemTime, u64)>,
     client_name: String,
     active_sessions: HashMap<String, ActiveSessionEntry>,
     audit_sessions: Vec<McpAuditSession>,
@@ -262,6 +264,7 @@ impl McpServer {
         Arc::new(Self {
             inner: Mutex::new(ServerInner {
                 settings,
+                settings_stamp: None,
                 client_name: "MCP Client".to_owned(),
                 active_sessions: HashMap::new(),
                 audit_sessions: Vec::new(),
@@ -279,10 +282,16 @@ impl McpServer {
 
     fn reload_settings(&self) -> Settings {
         let mut inner = self.lock();
-        if let Some(path) = &self.settings_path
-            && let Ok(store) = SettingsStore::load(path.clone())
-        {
-            inner.settings = store.current;
+        if let Some(path) = &self.settings_path {
+            let stamp = std::fs::metadata(path)
+                .ok()
+                .and_then(|meta| Some((meta.modified().ok()?, meta.len())));
+            if stamp.is_none() || stamp != inner.settings_stamp {
+                if let Ok(store) = SettingsStore::load(path.clone()) {
+                    inner.settings = store.current;
+                    inner.settings_stamp = stamp;
+                }
+            }
         }
         inner.settings.clone()
     }
@@ -1017,24 +1026,36 @@ impl McpServer {
                 let mut stderr = Vec::new();
                 let mut exit_code: Option<u32> = None;
 
-                while let Some(msg) = ch.wait().await {
-                    match msg {
-                        ChannelMsg::Data { data } => {
-                            if stdout.len() < MAX_READ_BYTES {
-                                stdout.extend_from_slice(&data);
+                let read_res = tokio::time::timeout(
+                    Duration::from_secs(RELAY_COMMAND_TIMEOUT_SECS),
+                    async {
+                        while let Some(msg) = ch.wait().await {
+                            match msg {
+                                ChannelMsg::Data { data } => {
+                                    if stdout.len() < MAX_READ_BYTES {
+                                        stdout.extend_from_slice(&data);
+                                    }
+                                }
+                                ChannelMsg::ExtendedData { data, .. } => {
+                                    if stderr.len() < MAX_READ_BYTES {
+                                        stderr.extend_from_slice(&data);
+                                    }
+                                }
+                                ChannelMsg::ExitStatus { exit_status } => {
+                                    exit_code = Some(exit_status);
+                                }
+                                ChannelMsg::Eof | ChannelMsg::Close => break,
+                                _ => {}
                             }
                         }
-                        ChannelMsg::ExtendedData { data, .. } => {
-                            if stderr.len() < MAX_READ_BYTES {
-                                stderr.extend_from_slice(&data);
-                            }
-                        }
-                        ChannelMsg::ExitStatus { exit_status } => {
-                            exit_code = Some(exit_status);
-                        }
-                        ChannelMsg::Eof | ChannelMsg::Close => break,
-                        _ => {}
-                    }
+                    },
+                )
+                .await;
+                if read_res.is_err() {
+                    let _ = ch.close().await;
+                    return Err(format!(
+                        "Command timed out after {RELAY_COMMAND_TIMEOUT_SECS}s."
+                    ));
                 }
 
                 let mut combined = String::from_utf8_lossy(&stdout).into_owned();
@@ -1196,7 +1217,7 @@ impl McpServer {
                     .await
                     .map_err(|e| format!("sftp_read failed: {e}"))?;
                 let mut buf = Vec::new();
-                let mut chunk = [0u8; 8192];
+                let mut chunk = vec![0u8; 64 * 1024];
                 while buf.len() < MAX_READ_BYTES {
                     let n = file
                         .read(&mut chunk)
@@ -1208,6 +1229,7 @@ impl McpServer {
                     let take = (MAX_READ_BYTES - buf.len()).min(n);
                     buf.extend_from_slice(&chunk[..take]);
                 }
+                let _ = sftp.close().await;
                 buf
             }
             McpSshSession::Relay(relay) => {
@@ -1539,6 +1561,10 @@ fn push_audit_event_locked(
         }
         sess.audit_hash = chain_hash(&sess.audit_hash, &event.tool, &event.summary);
         sess.events.push(event);
+        if sess.events.len() > MAX_AUDIT_EVENTS_PER_SESSION {
+            let excess = sess.events.len() - MAX_AUDIT_EVENTS_PER_SESSION;
+            sess.events.drain(..excess);
+        }
     } else {
         let hash = chain_hash("genesis", &event.tool, &event.summary);
         sessions.insert(

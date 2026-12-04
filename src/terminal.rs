@@ -229,6 +229,8 @@ pub struct TerminalSession {
     terminal: Option<Entity<TerminalView<SessionTransport>>>,
     focus: FocusHandle,
     config: TerminalConfig,
+    cached_colors: Colors,
+    cached_fg: u32,
     title: String,
     initial_title: String,
     cwd: Option<String>,
@@ -249,6 +251,7 @@ pub struct TerminalSession {
     search_open: bool,
     search_input: Option<Entity<InputState>>,
     search_position: Option<(usize, usize)>,
+    search_seq: u64,
     _search_sub: Option<Subscription>,
     composition: Composition,
     bell_flash: bool,
@@ -299,6 +302,8 @@ impl TerminalSession {
             })
             .connect(|sink| PtyTransport::spawn(&shell, sink).map(SessionTransport::Local));
 
+        let cached_colors = config.theme.colors_for(config.opacity);
+        let cached_fg = config.theme.palette_for_opacity(config.opacity).foreground;
         let terminal = match result {
             Ok(terminal) => terminal,
             Err(error) => {
@@ -307,6 +312,8 @@ impl TerminalSession {
                     terminal: None,
                     focus: cx.focus_handle(),
                     config,
+                    cached_colors,
+                    cached_fg,
                     title: initial_title.clone(),
                     initial_title,
                     cwd: cwd_string,
@@ -327,6 +334,7 @@ impl TerminalSession {
                     search_open: false,
                     search_input: None,
                     search_position: None,
+                    search_seq: 0,
                     _search_sub: None,
                     composition: Composition::default(),
                     bell_flash: false,
@@ -354,6 +362,8 @@ impl TerminalSession {
             terminal: Some(view),
             focus,
             config,
+            cached_colors,
+            cached_fg,
             title: initial_title.clone(),
             initial_title,
             cwd: cwd_string,
@@ -374,6 +384,7 @@ impl TerminalSession {
             search_open: false,
             search_input: None,
             search_position: None,
+            search_seq: 0,
             _search_sub: None,
             composition: Composition::default(),
             bell_flash: false,
@@ -394,11 +405,15 @@ impl TerminalSession {
         cx: &mut Context<Self>,
     ) -> Self {
         let initial_title = host.name.clone();
+        let cached_colors = config.theme.colors_for(config.opacity);
+        let cached_fg = config.theme.palette_for_opacity(config.opacity).foreground;
         let mut session = Self {
             session_id: alloc_session_id(),
             terminal: None,
             focus: cx.focus_handle(),
             config,
+            cached_colors,
+            cached_fg,
             title: initial_title.clone(),
             initial_title,
             cwd: None,
@@ -420,6 +435,7 @@ impl TerminalSession {
             search_open: false,
             search_input: None,
             search_position: None,
+            search_seq: 0,
             _search_sub: None,
             composition: Composition::default(),
             bell_flash: false,
@@ -504,12 +520,14 @@ impl TerminalSession {
                 let msg = error.to_string();
                 self.status = Some(TerminalStatus::StartFailed(msg.clone()));
                 crate::notify::error(msg, window, cx);
+                cx.emit(TerminalSessionEvent::StateChanged);
                 cx.notify();
                 return;
             }
         }
 
         if protocol != HostProtocol::Ssh {
+            cx.emit(TerminalSessionEvent::StateChanged);
             cx.notify();
             return;
         }
@@ -529,6 +547,7 @@ impl TerminalSession {
             }
         })
         .detach();
+        cx.emit(TerminalSessionEvent::StateChanged);
         cx.notify();
     }
 
@@ -542,6 +561,7 @@ impl TerminalSession {
             SshUiEvent::Connecting(target) => {
                 if !self.connected {
                     self.status = Some(TerminalStatus::Connecting(target));
+                    cx.emit(TerminalSessionEvent::StateChanged);
                 }
             }
             SshUiEvent::Connected => {
@@ -550,9 +570,11 @@ impl TerminalSession {
                 self.prompt_sub = None;
                 self.focus.focus(window, cx);
                 cx.emit(TerminalSessionEvent::SshConnected);
+                cx.emit(TerminalSessionEvent::StateChanged);
             }
             SshUiEvent::Telemetry(tele) => {
                 self.telemetry = Some(Arc::new(tele));
+                cx.emit(TerminalSessionEvent::StateChanged);
             }
             SshUiEvent::Prompt(prompt) => {
                 self.prompt_sub =
@@ -564,6 +586,7 @@ impl TerminalSession {
                 let status = TerminalStatus::SshError(error);
                 let msg = status.message(self.config.language, true);
                 self.status = Some(status);
+                cx.emit(TerminalSessionEvent::StateChanged);
                 let session = cx.entity().downgrade();
                 let title = self
                     .config
@@ -829,72 +852,96 @@ impl TerminalSession {
     }
 
     fn handle_image_paste(&mut self, cx: &mut Context<Self>) {
-        let Some(png) = crate::platform::read_clipboard_image_png() else {
-            return;
-        };
+        let is_ssh = self.is_ssh();
         let lang = self.config.language;
         let filename = format!("portus-paste-{}.png", now_epoch_ms());
-
-        if self.is_ssh() {
-            let remote_path = format!("/tmp/{filename}");
-            let Some(rx) = self.upload_remote_bytes(remote_path.clone(), png) else {
-                cx.emit(TerminalSessionEvent::ToastError(
-                    lang.text(
-                        "Cannot upload clipboard image: SSH session not ready.",
-                        "无法上传剪贴板截图：SSH 会话尚未就绪。",
-                    )
-                    .into(),
-                ));
+        let bg = cx.background_executor().spawn(async move {
+            let png = crate::platform::read_clipboard_image_png()?;
+            if is_ssh {
+                Some(Ok((png, None)))
+            } else {
+                let local_path = std::env::temp_dir().join(&filename);
+                match std::fs::write(&local_path, &png) {
+                    Ok(()) => Some(Ok((Vec::new(), Some(local_path)))),
+                    Err(err) => Some(Err(err.to_string())),
+                }
+            }
+        });
+        cx.spawn(async move |session, cx| {
+            let Some(result) = bg.await else {
                 return;
             };
-            cx.emit(TerminalSessionEvent::ToastInfo(
-                lang.text(
-                    "Uploading clipboard screenshot over SSH…",
-                    "正在通过 SSH 上传剪贴板截图…",
-                )
-                .into(),
-            ));
-            cx.spawn(async move |session, cx| {
-                let res = rx
-                    .await
-                    .unwrap_or_else(|_| Err("SSH session closed during upload.".to_owned()));
-                let _ = session.update(cx, |this, cx| match res {
-                    Ok(path) => {
-                        let quoted = shell_words::quote(&path);
+            match result {
+                Ok((png, None)) => {
+                    let remote_path = format!("/tmp/portus-paste-{}.png", now_epoch_ms());
+                    let rx_opt = session
+                        .update(cx, |this, cx| {
+                            let rx = this.upload_remote_bytes(remote_path, png);
+                            if rx.is_some() {
+                                cx.emit(TerminalSessionEvent::ToastInfo(
+                                    lang.text(
+                                        "Uploading clipboard screenshot over SSH…",
+                                        "正在通过 SSH 上传剪贴板截图…",
+                                    )
+                                    .into(),
+                                ));
+                            } else {
+                                cx.emit(TerminalSessionEvent::ToastError(
+                                    lang.text(
+                                        "Cannot upload clipboard image: SSH session not ready.",
+                                        "无法上传剪贴板截图：SSH 会话尚未就绪。",
+                                    )
+                                    .into(),
+                                ));
+                            }
+                            rx
+                        })
+                        .ok()
+                        .flatten();
+                    if let Some(rx) = rx_opt {
+                        let res = rx
+                            .await
+                            .unwrap_or_else(|_| Err("SSH session closed during upload.".to_owned()));
+                        let _ = session.update(cx, |this, cx| match res {
+                            Ok(path) => {
+                                let quoted = shell_words::quote(&path);
+                                let bytes = format!("{quoted} ").into_bytes();
+                                this.send_bytes(&bytes, cx);
+                                cx.emit(TerminalSessionEvent::ToastInfo(format!(
+                                    "{} {path}",
+                                    this.config
+                                        .language
+                                        .text("Uploaded screenshot to", "截图已上传至")
+                                )));
+                            }
+                            Err(err) => {
+                                cx.emit(TerminalSessionEvent::ToastError(err));
+                            }
+                        });
+                    }
+                }
+                Ok((_, Some(local_path))) => {
+                    let _ = session.update(cx, |this, cx| {
+                        let path_str = local_path.to_string_lossy().into_owned();
+                        let quoted = shell_words::quote(&path_str);
                         let bytes = format!("{quoted} ").into_bytes();
                         this.send_bytes(&bytes, cx);
                         cx.emit(TerminalSessionEvent::ToastInfo(format!(
-                            "{} {path}",
+                            "{} {path_str}",
                             this.config
                                 .language
-                                .text("Uploaded screenshot to", "截图已上传至")
+                                .text("Pasted screenshot path:", "已插入截图路径：")
                         )));
-                    }
-                    Err(err) => {
+                    });
+                }
+                Err(err) => {
+                    let _ = session.update(cx, |_, cx| {
                         cx.emit(TerminalSessionEvent::ToastError(err));
-                    }
-                });
-            })
-            .detach();
-            return;
-        }
-
-        let local_path = std::env::temp_dir().join(&filename);
-        match std::fs::write(&local_path, &png) {
-            Ok(()) => {
-                let path_str = local_path.to_string_lossy().into_owned();
-                let quoted = shell_words::quote(&path_str);
-                let bytes = format!("{quoted} ").into_bytes();
-                self.send_bytes(&bytes, cx);
-                cx.emit(TerminalSessionEvent::ToastInfo(format!(
-                    "{} {path_str}",
-                    lang.text("Pasted screenshot path:", "已插入截图路径：")
-                )));
+                    });
+                }
             }
-            Err(err) => {
-                cx.emit(TerminalSessionEvent::ToastError(err.to_string()));
-            }
-        }
+        })
+        .detach();
     }
 
     fn handle_dropped_files(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
@@ -934,36 +981,49 @@ impl TerminalSession {
             )
             .into(),
         ));
-        let bg = cx.background_executor().spawn(async move {
-            let mut prepared = Vec::new();
-            for path in paths {
-                if !path.is_file() {
-                    continue;
-                }
-                let name = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("upload.bin")
-                    .to_owned();
-                match std::fs::read(&path) {
-                    Ok(bytes) => prepared.push((name, bytes)),
-                    Err(err) => return Err(format!("{}: {err}", path.display())),
-                }
-            }
-            Ok(prepared)
-        });
+        const MAX_DROP_UPLOAD_BYTES: u64 = 64 * 1024 * 1024;
         cx.spawn(async move |session, cx| {
-            let prepared = match bg.await {
-                Ok(files) => files,
-                Err(err) => {
-                    let _ = session.update(cx, |_, cx| {
-                        cx.emit(TerminalSessionEvent::ToastError(err));
-                    });
-                    return;
-                }
-            };
             let mut uploaded_paths = Vec::new();
-            for (name, bytes) in prepared {
+            for path in paths {
+                let read_res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let meta = match std::fs::metadata(&path) {
+                            Ok(m) if m.is_file() => m,
+                            _ => return Ok(None),
+                        };
+                        if meta.len() > MAX_DROP_UPLOAD_BYTES {
+                            return Err(match lang {
+                                Language::ChineseSimplified => format!(
+                                    "{} 超过 64 MB，请使用右侧文件管理器（SFTP）流式上传。",
+                                    path.display()
+                                ),
+                                Language::English => format!(
+                                    "{} exceeds 64 MB; use the SFTP Files drawer for large transfers.",
+                                    path.display()
+                                ),
+                            });
+                        }
+                        let name = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("upload.bin")
+                            .to_owned();
+                        let bytes = std::fs::read(&path)
+                            .map_err(|err| format!("{}: {err}", path.display()))?;
+                        Ok(Some((name, bytes)))
+                    })
+                    .await;
+                let (name, bytes) = match read_res {
+                    Ok(Some(item)) => item,
+                    Ok(None) => continue,
+                    Err(err) => {
+                        let _ = session.update(cx, |_, cx| {
+                            cx.emit(TerminalSessionEvent::ToastError(err));
+                        });
+                        return;
+                    }
+                };
                 let remote = format!("/tmp/portus-uploads/{name}");
                 let rx = ctrl.upload_bytes(remote, bytes);
                 match rx.await {
@@ -1001,6 +1061,10 @@ impl TerminalSession {
 
     pub fn set_config(&mut self, config: TerminalConfig, cx: &mut Context<Self>) {
         let scrollback_changed = self.config.scrollback != config.scrollback;
+        if self.config.theme != config.theme || self.config.opacity != config.opacity {
+            self.cached_colors = config.theme.colors_for(config.opacity);
+            self.cached_fg = config.theme.palette_for_opacity(config.opacity).foreground;
+        }
         self.config = config;
         if let Some(view) = &self.terminal {
             if scrollback_changed {
@@ -1291,6 +1355,8 @@ impl TerminalSession {
     pub fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search_open = false;
         self.search_position = None;
+        self.search_input = None;
+        self._search_sub = None;
         if let Some(view) = &self.terminal {
             view.update(cx, |view, cx| {
                 view.terminal().clear_search_highlights();
@@ -1301,14 +1367,49 @@ impl TerminalSession {
         cx.notify();
     }
 
+    /// Frees per-row CoreText shaped line caches and inactive overlay inputs
+    /// when this terminal tab moves into the background.
+    pub fn trim_ui_cache(&mut self, cx: &mut Context<Self>) {
+        if let Some(view) = &self.terminal {
+            view.update(cx, |view, _| view.trim_render_cache());
+        }
+        if !self.search_open {
+            self.search_input = None;
+            self._search_sub = None;
+        }
+    }
+
     fn refresh_search(&mut self, cx: &mut Context<Self>) {
         let Some(input) = &self.search_input else {
             return;
         };
         let query = input.read(cx).value().to_string();
+        self.search_seq = self.search_seq.wrapping_add(1);
+        let seq = self.search_seq;
+        if query.is_empty() {
+            self.run_search_now(&query, cx);
+            return;
+        }
+        // Debounce search across deep scrollback so rapid typing never freezes
+        // the UI thread on every keystroke.
+        cx.spawn(async move |session, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(120))
+                .await;
+            let _ = session.update(cx, |this, cx| {
+                if this.search_seq != seq || !this.search_open {
+                    return;
+                }
+                this.run_search_now(&query, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn run_search_now(&mut self, query: &str, cx: &mut Context<Self>) {
         self.search_position = self.terminal.as_ref().and_then(|view| {
             view.update(cx, |view, cx| {
-                let position = view.terminal().start_search(&query);
+                let position = view.terminal().start_search(query);
                 cx.notify();
                 position
             })
@@ -1495,14 +1596,21 @@ fn subscribe_terminal_events(
                     .filter(|c| !c.is_control())
                     .take(256)
                     .collect();
-                this.title = if title.trim().is_empty() {
+                let next_title = if title.trim().is_empty() {
                     this.initial_title.clone()
                 } else {
                     title
                 };
+                if this.title == next_title {
+                    return;
+                }
+                this.title = next_title;
                 cx.emit(TerminalSessionEvent::StateChanged);
             }
             TerminalEvent::ResetTitle => {
+                if this.title == this.initial_title {
+                    return;
+                }
                 this.title.clone_from(&this.initial_title);
                 cx.emit(TerminalSessionEvent::StateChanged);
             }
@@ -1513,32 +1621,36 @@ fn subscribe_terminal_events(
                 return;
             }
             TerminalEvent::CwdChanged(cwd) => {
+                if this.cwd.as_deref() == Some(cwd.as_str()) {
+                    return;
+                }
                 this.cwd = Some(cwd.clone());
                 if !this.is_ssh() && this.title == this.initial_title {
                     this.title = directory_title(Path::new(cwd));
                     this.initial_title = this.title.clone();
                 }
                 cx.emit(TerminalSessionEvent::CwdChanged);
-                cx.emit(TerminalSessionEvent::StateChanged);
             }
             TerminalEvent::Progress(progress) => {
-                this.progress = *progress;
-                match progress {
+                let next_activity = match progress {
                     TerminalProgress::Normal(_) | TerminalProgress::Indeterminate => {
-                        this.agent_activity = AgentActivity::Running;
+                        AgentActivity::Running
                     }
-                    TerminalProgress::Error(_) => {
-                        this.agent_activity = AgentActivity::Error;
-                    }
-                    TerminalProgress::Paused(_) => {
-                        this.agent_activity = AgentActivity::NeedsAttention;
-                    }
+                    TerminalProgress::Error(_) => AgentActivity::Error,
+                    TerminalProgress::Paused(_) => AgentActivity::NeedsAttention,
                     TerminalProgress::Hidden => {
                         if this.agent_activity == AgentActivity::Running {
-                            this.agent_activity = AgentActivity::Idle;
+                            AgentActivity::Idle
+                        } else {
+                            this.agent_activity
                         }
                     }
+                };
+                if this.progress == *progress && this.agent_activity == next_activity {
+                    return;
                 }
+                this.progress = *progress;
+                this.agent_activity = next_activity;
                 cx.emit(TerminalSessionEvent::StateChanged);
             }
             TerminalEvent::Notification { title, body } => {
@@ -1549,21 +1661,32 @@ fn subscribe_terminal_events(
             }
             TerminalEvent::ShellMark(mark) => match mark {
                 ShellMark::CommandStart => {
+                    if this.agent_activity == AgentActivity::Running {
+                        return;
+                    }
                     this.agent_activity = AgentActivity::Running;
                     cx.emit(TerminalSessionEvent::StateChanged);
                 }
                 ShellMark::CommandFinished(code) => {
-                    if code.is_some_and(|c| c != 0) {
-                        this.agent_activity = AgentActivity::Error;
+                    let next_activity = if code.is_some_and(|c| c != 0) {
+                        AgentActivity::Error
                     } else if this.agent_activity == AgentActivity::Running {
-                        this.agent_activity = AgentActivity::Idle;
+                        AgentActivity::Idle
+                    } else {
+                        this.agent_activity
+                    };
+                    if this.agent_activity == next_activity {
+                        return;
                     }
+                    this.agent_activity = next_activity;
                     cx.emit(TerminalSessionEvent::StateChanged);
                 }
                 ShellMark::PromptStart | ShellMark::PromptEnd => {
                     if this.agent_activity == AgentActivity::Running {
                         this.agent_activity = AgentActivity::Idle;
                         cx.emit(TerminalSessionEvent::StateChanged);
+                    } else {
+                        return;
                     }
                 }
             },
@@ -1642,14 +1765,14 @@ fn directory_title(path: &Path) -> String {
 
 impl Render for TerminalSession {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = self.config.theme.colors_for(self.config.opacity);
-        let palette = self.config.theme.palette_for_opacity(self.config.opacity);
+        let colors = self.cached_colors;
+        let fg = self.cached_fg;
         let mut root = div()
             .relative()
             .size_full()
             .flex()
             .flex_col()
-            .text_color(rgb(palette.foreground))
+            .text_color(rgb(fg))
             .px(px(14.))
             .pt(px(10.))
             .pb(px(10.));

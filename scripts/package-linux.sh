@@ -47,6 +47,6 @@ Categories=Development;System;TerminalEmulator;
 Keywords=terminal;ssh;sftp;
 DESKTOP
 
-tar -czf "$staging/$name" -C "$staging" "$(basename "$pkg")"
+GZIP=-9 tar -czf "$staging/$name" -C "$staging" "$(basename "$pkg")"
 mv -f "$staging/$name" "$output_dir/$name"
 printf 'Created %s\n' "$output_dir/$name"

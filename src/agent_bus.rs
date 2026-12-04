@@ -219,6 +219,9 @@ fn run_unix_server(bus: Arc<AgentBus>, path: &Path) {
     for stream in listener.incoming().flatten() {
         let bus = Arc::clone(&bus);
         std::thread::spawn(move || {
+            // Bound socket I/O so hung clients can never leak OS threads.
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
             let mut reader = BufReader::new(&stream);
             let mut line = String::new();
             if reader.read_line(&mut line).unwrap_or(0) == 0 {

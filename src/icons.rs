@@ -287,6 +287,24 @@ impl gpui_kit::component::IconNamed for Icon {
     }
 }
 
+gpui_kit::assets::icon_assets!(
+    ComponentIcons,
+    [
+        ChevronDown,
+        ChevronLeft,
+        ChevronRight,
+        CircleCheck,
+        CircleX,
+        Eye,
+        EyeOff,
+        Inbox,
+        Info,
+        Loader,
+        Minus,
+        TriangleAlert,
+    ]
+);
+
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
         if path == APP_LOGO_PATH {
@@ -295,10 +313,10 @@ impl AssetSource for Assets {
         if let Some(bytes) = Icon::svg_bytes(path).or_else(|| crate::file_icons::svg_bytes(path)) {
             return Ok(Some(Cow::Borrowed(bytes)));
         }
-        gpui_kit::assets::Assets.load(path)
+        ComponentIcons.load(path)
     }
 
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
-        gpui_kit::assets::Assets.list(path)
+        ComponentIcons.list(path)
     }
 }

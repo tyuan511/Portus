@@ -147,7 +147,7 @@ impl PtyTransport {
 /// teardown would wait on while `wait` blocks.
 fn read_until_exit(mut reader: Box<dyn Read + Send>, mut child: Box<dyn Child + Send + Sync>,
                    exited: &AtomicBool, sink: &TerminalSink) {
-    let mut buffer = [0_u8; PTY_READ_BUFFER];
+    let mut buffer = vec![0_u8; PTY_READ_BUFFER];
     loop {
         match reader.read(&mut buffer) {
             Ok(0) | Err(_) => break,

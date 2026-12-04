@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use alacritty_terminal::sync::FairMutex;
 use parking_lot::Mutex;
 
 use crate::{ExitReport, Grid, GridSize};
@@ -23,7 +24,7 @@ pub struct TerminalSink {
 }
 
 struct Shared {
-    grid:             Arc<Mutex<Grid>>,
+    grid:             Arc<FairMutex<Grid>>,
     on_output:        Option<OutputHook>,
     on_exit:          Option<ExitHook>,
     exit:             Mutex<Option<ExitReport>>,
@@ -37,7 +38,7 @@ struct Shared {
 }
 
 impl TerminalSink {
-    pub(crate) fn new(grid: Arc<Mutex<Grid>>, on_output: Option<OutputHook>,
+    pub(crate) fn new(grid: Arc<FairMutex<Grid>>, on_output: Option<OutputHook>,
                       on_exit: Option<ExitHook>, wake: async_channel::Sender<()>)
                       -> Self {
         Self { shared: Arc::new(Shared { grid,
@@ -93,7 +94,7 @@ impl TerminalSink {
         self.shared.grid.lock().size()
     }
 
-    pub(crate) fn grid(&self) -> &Arc<Mutex<Grid>> {
+    pub(crate) fn grid(&self) -> &Arc<FairMutex<Grid>> {
         &self.shared.grid
     }
 

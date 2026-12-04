@@ -27,7 +27,7 @@ pub(crate) const CUBE_LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
 
 /// How much a PTY read takes at a time.
 #[cfg(feature = "pty")]
-pub(crate) const PTY_READ_BUFFER: usize = 4096;
+pub(crate) const PTY_READ_BUFFER: usize = 64 * 1024;
 
 /// Environment variables that identify the *host* terminal app (Warp, iTerm2,
 /// and so on) rather than this one. See `PtyCommand`.

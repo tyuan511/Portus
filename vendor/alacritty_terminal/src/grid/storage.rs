@@ -9,8 +9,11 @@ use serde::{Deserialize, Serialize};
 use super::Row;
 use crate::index::Line;
 
-/// Maximum number of buffered lines outside of the grid for performance optimization.
-const MAX_CACHE_SIZE: usize = 1_000;
+/// Minimum and maximum number of buffered lines allocated per scrollback growth slab.
+/// Growing progressively avoids allocating ~4-5 MiB on the first scrolled line while
+/// keeping amortization fast for heavy scrollback bursts.
+const MIN_CACHE_SIZE: usize = 64;
+const MAX_CACHE_SIZE: usize = 512;
 
 /// A ring buffer for optimizing indexing and rotation.
 ///
@@ -119,6 +122,9 @@ impl<T> Storage<T> {
         self.rezero();
 
         self.inner.truncate(self.len);
+        if self.inner.capacity() > self.len.saturating_add(MAX_CACHE_SIZE) {
+            self.inner.shrink_to_fit();
+        }
     }
 
     /// Dynamically grow the storage buffer at runtime.
@@ -130,7 +136,8 @@ impl<T> Storage<T> {
         if self.len + additional_rows > self.inner.len() {
             self.rezero();
 
-            let realloc_size = self.inner.len() + max(additional_rows, MAX_CACHE_SIZE);
+            let slab = self.inner.len().clamp(MIN_CACHE_SIZE, MAX_CACHE_SIZE);
+            let realloc_size = self.inner.len() + max(additional_rows, slab);
             self.inner.resize_with(realloc_size, || Row::new(columns));
         }
 

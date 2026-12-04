@@ -232,6 +232,7 @@ pub struct Preferences {
     updater: Arc<UpdateManager>,
     mcp_page: Entity<McpPage>,
     sync_page: Entity<SyncPage>,
+    persist_seq: u64,
     _subs: Vec<Subscription>,
 }
 
@@ -341,7 +342,7 @@ impl Preferences {
                 if let SliderEvent::Change(val) = event {
                     let next = val.end().round().clamp(f32::from(MIN_OPACITY), 100.) as u8;
                     if this.store.read(cx).current.opacity != next {
-                        this.save(move |settings| settings.opacity = next, window, cx);
+                        this.save_debounced(move |settings| settings.opacity = next, window, cx);
                     }
                 }
             },
@@ -357,7 +358,7 @@ impl Preferences {
                         .clamp(f32::from(MIN_FONT_SIZE), f32::from(MAX_FONT_SIZE))
                         as u8;
                     if this.store.read(cx).current.font_size != next {
-                        this.save(move |settings| settings.font_size = next, window, cx);
+                        this.save_debounced(move |settings| settings.font_size = next, window, cx);
                     }
                 }
             },
@@ -475,6 +476,7 @@ impl Preferences {
             updater,
             mcp_page,
             sync_page,
+            persist_seq: 0,
             _subs: vec![
                 opacity_sub,
                 font_size_sub,
@@ -574,6 +576,56 @@ impl Preferences {
 
     fn language(&self, cx: &App) -> Language {
         self.store.read(cx).current.language
+    }
+
+    /// Updates settings in memory immediately for 120 FPS live slider preview,
+    /// coalescing the fsync disk write off the UI thread after 250 ms of idle.
+    fn save_debounced(
+        &mut self,
+        change: impl FnOnce(&mut Settings),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.store.update(cx, |store, cx| {
+            store.update_in_memory(change);
+            cx.notify();
+        });
+        cx.notify();
+
+        self.persist_seq = self.persist_seq.wrapping_add(1);
+        let seq = self.persist_seq;
+        let window_handle = window.window_handle();
+        cx.spawn(async move |view, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(250))
+                .await;
+            let snapshot = view
+                .update(cx, |this, cx| {
+                    if this.persist_seq != seq {
+                        return None;
+                    }
+                    Some(this.store.read(cx).snapshot_for_persist())
+                })
+                .ok()
+                .flatten();
+            let Some(snapshot) = snapshot else {
+                return;
+            };
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let (path, settings) = snapshot?;
+                    crate::settings::write_config_json(&path, &settings)
+                        .map_err(|error| format!("Could not save settings. {error}"))
+                })
+                .await;
+            if let Err(error) = res {
+                let _ = window_handle.update(cx, |_, window, cx| {
+                    crate::notify::error(error, window, cx);
+                });
+            }
+        })
+        .detach();
     }
 
     fn save(
@@ -727,26 +779,38 @@ impl Preferences {
     fn export_vault_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let language = self.language(cx);
         let passphrase = self.vault_passphrase.read(cx).value().to_string();
-        let bytes = match export_vault(&self.store.read(cx).current, &passphrase) {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                crate::notify::error(err, window, cx);
-                return;
-            }
-        };
+        if passphrase.is_empty() {
+            crate::notify::error(
+                language.text(
+                    "Enter a master passphrase to encrypt the vault.",
+                    "请先输入主密码以加密备份。",
+                ),
+                window,
+                cx,
+            );
+            return;
+        }
+        let settings_snapshot = self.store.read(cx).current.clone();
         let default_dir = dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
         let receiver = cx.prompt_for_new_path(&default_dir, Some("portus.portus-vault"));
         let window_handle = window.window_handle();
         cx.spawn(async move |_, cx| {
             if let Ok(Ok(Some(path))) = receiver.await {
-                let res = std::fs::write(&path, bytes);
+                // Run Argon2id key derivation + AES-GCM encryption + file write off the UI thread.
+                let res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let bytes = export_vault(&settings_snapshot, &passphrase)?;
+                        std::fs::write(&path, bytes).map_err(|e| e.to_string())
+                    })
+                    .await;
                 let _ = window_handle.update(cx, |_, window, cx| match res {
                     Ok(()) => crate::notify::success(
                         language.text("Encrypted vault exported.", "加密备份已导出。"),
                         window,
                         cx,
                     ),
-                    Err(err) => crate::notify::error(err.to_string(), window, cx),
+                    Err(err) => crate::notify::error(err, window, cx),
                 });
             }
         })
@@ -777,11 +841,17 @@ impl Preferences {
         let window_handle = window.window_handle();
         cx.spawn(async move |view, cx| {
             if let Ok(Ok(Some(paths))) = receiver.await
-                && let Some(path) = paths.first()
+                && let Some(path) = paths.into_iter().next()
             {
-                let res = std::fs::read(path)
-                    .map_err(|e| e.to_string())
-                    .and_then(|bytes| import_vault(&bytes, &passphrase));
+                // Run disk read + Argon2id key derivation + AES-GCM decryption off the UI thread.
+                let res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        std::fs::read(&path)
+                            .map_err(|e| e.to_string())
+                            .and_then(|bytes| import_vault(&bytes, &passphrase))
+                    })
+                    .await;
                 let _ = window_handle.update(cx, |_, window, cx| match res {
                     Ok(payload) => {
                         let _ = view.update(cx, |this, cx| {

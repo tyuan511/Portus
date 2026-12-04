@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use alacritty_terminal::event::Event;
+use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::ClipboardType;
 use parking_lot::Mutex;
 
@@ -73,7 +74,7 @@ impl TerminalBuilder {
             Some(lines) => Grid::with_scrollback(self.size, lines),
             None => Grid::new(self.size),
         };
-        let grid = Arc::new(Mutex::new(grid));
+        let grid = Arc::new(FairMutex::new(grid));
         let (wake_tx, wake_rx) = async_channel::bounded(1);
         let sink = TerminalSink::new(grid, self.on_output, self.on_exit, wake_tx);
         let transport = connect(sink.clone())?;
@@ -189,10 +190,12 @@ impl<T: Transport> Terminal<T> {
         change(&mut self.sink.grid().lock())
     }
 
+    #[cfg(test)]
     pub(crate) fn sync_update_active(&self) -> bool {
         self.sink.grid().lock().sync_update_active()
     }
 
+    #[cfg(test)]
     pub(crate) fn take_dirty(&self) -> bool {
         self.sink.grid().lock().take_dirty()
     }
@@ -201,11 +204,73 @@ impl<T: Transport> Terminal<T> {
         self.wake.clone()
     }
 
+    /// Single-lock snapshot for `TerminalView::pump`: drains events, checks
+    /// synchronized output state, and takes the dirty flag without acquiring
+    /// the grid lock three separate times.
+    pub(crate) fn pump_step(&self) -> (Vec<TerminalEvent>, bool, bool) {
+        let (raised, osc_events, replies, sync_active, dirty) = {
+            let mut grid = self.sink.grid().lock();
+            let raised = grid.drain_events();
+            let osc_events = grid.drain_osc_events();
+            let mut replies: Vec<String> = Vec::new();
+            let mut forwarded = Vec::new();
+            for event in raised {
+                match event {
+                    Event::ColorRequest(index, formatter) => {
+                        let rgb = grid.color_for_request(index);
+                        replies.push(formatter(rgb));
+                    }
+                    Event::TextAreaSizeRequest(formatter) => {
+                        let size = grid.window_size();
+                        replies.push(formatter(size));
+                    }
+                    Event::PtyWrite(reply) => {
+                        replies.push(reply);
+                    }
+                    other => forwarded.push(other),
+                }
+            }
+            let sync_active = grid.sync_update_active();
+            let dirty = if sync_active { false } else { grid.take_dirty() };
+            (forwarded, osc_events, replies, sync_active, dirty)
+        };
+
+        let mut events = Vec::new();
+        for reply in replies {
+            if let Err(error) = self.write(reply.as_bytes()) {
+                events.push(TerminalEvent::TransportFailed(Arc::new(error)));
+            }
+        }
+        for event in raised {
+            match event {
+                Event::Title(title) => events.push(TerminalEvent::Title(title)),
+                Event::ResetTitle => events.push(TerminalEvent::ResetTitle),
+                Event::Bell => events.push(TerminalEvent::Bell),
+                Event::ClipboardStore(ClipboardType::Clipboard, text) => {
+                    events.push(TerminalEvent::ClipboardStore(text));
+                }
+                _ => {}
+            }
+        }
+        for osc in osc_events {
+            match osc {
+                OscEvent::Cwd(cwd) => events.push(TerminalEvent::CwdChanged(cwd)),
+                OscEvent::Progress(progress) => events.push(TerminalEvent::Progress(progress)),
+                OscEvent::Notification { title, body } => {
+                    events.push(TerminalEvent::Notification { title, body });
+                }
+                OscEvent::ShellMark(mark) => events.push(TerminalEvent::ShellMark(mark)),
+            }
+        }
+        (events, sync_active, dirty)
+    }
+
     /// The program's requests since the last call, as events for the host.
     ///
     /// Replies the program expects on its input (cursor position report,
     /// device attributes, OSC 10/11 color queries, text area size queries) are
     /// written back here immediately so modern AI CLIs never stall waiting.
+    #[cfg(test)]
     pub(crate) fn drain_events(&self) -> Vec<TerminalEvent> {
         let (raised, osc_events, replies) = {
             let mut grid = self.sink.grid().lock();

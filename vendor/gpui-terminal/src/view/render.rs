@@ -2,13 +2,14 @@
 //! [`ShapedLine`] cache, avoiding per-frame `Div` tree construction and
 //! flexbox layout across terminal cells.
 
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::vte::ansi::{Color, NamedColor};
 use gpui_kit::{
-    BorderStyle, Bounds, Context, CursorStyle, DispatchPhase, Font, FontStyle, FontWeight, Hsla,
+    BorderStyle, Bounds, Context, CursorStyle, DispatchPhase, FontStyle, FontWeight, Hsla,
     InteractiveElement, IntoElement, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement,
     Pixels, Render, ShapedLine, SharedString, StrikethroughStyle, Styled, TextAlign, TextRun,
     UnderlineStyle, Window, canvas, div, fill, font, outline, point, px, rgb, rgba, size,
@@ -35,6 +36,8 @@ enum CursorOverlay {
     Underline,
 }
 
+const MAX_SHAPED_POOL_ENTRIES: usize = 160;
+
 #[derive(Default)]
 struct CachedRow {
     hash: Option<u64>,
@@ -43,24 +46,72 @@ struct CachedRow {
 
 /// Per-row shaped line cache owned by [`TerminalView`].
 ///
-/// Unchanged rows reuse their previously shaped [`ShapedLine`] across frames
-/// (cursor blinks, typing on a single line, partial redraws).
+/// Combines a per-screen-row table (for zero-hash stationary frames) with a
+/// content-addressed LRU pool so scrolling or streaming output reuses
+/// previously shaped [`ShapedLine`]s in O(1) without calling CoreText again.
 #[derive(Default)]
 pub(super) struct RowRenderCache {
     revision:     Option<u64>,
     solid_cursor: bool,
     rows:         Vec<CachedRow>,
+    pool:         HashMap<u64, (u64, Option<Arc<ShapedLine>>)>,
+    pool_tick:    u64,
 }
 
 impl RowRenderCache {
     pub(super) fn clear(&mut self) {
         self.rows.clear();
+        self.pool.clear();
+        self.pool_tick = 0;
         self.revision = None;
+    }
+
+    pub(super) fn shrink_empty(&mut self) {
+        self.clear();
+        self.rows.shrink_to_fit();
+        self.pool.shrink_to_fit();
     }
 
     pub(super) fn line(&self, row: usize) -> Option<&ShapedLine> {
         self.rows.get(row).and_then(|cached| cached.line.as_deref())
     }
+
+    fn get_pooled(&mut self, hash: u64) -> Option<Option<Arc<ShapedLine>>> {
+        if let Some((tick, line)) = self.pool.get_mut(&hash) {
+            self.pool_tick = self.pool_tick.wrapping_add(1);
+            *tick = self.pool_tick;
+            return Some(line.clone());
+        }
+        None
+    }
+
+    fn insert_pooled(&mut self, hash: u64, line: Option<Arc<ShapedLine>>) {
+        if self.pool.len() >= MAX_SHAPED_POOL_ENTRIES && !self.pool.contains_key(&hash) {
+            let cutoff = self.pool_tick.saturating_sub((MAX_SHAPED_POOL_ENTRIES / 2) as u64);
+            self.pool.retain(|_, (tick, _)| *tick > cutoff);
+            if self.pool.len() >= MAX_SHAPED_POOL_ENTRIES {
+                self.pool.clear();
+            }
+        }
+        self.pool_tick = self.pool_tick.wrapping_add(1);
+        self.pool.insert(hash, (self.pool_tick, line));
+    }
+}
+
+struct UnshapedRow {
+    row:  usize,
+    hash: u64,
+    text: String,
+    runs: Vec<(RunStyle, usize)>,
+}
+
+struct CursorSnapshot {
+    kind:     CursorOverlay,
+    color:    u32,
+    row:      usize,
+    col:      usize,
+    byte_idx: usize,
+    width:    Pixels,
 }
 
 struct CursorOverlayPaint {
@@ -223,10 +274,13 @@ impl<T: Transport> TerminalView<T> {
         let font_size = self.style.font_size;
         let line_height = px(metrics.height);
         let cell_width = metrics.width;
-        let colors = &self.style.palette;
+        let colors = self.style.palette;
         let cache = &mut self.row_cache;
 
-        self.terminal.with_grid(|grid| {
+        // Hold the grid lock ONLY to hash visible rows and extract unshaped text
+        // runs for cache misses; CoreText `shape_line` runs after releasing the lock
+        // so UI text shaping never blocks PTY/SSH reader threads.
+        let (to_shape, cursor_snapshot) = self.terminal.with_grid(|grid| {
             let row_count = grid.size().rows;
             let cursor = grid.cursor_in_view();
             let solid_cursor = cursor_render == CursorRender::SolidBlock;
@@ -245,55 +299,135 @@ impl<T: Transport> TerminalView<T> {
             };
 
             cache.rows.resize_with(row_count, CachedRow::default);
+            let mut to_shape = Vec::new();
             if !rows_to_check.is_empty() {
                 let selection = grid.selection_range();
                 for row in rows_to_check {
                     let block_cursor_col = cursor.filter(|&(_, r)| solid_cursor && row == r)
                                                  .map(|(col, _)| col);
                     let selected_columns = grid.selected_columns(row, selection);
-                    let hash = hash_row(grid, row, block_cursor_col, colors, &selected_columns);
-                    let cached = &mut cache.rows[row];
-                    if cached.hash != Some(hash) {
-                        cached.line = shape_row(
-                            grid,
-                            row,
-                            block_cursor_col,
-                            colors,
-                            &base_font,
-                            font_size,
-                            window,
-                            &selected_columns,
-                        );
-                        cached.hash = Some(hash);
+                    let hash = hash_row(grid, row, block_cursor_col, &colors, &selected_columns);
+                    if cache.rows[row].hash == Some(hash) {
+                        continue;
+                    }
+                    if let Some(pooled) = cache.get_pooled(hash) {
+                        cache.rows[row].line = pooled;
+                        cache.rows[row].hash = Some(hash);
+                    }
+                    else if let Some((text, runs)) = extract_row_runs(
+                        grid,
+                        row,
+                        block_cursor_col,
+                        &colors,
+                        &selected_columns,
+                    ) {
+                        to_shape.push(UnshapedRow { row, hash, text, runs });
+                    }
+                    else {
+                        cache.rows[row].line = None;
+                        cache.rows[row].hash = Some(hash);
+                        cache.insert_pooled(hash, None);
                     }
                 }
             }
 
-            let cursor_paint = cursor.and_then(|(col, row)| {
+            let cursor_snapshot = cursor.and_then(|(col, row)| {
                 let kind = match cursor_render {
                     CursorRender::HollowBlock => CursorOverlay::HollowBlock,
                     CursorRender::Bar => CursorOverlay::Bar,
                     CursorRender::Underline => CursorOverlay::Underline,
                     CursorRender::SolidBlock | CursorRender::Hidden => return None,
                 };
-                let is_wide = grid.row_cells(row).nth(col)
-                                  .is_some_and(|c| c.flags.contains(Flags::WIDE_CHAR));
+                let mut is_wide = false;
+                let mut byte_idx = 0usize;
+                for (c_idx, cell) in grid.row_cells(row).enumerate() {
+                    if c_idx == col {
+                        is_wide = cell.flags.contains(Flags::WIDE_CHAR);
+                        break;
+                    }
+                    if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                        continue;
+                    }
+                    let ch = if cell.c == '\0' { ' ' } else { cell.c };
+                    byte_idx += ch.len_utf8();
+                }
                 let width = px(if is_wide { cell_width * 2. } else { cell_width });
-                let line = cache.rows[row].line.as_deref();
-                let x = cursor_x_for_column(grid, row, col, line, cell_width);
-                Some(CursorOverlayPaint { kind,
-                                          color: colors.cursor.unwrap_or(colors.foreground),
-                                          row,
-                                          x,
-                                          width })
+                Some(CursorSnapshot { kind,
+                                      color: colors.cursor.unwrap_or(colors.foreground),
+                                      row,
+                                      col,
+                                      byte_idx,
+                                      width })
             });
-            let lines = cache.rows.iter().map(|cached| cached.line.clone()).collect();
             cache.revision = Some(grid.revision());
             cache.solid_cursor = solid_cursor;
-            PreparedGrid { lines,
-                           line_height,
-                           cursor: cursor_paint }
-        })
+            (to_shape, cursor_snapshot)
+        });
+
+        // Shape cache-missed rows outside the grid mutex.
+        if !to_shape.is_empty() {
+            let text_system = window.text_system();
+            let mut text_runs: Vec<TextRun> = Vec::with_capacity(8);
+            for item in to_shape {
+                text_runs.clear();
+                for (style, len) in item.runs {
+                    let flags = Flags::from_bits_truncate(style.style_bits);
+                    let mut run_font = base_font.clone();
+                    if flags.contains(Flags::BOLD) {
+                        run_font.weight = FontWeight::BOLD;
+                    }
+                    if flags.contains(Flags::ITALIC) {
+                        run_font.style = FontStyle::Italic;
+                    }
+                    let fg: Hsla = rgb(style.foreground).into();
+                    let underline = flags
+                        .intersects(Flags::UNDERLINE | Flags::DOUBLE_UNDERLINE)
+                        .then(|| UnderlineStyle { thickness: px(1.),
+                                                  color:     Some(fg),
+                                                  wavy:      false });
+                    let strikethrough =
+                        flags.contains(Flags::STRIKEOUT).then(|| StrikethroughStyle {
+                            thickness: px(1.),
+                            color:     Some(fg),
+                        });
+                    text_runs.push(TextRun { len,
+                                             font: run_font,
+                                             color: fg,
+                                             background_color: style.background.map(|bg| rgb(bg).into()),
+                                             underline,
+                                             strikethrough });
+                }
+                let shaped = Arc::new(text_system.shape_line(
+                    SharedString::from(item.text),
+                    font_size,
+                    &text_runs,
+                    None,
+                ));
+                cache.rows[item.row].line = Some(Arc::clone(&shaped));
+                cache.rows[item.row].hash = Some(item.hash);
+                cache.insert_pooled(item.hash, Some(shaped));
+            }
+        }
+
+        let cursor_paint = cursor_snapshot.map(|snap| {
+            let x = cache
+                .rows
+                .get(snap.row)
+                .and_then(|r| r.line.as_deref())
+                .filter(|shaped| snap.byte_idx <= shaped.len())
+                .map(|shaped| shaped.x_for_index(snap.byte_idx))
+                .unwrap_or_else(|| px(snap.col as f32 * cell_width));
+            CursorOverlayPaint { kind:  snap.kind,
+                                 color: snap.color,
+                                 row:   snap.row,
+                                 x,
+                                 width: snap.width }
+        });
+
+        let lines = cache.rows.iter().map(|cached| cached.line.clone()).collect();
+        PreparedGrid { lines,
+                       line_height,
+                       cursor: cursor_paint }
     }
 }
 
@@ -388,33 +522,6 @@ pub(super) fn column_and_side_for_x(
     (col.min(last_col), side)
 }
 
-/// Computes the x coordinate for a cursor overlay at `(col, row)`, preferring
-/// the shaped line's exact glyph position when available.
-fn cursor_x_for_column(
-    grid: &Grid,
-    row: usize,
-    target_col: usize,
-    line: Option<&ShapedLine>,
-    cell_width: f32,
-) -> Pixels {
-    if let Some(shaped) = line {
-        let mut byte_idx = 0usize;
-        for (col, cell) in grid.row_cells(row).enumerate() {
-            if col >= target_col {
-                break;
-            }
-            if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
-                continue;
-            }
-            byte_idx += cell.c.len_utf8();
-        }
-        if byte_idx <= shaped.len() {
-            return shaped.x_for_index(byte_idx);
-        }
-    }
-    px(target_col as f32 * cell_width)
-}
-
 #[inline]
 fn fnv_mix(mut hash: u64, val: u64) -> u64 {
     hash ^= val;
@@ -450,7 +557,7 @@ fn hash_row(
         let selected = selected_columns.contains(&column)
             || (cell.flags.contains(Flags::WIDE_CHAR) && selected_columns.contains(&(column + 1)));
         let search_hl = search.advance_to(column);
-        let has_hyperlink = cell.hyperlink().is_some();
+        let has_hyperlink = cell.has_hyperlink();
         let (mut foreground, mut background) = cell_colors(
             palette::resolve(cell.fg, true, colors),
             palette::resolve(cell.bg, false, colors),
@@ -500,19 +607,17 @@ struct RunStyle {
     style_bits: u16,
 }
 
-fn shape_row(
+fn extract_row_runs(
     grid: &Grid,
     row: usize,
     block_cursor_col: Option<usize>,
     colors: &TerminalPalette,
-    base_font: &Font,
-    font_size: Pixels,
-    window: &Window,
     selected_columns: &Range<usize>,
-) -> Option<Arc<ShapedLine>> {
+) -> Option<(String, Vec<(RunStyle, usize)>)> {
+    let cols = grid.size().columns;
     let mut search = grid.search_highlights_for_row(row);
-    let mut text = String::new();
-    let mut runs: Vec<(RunStyle, usize)> = Vec::new();
+    let mut text = String::with_capacity(cols);
+    let mut runs: Vec<(RunStyle, usize)> = Vec::with_capacity(8);
     let mut last_visible_byte = 0usize;
 
     for (column, cell) in grid.row_cells(row).enumerate() {
@@ -524,7 +629,7 @@ fn shape_row(
         let selected = selected_columns.contains(&column)
             || (cell.flags.contains(Flags::WIDE_CHAR) && selected_columns.contains(&(column + 1)));
         let search_hl = search.advance_to(column);
-        let has_hyperlink = cell.hyperlink().is_some();
+        let has_hyperlink = cell.has_hyperlink();
         let (mut foreground, mut background) = cell_colors(
             palette::resolve(cell.fg, true, colors),
             palette::resolve(cell.bg, false, colors),
@@ -600,40 +705,7 @@ fn shape_row(
         runs.truncate(kept);
     }
 
-    let text_runs: Vec<TextRun> = runs
-        .into_iter()
-        .map(|(style, len)| {
-            let flags = Flags::from_bits_truncate(style.style_bits);
-            let mut run_font = base_font.clone();
-            if flags.contains(Flags::BOLD) {
-                run_font.weight = FontWeight::BOLD;
-            }
-            if flags.contains(Flags::ITALIC) {
-                run_font.style = FontStyle::Italic;
-            }
-            let fg: Hsla = rgb(style.foreground).into();
-            let underline = flags
-                .intersects(Flags::UNDERLINE | Flags::DOUBLE_UNDERLINE)
-                .then(|| UnderlineStyle { thickness: px(1.),
-                                          color:     Some(fg),
-                                          wavy:      false });
-            let strikethrough = flags.contains(Flags::STRIKEOUT).then(|| StrikethroughStyle {
-                thickness: px(1.),
-                color:     Some(fg),
-            });
-            TextRun { len,
-                      font: run_font,
-                      color: fg,
-                      background_color: style.background.map(|bg| rgb(bg).into()),
-                      underline,
-                      strikethrough }
-        })
-        .collect();
-
-    let shaped = window
-        .text_system()
-        .shape_line(SharedString::from(text), font_size, &text_runs, None);
-    Some(Arc::new(shaped))
+    Some((text, runs))
 }
 
 /// A cell's foreground and background: its own, inverted when it asks to

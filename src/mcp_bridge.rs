@@ -8,7 +8,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use async_channel::Sender;
@@ -32,6 +32,7 @@ const SWEEP_INTERVAL: Duration = Duration::from_secs(15);
 /// waiting for a click, active SSH sessions and the mirrored audit trail.
 pub struct McpMonitor {
     inner: Mutex<MonitorInner>,
+    wake: Condvar,
     events: Option<Sender<McpUiEvent>>,
 }
 
@@ -53,6 +54,7 @@ impl McpMonitor {
     pub fn new(events: Option<Sender<McpUiEvent>>) -> Arc<Self> {
         let monitor = Arc::new(Self {
             inner: Mutex::new(MonitorInner::default()),
+            wake: Condvar::new(),
             events,
         });
         if monitor.events.is_some() {
@@ -60,8 +62,22 @@ impl McpMonitor {
             std::thread::Builder::new()
                 .name("portus-mcp-monitor".into())
                 .spawn(move || {
+                    // Park with zero wakeups while no MCP sessions are active;
+                    // only tick every SWEEP_INTERVAL when sessions exist.
                     loop {
-                        std::thread::sleep(SWEEP_INTERVAL);
+                        {
+                            let mut guard = ticker.lock();
+                            while guard.active_sessions.is_empty() {
+                                guard = ticker
+                                    .wake
+                                    .wait(guard)
+                                    .unwrap_or_else(PoisonError::into_inner);
+                            }
+                            let _ = ticker
+                                .wake
+                                .wait_timeout(guard, SWEEP_INTERVAL)
+                                .unwrap_or_else(PoisonError::into_inner);
+                        }
                         ticker.sweep_expired_sessions();
                     }
                 })
@@ -164,6 +180,7 @@ impl McpMonitor {
         self.lock()
             .active_sessions
             .insert(view.id.clone(), (view, expires_at));
+        self.wake.notify_one();
         self.emit(McpUiEvent::Changed);
     }
 

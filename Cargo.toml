@@ -41,13 +41,14 @@ raw-window-handle = "0.6"
 
 [profile.release]
 opt-level = "z"
-lto = true
+lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
 
-# Keep hot-path terminal parsing, compression, and crypto at full speed while
-# optimizing UI, settings, and glue code for minimal binary size.
+# Keep hot-path terminal parsing, compression, and SSH crypto at full speed
+# while optimizing UI, settings, vault export/import, and glue code for minimal
+# binary size.
 [profile.release.package.alacritty_terminal]
 opt-level = 3
 
@@ -60,14 +61,9 @@ opt-level = 3
 [profile.release.package.ring]
 opt-level = 3
 
-[profile.release.package.aes-gcm]
-opt-level = 3
-
-[profile.release.package.argon2]
-opt-level = 3
-
 [profile.release.package.flate2]
 opt-level = 3
 
 [patch.crates-io]
 block = { path = "vendor/block" }
+gpui-pre-apple = { path = "vendor/gpui-pre-apple" }
