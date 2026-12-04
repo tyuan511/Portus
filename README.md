@@ -118,3 +118,7 @@ git push origin v0.3.1
 ```
 
 The [release workflow](.github/workflows/release.yml) builds and publishes assets for all four targets to [GitHub Releases](https://github.com/tyuan511/Portus/releases). Pushes to `main` are tested across all four platforms by the [CI workflow](.github/workflows/ci.yml).
+
+## License
+
+Portus is licensed under the [MIT License](LICENSE).

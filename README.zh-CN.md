@@ -118,3 +118,7 @@ git push origin v0.3.1
 ```
 
 [发布工作流](.github/workflows/release.yml) 会在四个平台构建并上传资产到 [GitHub Releases](https://github.com/tyuan511/Portus/releases)。推送到 `main` 的提交会由 [CI 工作流](.github/workflows/ci.yml) 在四个平台运行测试。
+
+## 开源协议
+
+Portus 基于 [MIT License](LICENSE) 开源。
