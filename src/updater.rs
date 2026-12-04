@@ -221,11 +221,20 @@ struct GithubRelease {
 #[derive(Debug, Deserialize)]
 struct GithubAsset {
     name: String,
-    #[serde(alias = "url", alias = "downloadUrl")]
     browser_download_url: String,
     #[serde(default)]
     size: u64,
     #[serde(default, alias = "digest")]
+    sha256: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ManifestAsset {
+    name: String,
+    url: String,
+    #[serde(default)]
+    size: u64,
+    #[serde(default)]
     sha256: Option<String>,
 }
 
@@ -239,24 +248,27 @@ struct LatestManifest {
     #[serde(default)]
     published_at: Option<String>,
     #[serde(default)]
-    assets: Vec<GithubAsset>,
+    assets: Vec<ManifestAsset>,
 }
 
-#[derive(Debug, Deserialize)]
-struct UnghResponse {
-    release: Option<UnghRelease>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct UnghRelease {
+#[derive(Deserialize)]
+struct MirrorReleaseHint {
+    #[serde(alias = "tag_name")]
     tag: String,
     #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    published_at: Option<String>,
-    #[serde(default)]
-    assets: Vec<GithubAsset>,
+    draft: bool,
+}
+
+impl ReleaseAsset {
+    fn from_metadata(name: String, download_url: String, size: u64, sha256: Option<String>) -> Self {
+        Self {
+            name,
+            download_url,
+            size,
+            sha256: normalize_sha256(sha256.as_deref()),
+            mirror_urls: Vec::new(),
+        }
+    }
 }
 
 pub struct UpdateManager {
@@ -440,7 +452,8 @@ enum StageOutcome {
 fn update_repo() -> String {
     std::env::var("PORTUS_UPDATE_REPO")
         .ok()
-        .filter(|s| !s.trim().is_empty())
+        .map(|repo| repo.trim().to_owned())
+        .filter(|repo| !repo.is_empty())
         .unwrap_or_else(|| DEFAULT_GITHUB_REPO.to_owned())
 }
 
@@ -493,10 +506,6 @@ fn mirror_prefixed_url(mirror_base: &str, target_url: &str) -> String {
     format!("{base}/{target_url}")
 }
 
-fn ungh_latest_release_url(repo: &str) -> String {
-    format!("https://ungh.cc/repos/{repo}/releases/latest")
-}
-
 fn normalize_sha256(raw: Option<&str>) -> Option<String> {
     let trimmed = raw?.trim();
     if trimmed.is_empty() {
@@ -524,8 +533,13 @@ fn curl_get_text(
     let max_arg = max_time_secs.to_string();
     let mut cmd = Command::new("curl");
     cmd.args([
+        "-q",
         "-sS",
         "-L",
+        "--proto",
+        "=http,https",
+        "--proto-redir",
+        "=https",
         "--connect-timeout",
         &connect_arg,
         "--max-time",
@@ -536,7 +550,7 @@ fn curl_get_text(
     }
     cmd.arg("-H")
         .arg(format!("User-Agent: {user_agent}"))
-        .args(["-w", "\n%{http_code}", url]);
+        .args(["-w", "\n%{http_code}\n%{url_effective}", "--", url]);
 
     let output = cmd
         .output()
@@ -552,7 +566,11 @@ fn curl_get_text(
     }
 
     let raw = String::from_utf8_lossy(&output.stdout);
-    let (body, code_str) = raw
+    let (response, effective_url) = raw
+        .rsplit_once('\n')
+        .ok_or_else(|| "Unexpected response from update server.".to_owned())?;
+    verify_metadata_origin(url, effective_url)?;
+    let (body, code_str) = response
         .rsplit_once('\n')
         .ok_or_else(|| "Unexpected response from update server.".to_owned())?;
     let status_code: u16 = code_str
@@ -563,13 +581,36 @@ fn curl_get_text(
     Ok((status_code, body.to_owned()))
 }
 
+fn verify_metadata_origin(request_url: &str, effective_url: &str) -> Result<(), String> {
+    let requested = url::Url::parse(request_url).map_err(|err| err.to_string())?;
+    let effective = url::Url::parse(effective_url).map_err(|err| err.to_string())?;
+    let valid = match requested.host_str() {
+        Some("api.github.com") => effective.origin() == requested.origin(),
+        Some("github.com") => {
+            effective.scheme() == "https"
+                && effective.port().is_none()
+                && matches!(effective.host_str(), Some("github.com" | "release-assets.githubusercontent.com" | "objects.githubusercontent.com"))
+        }
+        // Other endpoints only provide advisory metadata.
+        _ => true,
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err("GitHub update metadata redirected to an untrusted origin.".to_owned())
+    }
+}
+
+type MetadataRequest = fn(&str, &[(&str, &str)], u64, u64) -> Result<(u16, String), String>;
+
 fn fetch_release_from_api(
+    request: MetadataRequest,
     url: &str,
     server_label: &str,
     connect_timeout_secs: u64,
     max_time_secs: u64,
 ) -> Result<Option<ReleaseInfo>, String> {
-    let (status_code, body) = curl_get_text(
+    let (status_code, body) = request(
         url,
         &[
             ("Accept", "application/vnd.github+json, application/json"),
@@ -579,10 +620,6 @@ fn fetch_release_from_api(
         max_time_secs,
     )?;
 
-    if status_code == 404 {
-        // Repository has no published releases yet.
-        return Ok(None);
-    }
     if status_code == 403 {
         return Err("GitHub API rate limit reached. Please try again later.".to_owned());
     }
@@ -597,7 +634,7 @@ fn apply_mirror_routes(release: &mut ReleaseInfo, preferred_mirror: Option<&str>
     let Some(asset) = release.asset.as_mut() else {
         return;
     };
-    if !allow_mirrors {
+    if !allow_mirrors || asset.sha256.is_none() {
         asset.mirror_urls.clear();
         return;
     }
@@ -626,156 +663,157 @@ fn apply_mirror_routes(release: &mut ReleaseInfo, preferred_mirror: Option<&str>
     asset.mirror_urls = ordered_mirrors;
 }
 
-fn fetch_via_china_mirrors(repo: &str, manifest_url: &str) -> Result<Option<ReleaseInfo>, String> {
-    let mut saw_404 = false;
-    let mut working_mirror: Option<&str> = None;
+// A mirror can advertise a new release, but cannot authorize installation or confirm freshness.
+fn mirror_release_hint(repo: &str, body: &str) -> Option<ReleaseInfo> {
+    let hint: MirrorReleaseHint = serde_json::from_str(body).ok()?;
+    let tag = hint.tag.trim();
+    if hint.draft || parse_release_tag(tag)? <= Version::current() {
+        return None;
+    }
+    Some(ReleaseInfo {
+        tag_name: tag.to_owned(),
+        version: strip_tag_prefix(tag),
+        name: format!("Portus {tag}"),
+        notes: String::new(),
+        html_url: official_release_url(repo, tag),
+        published_at: None,
+        asset: None,
+    })
+}
 
-    for &mirror in CHINA_GITHUB_MIRRORS {
-        let proxied = mirror_prefixed_url(mirror, manifest_url);
-        if let Ok((status_code, body)) = curl_get_text(
-            &proxied,
-            &[("Accept", "application/json")],
-            MIRROR_CONNECT_TIMEOUT_SECS,
-            MIRROR_MAX_TIME_SECS,
-        ) {
-            if (200..300).contains(&status_code)
-                && let Ok(Some(mut release)) = parse_latest_manifest_json(&body)
+fn fetch_via_mirrors(
+    request: MetadataRequest,
+    repo: &str,
+    mirrors: &[&str],
+) -> Result<Option<ReleaseInfo>, String> {
+    let manifest_url = latest_manifest_url(repo);
+    let api_url = github_latest_release_url(repo);
+    for target in [&manifest_url, &api_url] {
+        for mirror in mirrors {
+            let proxied = mirror_prefixed_url(mirror, target);
+            if let Ok((status, body)) = request(
+                &proxied,
+                &[("Accept", "application/json")],
+                MIRROR_CONNECT_TIMEOUT_SECS,
+                MIRROR_MAX_TIME_SECS,
+            ) && (200..300).contains(&status)
+                && let Some(release) = mirror_release_hint(repo, &body)
             {
-                apply_mirror_routes(&mut release, Some(mirror), true);
                 return Ok(Some(release));
-            }
-            if status_code == 404 {
-                saw_404 = true;
-                if working_mirror.is_none() {
-                    working_mirror = Some(mirror);
-                }
             }
         }
     }
-
-    // Fallback metadata endpoints if latest.json isn't uploaded on the latest tag yet.
-    if let Ok((status_code, body)) = curl_get_text(
-        &ungh_latest_release_url(repo),
-        &[("Accept", "application/json")],
-        MIRROR_CONNECT_TIMEOUT_SECS,
-        MIRROR_MAX_TIME_SECS,
-    ) && (200..300).contains(&status_code)
-        && let Ok(Some(mut release)) = parse_ungh_release_json(repo, &body)
-    {
-        let mirror = working_mirror.unwrap_or(CHINA_GITHUB_MIRRORS[0]);
-        apply_mirror_routes(&mut release, Some(mirror), true);
-        return Ok(Some(release));
-    }
-
-    let api_url = github_latest_release_url(repo);
-    let proxied_api = mirror_prefixed_url("https://gh-proxy.com", &api_url);
-    if let Ok(Some(mut release)) = fetch_release_from_api(
-        &proxied_api,
-        "GitHub mirror API",
-        MIRROR_CONNECT_TIMEOUT_SECS,
-        MIRROR_MAX_TIME_SECS,
-    ) {
-        let mirror = working_mirror.unwrap_or(CHINA_GITHUB_MIRRORS[0]);
-        apply_mirror_routes(&mut release, Some(mirror), true);
-        return Ok(Some(release));
-    }
-
-    if saw_404 {
-        return Ok(None);
-    }
-    Err("Failed to reach GitHub or domestic update mirrors.".to_owned())
+    Err("Could not verify the latest release via GitHub or find a newer release via the update mirrors.".to_owned())
 }
 
 fn fetch_latest_release() -> Result<Option<ReleaseInfo>, String> {
-    if let Some(custom_url) = custom_update_api_url() {
-        return fetch_release_from_api(
-            &custom_url,
-            "Update server",
-            MIRROR_CONNECT_TIMEOUT_SECS,
-            MIRROR_MAX_TIME_SECS,
-        );
-    }
-
     let repo = update_repo();
-    let manifest_url = latest_manifest_url(&repo);
-    let pref = mirror_preference();
-
-    if let MirrorPreference::Custom(ref custom_mirror) = pref {
-        let proxied_manifest = mirror_prefixed_url(custom_mirror, &manifest_url);
-        if let Ok((status_code, body)) = curl_get_text(
-            &proxied_manifest,
+    validate_update_repo(&repo)?;
+    if let Some(custom_url) = custom_update_api_url() {
+        // Alternate metadata endpoints are advisory unless GitHub confirms the release.
+        let (status, body) = curl_get_text(
+            &custom_url,
             &[("Accept", "application/json")],
             MIRROR_CONNECT_TIMEOUT_SECS,
             MIRROR_MAX_TIME_SECS,
-        ) && (200..300).contains(&status_code)
-            && let Ok(Some(mut release)) = parse_latest_manifest_json(&body)
-        {
-            apply_mirror_routes(&mut release, Some(custom_mirror), true);
-            return Ok(Some(release));
-        }
-
-        let api_url = github_latest_release_url(&repo);
-        let proxied_api = mirror_prefixed_url(custom_mirror, &api_url);
-        let mut release = fetch_release_from_api(
-            &proxied_api,
-            "Update mirror",
-            MIRROR_CONNECT_TIMEOUT_SECS,
-            MIRROR_MAX_TIME_SECS,
         )?;
-        if let Some(ref mut info) = release {
-            apply_mirror_routes(info, Some(custom_mirror), true);
+        if !(200..300).contains(&status) {
+            return Err(format!("Update server returned HTTP {status}."));
         }
-        return Ok(release);
+        return mirror_release_hint(&repo, &body).map(Some)
+            .ok_or_else(|| "The alternate update server did not confirm a newer release.".to_owned());
     }
+    fetch_standard_release(curl_get_text, &repo, mirror_preference())
+}
 
-    let allow_mirrors = pref == MirrorPreference::Auto;
+fn fetch_standard_release(
+    request: MetadataRequest,
+    repo: &str,
+    pref: MirrorPreference,
+) -> Result<Option<ReleaseInfo>, String> {
+    validate_update_repo(repo)?;
+    let manifest_url = latest_manifest_url(repo);
+    let api_url = github_latest_release_url(repo);
+    let allow_mirrors = pref != MirrorPreference::DirectOnly;
+    let preferred_mirror = match &pref {
+        MirrorPreference::Custom(url) => Some(url.as_str()),
+        _ => None,
+    };
 
-    // Step 1: Probe direct GitHub quickly via latest.json (zero API rate limit).
-    let mut direct_github_reachable = false;
-    match curl_get_text(
+    if let Ok((status, body)) = request(
         &manifest_url,
         &[("Accept", "application/json")],
         DIRECT_CONNECT_TIMEOUT_SECS,
         DIRECT_MAX_TIME_SECS,
+    ) && (200..300).contains(&status)
+        && let Ok(Some(mut release)) = parse_latest_manifest_json(&body)
+    {
+        authorize_official_release(&mut release, repo);
+        apply_mirror_routes(&mut release, preferred_mirror, allow_mirrors);
+        return Ok(Some(release));
+    }
+
+    // The releases CDN and the API use different hosts; try both before mirrors.
+    match fetch_release_from_api(
+        request,
+        &api_url,
+        "GitHub API",
+        DIRECT_CONNECT_TIMEOUT_SECS + 1,
+        DIRECT_MAX_TIME_SECS + 2,
     ) {
-        Ok((status_code, body)) if (200..300).contains(&status_code) => {
-            if let Ok(Some(mut release)) = parse_latest_manifest_json(&body) {
-                apply_mirror_routes(&mut release, None, allow_mirrors);
-                return Ok(Some(release));
-            }
-            direct_github_reachable = true;
+        Ok(Some(mut release)) => {
+            authorize_official_release(&mut release, repo);
+            apply_mirror_routes(&mut release, preferred_mirror, allow_mirrors);
+            Ok(Some(release))
         }
-        Ok((404, _)) => {
-            // GitHub itself responded, just no latest.json on the current tag yet.
-            direct_github_reachable = true;
+        Err(err) if !allow_mirrors => Err(err),
+        Ok(None) if !allow_mirrors => Err("GitHub did not return a published release.".to_owned()),
+        _ => match preferred_mirror {
+            Some(mirror) => fetch_via_mirrors(request, repo, &[mirror]),
+            None => fetch_via_mirrors(request, repo, CHINA_GITHUB_MIRRORS),
+        },
+    }
+}
+
+fn validate_update_repo(repo: &str) -> Result<(), String> {
+    let valid_part = |part: &str| {
+        !part.is_empty() && part != "." && part != ".."
+            && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+    };
+    if repo.split_once('/').is_some_and(|(owner, name)| valid_part(owner) && valid_part(name)) {
+        Ok(())
+    } else {
+        Err("Invalid GitHub update repository; expected owner/repository.".to_owned())
+    }
+}
+
+fn official_release_url(repo: &str, tag: &str) -> String {
+    format!("https://github.com/{repo}/releases/tag/{tag}")
+}
+
+fn parse_release_tag(tag: &str) -> Option<Version> {
+    if tag.bytes().all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b)) {
+        Version::parse(tag)
+    } else {
+        None
+    }
+}
+
+fn authorize_official_release(release: &mut ReleaseInfo, repo: &str) {
+    // This function is called only for metadata fetched directly from GitHub.
+    release.html_url = official_release_url(repo, &release.tag_name);
+    release.asset = release.asset.take().filter(|asset| {
+        if asset.sha256.is_none()
+            || asset.name.is_empty()
+            || !asset.name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.+".contains(&b))
+        {
+            return false;
         }
-        _ => {}
-    }
-
-    if direct_github_reachable {
-        let api_url = github_latest_release_url(&repo);
-        match fetch_release_from_api(
-            &api_url,
-            "GitHub API",
-            DIRECT_CONNECT_TIMEOUT_SECS + 1,
-            DIRECT_MAX_TIME_SECS + 2,
-        ) {
-            Ok(Some(mut release)) => {
-                apply_mirror_routes(&mut release, None, allow_mirrors);
-                return Ok(Some(release));
-            }
-            Ok(None) => return Ok(None),
-            Err(err) if !allow_mirrors => return Err(err),
-            Err(_) => {}
-        }
-    }
-
-    if !allow_mirrors {
-        return Err("Unable to reach GitHub while direct-only update mode is enabled.".to_owned());
-    }
-
-    // Step 2: Direct GitHub connectivity is poor or timed out; fall back to domestic mirrors.
-    fetch_via_china_mirrors(&repo, &manifest_url)
+        let prefix = format!("https://github.com/{repo}/releases/download/");
+        let suffix = format!("{}/{}", release.tag_name, asset.name);
+        asset.download_url.get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(&prefix))
+            && asset.download_url.get(prefix.len()..) == Some(suffix.as_str())
+    });
 }
 
 fn strip_tag_prefix(tag: &str) -> String {
@@ -792,52 +830,32 @@ fn parse_release_response(json_str: &str) -> Result<Option<ReleaseInfo>, String>
     parse_github_release_json(json_str)
 }
 
-fn parse_ungh_release_json(repo: &str, json_str: &str) -> Result<Option<ReleaseInfo>, String> {
-    let parsed: UnghResponse =
-        serde_json::from_str(json_str).map_err(|err| format!("Failed to parse ungh JSON: {err}"))?;
-    let Some(mut release) = parsed.release else {
-        return Ok(None);
-    };
-    let tag = release.tag.trim().to_owned();
-    if tag.is_empty() {
-        return Ok(None);
+impl From<ManifestAsset> for ReleaseAsset {
+    fn from(asset: ManifestAsset) -> Self {
+        Self::from_metadata(asset.name, asset.url, asset.size, asset.sha256)
     }
-    for asset in &mut release.assets {
-        if asset.name.is_empty()
-            && let Some(file_name) = asset.browser_download_url.rsplit('/').next()
-        {
-            asset.name = file_name.to_owned();
-        }
+}
+
+impl From<GithubAsset> for ReleaseAsset {
+    fn from(asset: GithubAsset) -> Self {
+        Self::from_metadata(asset.name, asset.browser_download_url, asset.size, asset.sha256)
     }
-    let version = strip_tag_prefix(&tag);
-    let asset = select_platform_asset(&release.assets, std::env::consts::OS, std::env::consts::ARCH);
-    let name = release
-        .name
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| format!("Portus {tag}"));
-    Ok(Some(ReleaseInfo {
-        html_url: format!("https://github.com/{repo}/releases/tag/{tag}"),
-        tag_name: tag,
-        version,
-        name,
-        notes: String::new(),
-        published_at: release.published_at,
-        asset,
-    }))
 }
 
 fn parse_latest_manifest_json(json_str: &str) -> Result<Option<ReleaseInfo>, String> {
     let manifest: LatestManifest =
         serde_json::from_str(json_str).map_err(|err| format!("Failed to parse manifest JSON: {err}"))?;
     let tag = manifest.tag.trim().to_owned();
-    if tag.is_empty() || manifest.assets.is_empty() {
+    parse_release_tag(&tag).ok_or_else(|| "Invalid release tag in update manifest.".to_owned())?;
+    if manifest.assets.is_empty() {
         return Ok(None);
     }
     let version = manifest
         .version
         .filter(|v| !v.trim().is_empty())
         .unwrap_or_else(|| strip_tag_prefix(&tag));
-    let asset = select_platform_asset(&manifest.assets, std::env::consts::OS, std::env::consts::ARCH);
+    let assets: Vec<_> = manifest.assets.into_iter().map(ReleaseAsset::from).collect();
+    let asset = select_platform_asset(&assets, std::env::consts::OS, std::env::consts::ARCH);
     let name = format!("Portus {tag}");
     Ok(Some(ReleaseInfo {
         tag_name: tag,
@@ -856,8 +874,10 @@ fn parse_github_release_json(json_str: &str) -> Result<Option<ReleaseInfo>, Stri
     if release.draft {
         return Ok(None);
     }
+    parse_release_tag(&release.tag_name).ok_or_else(|| "Invalid release tag from GitHub.".to_owned())?;
     let version = strip_tag_prefix(&release.tag_name);
-    let asset = select_platform_asset(&release.assets, std::env::consts::OS, std::env::consts::ARCH);
+    let assets: Vec<_> = release.assets.into_iter().map(ReleaseAsset::from).collect();
+    let asset = select_platform_asset(&assets, std::env::consts::OS, std::env::consts::ARCH);
     let name = release
         .name
         .filter(|s| !s.trim().is_empty())
@@ -873,7 +893,7 @@ fn parse_github_release_json(json_str: &str) -> Result<Option<ReleaseInfo>, Stri
     }))
 }
 
-fn select_platform_asset(assets: &[GithubAsset], os: &str, arch: &str) -> Option<ReleaseAsset> {
+fn select_platform_asset(assets: &[ReleaseAsset], os: &str, arch: &str) -> Option<ReleaseAsset> {
     let arch_tokens: &[&str] = match arch {
         "aarch64" => &["arm64", "aarch64"],
         "x86_64" => &["x86_64", "x64", "amd64"],
@@ -881,42 +901,29 @@ fn select_platform_asset(assets: &[GithubAsset], os: &str, arch: &str) -> Option
     };
 
     if os == "macos" {
-        let is_dmg = |a: &&GithubAsset| a.name.to_ascii_lowercase().ends_with(".dmg");
-        let matches_arch = |a: &&GithubAsset| {
+        let is_dmg = |a: &&ReleaseAsset| a.name.to_ascii_lowercase().ends_with(".dmg");
+        let matches_arch = |a: &&ReleaseAsset| {
             let lower = a.name.to_ascii_lowercase();
             arch_tokens.iter().any(|tok| lower.contains(tok))
         };
-        let picked = assets
+        return assets
             .iter()
             .find(|a| is_dmg(a) && matches_arch(a))
-            .or_else(|| assets.iter().find(|a| is_dmg(a) && a.name.to_ascii_lowercase().contains("universal")))
             .or_else(|| {
-                let dmgs: Vec<_> = assets.iter().filter(|a| is_dmg(a)).collect();
-                (dmgs.len() == 1).then(|| dmgs[0])
-            });
-        return picked.map(|a| ReleaseAsset {
-            name: a.name.clone(),
-            download_url: a.browser_download_url.clone(),
-            size: a.size,
-            sha256: normalize_sha256(a.sha256.as_deref()),
-            mirror_urls: Vec::new(),
-        });
+                assets.iter().find(|a| {
+                    is_dmg(a) && a.name.to_ascii_lowercase().contains("universal")
+                })
+            })
+            .cloned();
     }
 
-    // Fallback for non-macOS: prefer an asset matching OS + arch.
     assets
         .iter()
         .find(|a| {
             let lower = a.name.to_ascii_lowercase();
             lower.contains(os) && arch_tokens.iter().any(|tok| lower.contains(tok))
         })
-        .map(|a| ReleaseAsset {
-            name: a.name.clone(),
-            download_url: a.browser_download_url.clone(),
-            size: a.size,
-            sha256: normalize_sha256(a.sha256.as_deref()),
-            mirror_urls: Vec::new(),
-        })
+        .cloned()
 }
 
 fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<(), String> {
@@ -966,8 +973,13 @@ fn download_from_url(
     let user_agent = format!("Portus/{CURRENT_VERSION}");
     let mut child = Command::new("curl")
         .args([
+            "-q",
             "-sS",
             "-L",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
             "--fail",
             "--connect-timeout",
             "8",
@@ -980,6 +992,7 @@ fn download_from_url(
             "-o",
         ])
         .arg(dest_path)
+        .arg("--")
         .arg(url)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -1046,6 +1059,8 @@ fn download_and_stage_asset(
     asset: &ReleaseAsset,
     cancel_flag: &AtomicBool,
 ) -> Result<StageOutcome, String> {
+    let expected_sha = asset.sha256.as_deref()
+        .ok_or_else(|| "No trusted SHA-256 available for this update.".to_owned())?;
     let base_dir = std::env::temp_dir().join("portus-updates");
     fs::create_dir_all(&base_dir)
         .map_err(|err| format!("Could not create update temp directory: {err}"))?;
@@ -1072,9 +1087,7 @@ fn download_and_stage_asset(
                 return Ok(StageOutcome::Cancelled);
             }
             Ok(true) => {
-                if let Some(ref expected_sha) = asset.sha256
-                    && let Err(err) = verify_file_sha256(&dmg_path, expected_sha)
-                {
+                if let Err(err) = verify_file_sha256(&dmg_path, expected_sha) {
                     let _ = fs::remove_file(&dmg_path);
                     last_err = err;
                     continue;
@@ -1307,12 +1320,19 @@ fi
 }
 
 pub fn open_external_url(url: &str) -> Result<(), String> {
+    let parsed = url::Url::parse(url).map_err(|err| err.to_string())?;
+    if parsed.scheme() != "https" || parsed.host_str() != Some("github.com") {
+        return Err("Expected an official GitHub release URL.".to_owned());
+    }
+    let url = parsed.as_str();
     #[cfg(target_os = "macos")]
     let res = Command::new("open").arg(url).spawn();
     #[cfg(target_os = "linux")]
     let res = Command::new("xdg-open").arg(url).spawn();
     #[cfg(target_os = "windows")]
-    let res = Command::new("cmd").args(["/C", "start", "", url]).spawn();
+    let res = Command::new("rundll32.exe")
+        .args(["url.dll,FileProtocolHandler", url])
+        .spawn();
     res.map(|_| ()).map_err(|err| err.to_string())
 }
 
@@ -1384,7 +1404,9 @@ mod tests {
                 },
                 {
                     "name": "Portus-v0.2.0-macos-arm64.dmg",
+                    "url": "https://api.github.com/repos/tyuan511/portus/releases/assets/123",
                     "browser_download_url": "https://example.com/arm64.dmg",
+                    "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                     "size": 2048
                 }
             ]
@@ -1396,11 +1418,14 @@ mod tests {
         assert!(parsed.notes.contains("In-app updates"));
 
         let release: GithubRelease = serde_json::from_str(json).unwrap();
-        let arm = select_platform_asset(&release.assets, "macos", "aarch64").unwrap();
+        let assets: Vec<_> = release.assets.into_iter().map(ReleaseAsset::from).collect();
+        let arm = select_platform_asset(&assets, "macos", "aarch64").unwrap();
         assert_eq!(arm.name, "Portus-v0.2.0-macos-arm64.dmg");
+        assert_eq!(arm.download_url, "https://example.com/arm64.dmg");
+        assert_eq!(arm.sha256, Some("a".repeat(64)));
         assert_eq!(arm.size, 2048);
 
-        let intel = select_platform_asset(&release.assets, "macos", "x86_64").unwrap();
+        let intel = select_platform_asset(&assets, "macos", "x86_64").unwrap();
         assert_eq!(intel.name, "Portus-v0.2.0-macos-x86_64.dmg");
     }
 
@@ -1436,13 +1461,122 @@ mod tests {
         );
 
         let manifest: LatestManifest = serde_json::from_str(json).unwrap();
-        let arm = select_platform_asset(&manifest.assets, "macos", "aarch64").unwrap();
+        let assets: Vec<_> = manifest.assets.into_iter().map(ReleaseAsset::from).collect();
+        let arm = select_platform_asset(&assets, "macos", "aarch64").unwrap();
         assert_eq!(
             arm.download_url,
             "https://github.com/tyuan511/Portus/releases/download/v0.2.4/Portus-v0.2.4-macos-arm64.dmg"
         );
-        let win = select_platform_asset(&manifest.assets, "windows", "x86_64").unwrap();
+        let win = select_platform_asset(&assets, "windows", "x86_64").unwrap();
         assert_eq!(win.name, "Portus-v0.2.4-windows-x86_64.zip");
+    }
+
+    #[test]
+    fn tries_direct_api_when_manifest_times_out() {
+        let request: MetadataRequest = |url, _, _, _| {
+            if url.starts_with("https://github.com/") {
+                Err("Timed out".to_owned())
+            } else {
+                assert!(url.starts_with("https://api.github.com/"));
+                Ok((200, r#"{"tag_name":"v0.3.1","html_url":"https://github.com/tyuan511/portus/releases/tag/v0.3.1"}"#.to_owned()))
+            }
+        };
+        for pref in [MirrorPreference::Auto, MirrorPreference::DirectOnly] {
+            let release = fetch_standard_release(request, DEFAULT_GITHUB_REPO, pref)
+                .unwrap()
+                .unwrap();
+            assert_eq!(release.tag_name, "v0.3.1");
+        }
+    }
+
+    #[test]
+    fn failed_update_requests_never_treat_a_404_as_up_to_date() {
+        let request: MetadataRequest = |url, _, _, _| {
+            if url.ends_with("latest.json") || url.starts_with("https://api.github.com/") {
+                Ok((404, "Not Found".to_owned()))
+            } else {
+                Err("Timed out".to_owned())
+            }
+        };
+        for pref in [
+            MirrorPreference::Auto,
+            MirrorPreference::DirectOnly,
+            MirrorPreference::Custom("https://ghfast.top".to_owned()),
+        ] {
+            assert!(fetch_standard_release(request, DEFAULT_GITHUB_REPO, pref).is_err());
+        }
+    }
+
+    #[test]
+    fn mirrors_only_report_newer_versions_and_never_authorize_installation() {
+        let request: MetadataRequest = |url, _, _, _| {
+            if url.starts_with("https://ghfast.top/") {
+                Ok((200, serde_json::json!({"tag": CURRENT_VERSION}).to_string()))
+            } else if url.starts_with("https://gh-proxy.com/") && url.contains("api.github.com") {
+                let tag = format!("v{}.0.0", Version::current().major + 1);
+                Ok((200, serde_json::json!({
+                    "tag_name": tag,
+                    "html_url": "https://example.com/releases",
+                    "assets": [{"name": "Portus-macos-arm64.dmg", "digest": "a".repeat(64)}]
+                }).to_string()))
+            } else {
+                Ok((404, "Not Found".to_owned()))
+            }
+        };
+        let release = fetch_standard_release(request, DEFAULT_GITHUB_REPO, MirrorPreference::Auto)
+            .unwrap().unwrap();
+        assert!(Version::parse(&release.tag_name).unwrap() > Version::current());
+        assert!(release.asset.is_none());
+        assert_eq!(release.html_url, official_release_url(DEFAULT_GITHUB_REPO, &release.tag_name));
+        assert!(fetch_via_mirrors(request, DEFAULT_GITHUB_REPO, &[CHINA_GITHUB_MIRRORS[0]]).is_err());
+    }
+
+    #[test]
+    fn macos_never_picks_a_lone_dmg_for_the_other_architecture() {
+        let asset = |name: &str| ReleaseAsset::from_metadata(name.to_owned(), String::new(), 0, None);
+        let arm = asset("Portus-v0.3.1-macos-arm64.dmg");
+        let intel = asset("Portus-v0.3.1-macos-x86_64.dmg");
+        let universal = asset("Portus-v0.3.1-macos-universal.dmg");
+        assert!(select_platform_asset(&[arm], "macos", "x86_64").is_none());
+        assert!(select_platform_asset(&[intel], "macos", "aarch64").is_none());
+        assert_eq!(select_platform_asset(&[universal.clone()], "macos", "aarch64"), Some(universal));
+    }
+
+    #[test]
+    fn only_verified_official_assets_are_installable() {
+        let tag = "v0.3.1";
+        let name = "Portus-v0.3.1-macos-arm64.dmg";
+        let official = format!("https://github.com/tyuan511/Portus/releases/download/{tag}/{name}");
+        let hash = Some("a".repeat(64));
+        for (url, checksum, valid) in [
+            (official.clone(), hash.clone(), true),
+            (official.clone(), None, false),
+            (official.replace("github.com", "example.com"), hash.clone(), false),
+            (official.replace("/download/v0.3.1/", "/download/v0.3.0/"), hash, false),
+        ] {
+            let mut release = ReleaseInfo {
+                tag_name: tag.to_owned(),
+                version: "0.3.1".to_owned(),
+                name: "Portus v0.3.1".to_owned(),
+                notes: String::new(),
+                html_url: "https://example.com/releases".to_owned(),
+                published_at: None,
+                asset: Some(ReleaseAsset::from_metadata(name.to_owned(), url, 100, checksum)),
+            };
+            authorize_official_release(&mut release, DEFAULT_GITHUB_REPO);
+            assert_eq!(release.asset.is_some(), valid);
+            assert_eq!(release.html_url, official_release_url(DEFAULT_GITHUB_REPO, tag));
+        }
+    }
+
+    #[test]
+    fn verifies_final_origin_of_github_metadata_requests() {
+        let manifest = latest_manifest_url(DEFAULT_GITHUB_REPO);
+        let api = github_latest_release_url(DEFAULT_GITHUB_REPO);
+        assert!(verify_metadata_origin(&manifest, "https://release-assets.githubusercontent.com/file").is_ok());
+        assert!(verify_metadata_origin(&api, &api).is_ok());
+        assert!(verify_metadata_origin(&manifest, "https://example.com/latest.json").is_err());
+        assert!(verify_metadata_origin(&api, &manifest).is_err());
     }
 
     #[test]
@@ -1459,7 +1593,7 @@ mod tests {
                 name: "Portus-v0.2.4-macos-arm64.dmg".into(),
                 download_url: direct_url.into(),
                 size: 100,
-                sha256: None,
+                sha256: Some("a".repeat(64)),
                 mirror_urls: Vec::new(),
             }),
         };
@@ -1480,7 +1614,7 @@ mod tests {
                 name: "Portus-v0.2.4-macos-arm64.dmg".into(),
                 download_url: direct_url.into(),
                 size: 100,
-                sha256: None,
+                sha256: Some("a".repeat(64)),
                 mirror_urls: Vec::new(),
             }),
             ..release
