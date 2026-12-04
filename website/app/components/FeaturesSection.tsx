@@ -1,140 +1,137 @@
+"use client";
+
+import type { ReactNode } from "react";
+import { motion } from "motion/react";
 import {
-  Terminal,
-  Server,
   FolderSync,
-  Workflow,
-  ShieldCheck,
-  Bot,
+  KeyRound,
+  Network,
+  ShieldAlert,
+  type LucideIcon,
 } from "lucide-react";
-import { FEATURES, FeatureItem } from "../data/portus";
+import { COMPAT_ITEMS } from "../data/portus";
+import { SectionHeading, Stagger, fadeUp, spotlightHover } from "./motion/primitives";
+import { McpGuardDemo } from "./features/McpGuardDemo";
+import { JumpHostDemo } from "./features/JumpHostDemo";
+import { SftpDrawerDemo } from "./features/SftpDrawerDemo";
+import { VaultShortcutsDemo } from "./features/VaultShortcutsDemo";
 
-const ICON_MAP: Record<string, typeof Terminal> = {
-  terminal: Terminal,
-  hosts: Server,
-  sftp: FolderSync,
-  tunnels: Workflow,
-  vault: ShieldCheck,
-  mcp: Bot,
-};
+interface FeatureCard {
+  id: string;
+  icon: LucideIcon;
+  title: string;
+  description: string;
+  demo: ReactNode;
+}
 
-const ACCENT_CLASSES: Record<FeatureItem["accent"], string> = {
-  blue: "border-blue-500/25 bg-blue-500/10 text-blue-600 dark:border-blue-400/25 dark:bg-blue-500/12 dark:text-blue-300",
-  cyan: "border-sky-500/25 bg-sky-500/10 text-sky-600 dark:border-sky-400/25 dark:bg-sky-500/12 dark:text-sky-300",
-  green: "border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:border-emerald-400/25 dark:bg-emerald-500/12 dark:text-emerald-300",
-  amber: "border-amber-500/25 bg-amber-500/10 text-amber-700 dark:border-amber-400/25 dark:bg-amber-500/12 dark:text-amber-300",
-  indigo: "border-indigo-500/25 bg-indigo-500/10 text-indigo-700 dark:border-indigo-400/25 dark:bg-indigo-500/12 dark:text-indigo-300",
-  violet: "border-sky-500/35 bg-sky-500/12 text-sky-700 dark:border-cyan-400/35 dark:bg-cyan-500/15 dark:text-cyan-200",
-};
+const CARDS: FeatureCard[] = [
+  {
+    id: "feat-mcp-guard",
+    icon: ShieldAlert,
+    title: "MCP 策略审批与高危命令拦截",
+    description:
+      "按主机默认禁止授权，破坏性指令直接拦截，修改类命令经桌面端弹窗人工批准后放行并记录审计。",
+    demo: <McpGuardDemo />,
+  },
+  {
+    id: "feat-topology",
+    icon: Network,
+    title: "多级跳板机与端口转发拓扑",
+    description:
+      "内置异步 russh 引擎，支持 ProxyJump 多跳代理、Local / Remote / SOCKS5 隧道统一托管与配置导出。",
+    demo: <JumpHostDemo />,
+  },
+  {
+    id: "feat-sftp",
+    icon: FolderSync,
+    title: "SFTP 文件抽屉与路径注入",
+    description:
+      "⌘⇧E 随时在终端右侧浏览远端目录，256 KiB 四路并发上传下载，点击远端文件一键注入完整路径。",
+    demo: <SftpDrawerDemo />,
+  },
+  {
+    id: "feat-vault",
+    icon: KeyRound,
+    title: "AES-256-GCM 加密金库与快捷键",
+    description:
+      "使用 Argon2id（mmap 派生即时释放）与 AES-256-GCM 导出 .portus-vault 加密迁移包，原生键盘流操作。",
+    demo: <VaultShortcutsDemo />,
+  },
+];
 
-export function FeaturesSection({ macosSizeLabel }: { macosSizeLabel: string }) {
-  const highlights = [
-    {
-      value: "44.4%",
-      label: "终端网格解析耗时最高下降",
-      detail: "16 MiB 密集输出 A/B 实测（96 B 分块）",
-    },
-    {
-      value: macosSizeLabel,
-      label: "macOS arm64 安装包",
-      detail: "Rust Release LTO 极限体积优化，零 Electron 开销",
-    },
-    {
-      value: "0 监听端口",
-      label: "纯 stdio 本地 MCP 协议",
-      detail: "AI 客户端按需拉起，主机授权默认全禁止",
-    },
-    {
-      value: "4 大协议",
-      label: "SSH · Mosh · Telnet · Serial",
-      detail: "覆盖云主机、多级跳板、弱网漫游与硬件串口",
-    },
-  ];
-
+export function FeaturesSection() {
   return (
-    <>
-      {/* Highlight Metrics Strip */}
-      <section className="border-y border-slate-900/8 bg-white/60 py-10 dark:border-white/10 dark:bg-white/[0.02]">
-        <div className="mx-auto max-w-6xl px-4 sm:px-6">
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-            {highlights.map((item) => (
-              <div
-                key={item.label}
-                className="rounded-xl border border-slate-900/10 bg-white p-5 shadow-xs dark:border-white/10 dark:bg-[#10131c]/80 dark:shadow-none"
+    <section
+      id="features"
+      className="relative border-b border-zinc-900/[0.06] bg-[#fafafa] py-20 dark:border-white/[0.06] dark:bg-[#07090e] sm:py-24"
+    >
+      <div className="mx-auto max-w-6xl px-4 sm:px-6 lg:px-8">
+        <div className="flex flex-col justify-between gap-6 md:flex-row md:items-end">
+          <SectionHeading
+            kicker="Core Capabilities"
+            title={
+              <>
+                把顺手与安全感，<span className="text-zinc-400 dark:text-zinc-500">做到细节里</span>
+              </>
+            }
+            desc="围绕日常终端连接、多跳排障、文件传输与 AI 协同打磨的核心工作流。下方每张卡片都可以直接上手操作。"
+          />
+          <p className="font-mono text-xs text-zinc-400 dark:text-zinc-500">
+            同时内置 Docker 实时日志、中文 IME 与多标签分屏
+          </p>
+        </div>
+
+        {/* Balanced 2×2 spacious interactive grid */}
+        <Stagger stagger={0.08} amount={0.08} className="mt-10 grid gap-5 lg:grid-cols-2">
+          {CARDS.map((card) => {
+            const Icon = card.icon;
+            return (
+              <motion.article
+                key={card.id}
+                id={card.id}
+                variants={fadeUp}
+                onPointerMove={spotlightHover}
+                className="spotlight-card surface-card group relative flex scroll-mt-24 flex-col overflow-hidden rounded-2xl transition-colors hover:border-zinc-900/18 dark:hover:border-white/18"
               >
-                <div className="bg-gradient-to-r from-slate-900 to-[#007aff] bg-clip-text font-mono text-2xl font-bold tracking-tight text-transparent dark:from-white dark:to-sky-200 sm:text-3xl">
-                  {item.value}
+                <div className="flex items-start gap-3.5 p-5 pb-4">
+                  <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-zinc-900/[0.08] bg-zinc-50 text-zinc-700 transition-colors group-hover:border-sky-600/25 group-hover:text-[#0066d6] dark:border-white/[0.09] dark:bg-white/[0.04] dark:text-zinc-300 dark:group-hover:border-sky-400/30 dark:group-hover:text-sky-400">
+                    <Icon className="h-4 w-4" />
+                  </span>
+                  <div className="min-w-0">
+                    <h3 className="text-[15.5px] font-semibold tracking-tight text-zinc-950 dark:text-white">
+                      {card.title}
+                    </h3>
+                    <p className="mt-1 text-[13px] leading-relaxed text-zinc-500 dark:text-zinc-400">
+                      {card.description}
+                    </p>
+                  </div>
                 </div>
-                <div className="mt-1.5 text-sm font-medium text-slate-900 dark:text-white/90">
-                  {item.label}
-                </div>
-                <div className="mt-1 text-xs leading-relaxed text-slate-500 dark:text-white/50">
-                  {item.detail}
-                </div>
+                <div className="min-h-0 flex-1 px-5 pb-5">{card.demo}</div>
+              </motion.article>
+            );
+          })}
+        </Stagger>
+
+        {/* Compact single-row migration & compatibility strip */}
+        <div className="mt-8 flex flex-col items-start justify-between gap-3 rounded-2xl border border-zinc-900/[0.07] bg-zinc-50/70 px-5 py-4 dark:border-white/[0.07] dark:bg-white/[0.02] xl:flex-row xl:items-center">
+          <div className="shrink-0">
+            <span className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">无缝迁移已有配置</span>
+            <span className="ml-2 text-xs text-zinc-500 dark:text-zinc-400">即刻接管日常 SSH 环境</span>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {COMPAT_ITEMS.map((item) => (
+              <div
+                key={item.name}
+                title={`${item.name} · ${item.note}`}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-900/[0.07] bg-white px-2.5 py-1 font-mono text-[11px] font-medium text-zinc-700 transition hover:border-zinc-900/18 dark:border-white/[0.08] dark:bg-white/[0.04] dark:text-zinc-300 dark:hover:border-white/18"
+              >
+                <span className="h-1.5 w-1.5 rounded-full bg-[#007aff]/70 dark:bg-sky-400/70" />
+                <span>{item.name}</span>
               </div>
             ))}
           </div>
         </div>
-      </section>
-
-      {/* Core Features Grid */}
-      <section id="features" className="scroll-mt-20 py-20 sm:py-24">
-        <div className="mx-auto max-w-6xl px-4 sm:px-6">
-          <div className="max-w-2xl">
-            <span className="inline-block font-mono text-xs font-semibold uppercase tracking-widest text-sky-600 dark:text-sky-400">
-              Core Capabilities
-            </span>
-            <h2 className="mt-2.5 text-3xl font-bold tracking-tight text-slate-900 dark:text-white sm:text-4xl">
-              一个原生工作台，覆盖本地开发与远端运维全链路
-            </h2>
-            <p className="mt-4 text-base leading-relaxed text-slate-600 dark:text-white/60">
-              从本地 Shell、多跳 SSH、文件传输与端口转发，到内置 Docker 实时日志与 AI 助手受控接入，开箱即用。
-            </p>
-          </div>
-
-          <div className="mt-12 grid grid-cols-1 gap-5 md:grid-cols-2 lg:grid-cols-3">
-            {FEATURES.map((feature) => {
-              const Icon = ICON_MAP[feature.id] ?? Terminal;
-              return (
-                <article
-                  key={feature.id}
-                  className={`flex flex-col justify-between rounded-2xl border p-6 transition hover:-translate-y-0.5 ${
-                    feature.highlight
-                      ? "border-sky-500/35 bg-gradient-to-b from-sky-50 to-white shadow-[0_12px_36px_rgba(14,165,233,0.10)] dark:border-sky-400/35 dark:from-sky-500/[0.09] dark:to-[#111520] dark:shadow-[0_12px_40px_rgba(14,165,233,0.12)]"
-                      : "border-slate-900/10 bg-white shadow-xs hover:border-slate-900/20 dark:border-white/10 dark:bg-[#10131c]/85 dark:shadow-none dark:hover:border-white/20"
-                  }`}
-                >
-                  <div>
-                    <div
-                      className={`inline-flex h-11 w-11 items-center justify-center rounded-xl border ${
-                        ACCENT_CLASSES[feature.accent]
-                      }`}
-                    >
-                      <Icon className="h-5 w-5" />
-                    </div>
-                    <h3 className="mt-5 text-lg font-semibold text-slate-900 dark:text-white">
-                      {feature.title}
-                    </h3>
-                    <p className="mt-2.5 text-sm leading-relaxed text-slate-600 dark:text-white/60">
-                      {feature.description}
-                    </p>
-                  </div>
-
-                  <ul className="mt-5 flex flex-wrap gap-2">
-                    {feature.tags.map((tag) => (
-                      <li
-                        key={tag}
-                        className="rounded-md border border-slate-900/10 bg-slate-100/80 px-2.5 py-1 font-mono text-[11px] text-slate-700 dark:border-white/10 dark:bg-white/[0.04] dark:text-white/70"
-                      >
-                        {tag}
-                      </li>
-                    ))}
-                  </ul>
-                </article>
-              );
-            })}
-          </div>
-        </div>
-      </section>
-    </>
+      </div>
+    </section>
   );
 }

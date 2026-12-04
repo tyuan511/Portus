@@ -1,17 +1,87 @@
 "use client";
 
 import { useState } from "react";
-import { Check, Copy, Download, Terminal } from "lucide-react";
-import { type LatestReleaseData, RELEASES_URL, SOURCE_COMMANDS } from "../data/portus";
+import Image from "next/image";
+import { AnimatePresence, motion } from "motion/react";
+import { Download, ExternalLink, Copy, Check } from "lucide-react";
+import {
+  RELEASES_URL,
+  type LatestReleaseData,
+  type PlatformId,
+  type ReleaseAsset,
+} from "../data/portus";
 import { getDownloadMirrors } from "../data/releaseAssets";
 import { useDetectedPlatform } from "./useDetectedPlatform";
+import { Reveal, Stagger, fadeUp } from "./motion/primitives";
 
-type SourceTab = "macos" | "linux" | "windows";
+type MacArch = "macos-arm64" | "macos-x86_64";
+
+const PLATFORM_ICONS: Record<PlatformId, { src: string; alt: string; invertDark?: boolean }> = {
+  "macos-arm64": { src: "/images/platforms/macos.svg", alt: "macOS", invertDark: true },
+  "macos-x86_64": { src: "/images/platforms/macos.svg", alt: "macOS", invertDark: true },
+  "windows-x86_64": { src: "/images/platforms/windows.svg", alt: "Windows" },
+  "linux-x86_64": { src: "/images/platforms/linux.svg", alt: "Linux" },
+};
+
+function formatPublishDate(publishedAt: string | null): string | null {
+  if (!publishedAt) return null;
+  const date = new Date(publishedAt);
+  if (Number.isNaN(date.getTime())) return null;
+  return date.toISOString().slice(0, 10);
+}
 
 export function DownloadSection({ release }: { release: LatestReleaseData }) {
   const detectedPlatform = useDetectedPlatform();
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
-  const [sourceTab, setSourceTab] = useState<SourceTab>("macos");
+  const [selectedMacArch, setSelectedMacArch] = useState<MacArch | null>(null);
+  const publishDate = formatPublishDate(release.publishedAt);
+
+  const macArm = release.assets.find((a) => a.id === "macos-arm64");
+  const macIntel = release.assets.find((a) => a.id === "macos-x86_64");
+  const winPkg = release.assets.find((a) => a.id === "windows-x86_64");
+  const linuxPkg = release.assets.find((a) => a.id === "linux-x86_64");
+
+  const activeMacArch: MacArch =
+    selectedMacArch ?? (detectedPlatform === "macos-x86_64" ? "macos-x86_64" : "macos-arm64");
+  const activeMacPkg =
+    (activeMacArch === "macos-x86_64" ? macIntel : macArm) ?? macArm ?? macIntel;
+
+  const isMacDetected =
+    detectedPlatform === "macos-arm64" || detectedPlatform === "macos-x86_64";
+
+  const cards: Array<{
+    key: string;
+    pkg: ReleaseAsset;
+    isMac?: boolean;
+    isRecommended: boolean;
+    showRecommendedBadge: boolean;
+  }> = [];
+
+  if (activeMacPkg) {
+    cards.push({
+      key: "macos",
+      pkg: activeMacPkg,
+      isMac: Boolean(macArm && macIntel),
+      isRecommended: isMacDetected,
+      showRecommendedBadge: isMacDetected,
+    });
+  }
+  if (winPkg) {
+    cards.push({
+      key: winPkg.id,
+      pkg: winPkg,
+      isRecommended: detectedPlatform === winPkg.id,
+      showRecommendedBadge: detectedPlatform === winPkg.id,
+    });
+  }
+  if (linuxPkg) {
+    cards.push({
+      key: linuxPkg.id,
+      pkg: linuxPkg,
+      isRecommended: detectedPlatform === linuxPkg.id,
+      showRecommendedBadge: detectedPlatform === linuxPkg.id,
+    });
+  }
 
   async function copyText(key: string, text: string) {
     try {
@@ -28,242 +98,244 @@ export function DownloadSection({ release }: { release: LatestReleaseData }) {
   return (
     <section
       id="download"
-      className="scroll-mt-20 border-t border-slate-900/10 bg-gradient-to-b from-white to-[#f5f7fb] py-20 dark:border-white/10 dark:from-[#0d1018] dark:to-[#090b10] sm:py-24"
+      className="border-b border-zinc-900/[0.06] bg-white py-20 dark:border-white/[0.06] dark:bg-[#090c13] sm:py-24"
     >
-      <div className="mx-auto max-w-6xl px-4 sm:px-6">
-        <div className="mx-auto max-w-2xl text-center">
-          <span className="inline-block font-mono text-xs font-semibold uppercase tracking-widest text-sky-600 dark:text-sky-400">
-            Downloads · {release.tag}
-          </span>
-          <h2 className="mt-2.5 text-3xl font-bold tracking-tight text-slate-900 dark:text-white sm:text-4xl">
-            下载 Portus {release.tag}
-          </h2>
-          <p className="mt-3 text-sm leading-relaxed text-slate-600 dark:text-white/60 sm:text-base">
-            {release.source === "fallback" ? "当前显示备用发行版本，最新版本请查看" : "此处只列出当前版本已发布的安装包，详情见"}{" "}
+      <div className="mx-auto max-w-6xl px-4 sm:px-6 lg:px-8">
+        <Reveal>
+          <div className="flex flex-col justify-between gap-4 md:flex-row md:items-end">
+            <div className="max-w-xl">
+              <span className="inline-flex items-center gap-2 font-mono text-[11px] font-medium uppercase tracking-[0.14em] text-[#0066d6] dark:text-sky-400">
+                <span className="inline-block h-1.5 w-1.5 rounded-full bg-[#007aff] dark:bg-sky-400" />
+                Download · {release.tag}
+              </span>
+              <h2 className="mt-3 text-3xl font-semibold tracking-[-0.03em] text-zinc-950 dark:text-white sm:text-[38px]">
+                全平台原生运行
+              </h2>
+              <p className="mt-3 text-[15px] text-zinc-600 dark:text-zinc-400">
+                {release.source === "fallback" ? "当前显示备用发行版本，最新版本请查看" : "仅列出经官方核验的发行包，同步自"}{" "}
+                <a
+                  href={release.source === "fallback" ? RELEASES_URL : release.releaseUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="font-mono font-medium text-zinc-900 underline decoration-zinc-300 underline-offset-4 hover:text-[#0066d6] dark:text-zinc-100 dark:decoration-zinc-700 dark:hover:text-sky-400"
+                >
+                  GitHub Releases{release.source === "github" ? ` (${release.tag})` : ""}
+                </a>
+                {publishDate ? ` · ${publishDate}` : ""}，支持直接下载或核验 SHA-256。
+              </p>
+            </div>
+
             <a
-              href={release.source === "fallback" ? RELEASES_URL : release.releaseUrl}
+              href={RELEASES_URL}
               target="_blank"
               rel="noopener noreferrer"
-              className="text-sky-600 underline decoration-sky-500/35 underline-offset-4 hover:text-sky-700 dark:text-sky-300 dark:decoration-sky-400/35 dark:hover:text-sky-200"
+              className="inline-flex shrink-0 items-center gap-1.5 self-start rounded-xl border border-zinc-900/12 bg-white px-4 py-2 text-xs font-medium text-zinc-700 transition hover:border-zinc-900/25 hover:text-zinc-950 dark:border-white/12 dark:bg-white/[0.04] dark:text-zinc-300 dark:hover:border-white/25 dark:hover:text-white md:self-auto"
             >
-              GitHub Releases{release.source === "github" && ` (${release.tag})`}
+              <span>全部历史版本</span>
+              <ExternalLink className="h-3.5 w-3.5 text-zinc-400" />
             </a>
-            。
-          </p>
-        </div>
+          </div>
+        </Reveal>
 
-        {release.unverifiedTag && (
-          <p role="status" className="mt-5 text-center text-sm text-slate-600 dark:text-white/65">
-            镜像报告可能有新版 {release.unverifiedTag}，暂无法向 GitHub 核验。{" "}
+        {release.unverifiedTag ? (
+          <p
+            role="status"
+            className="mt-6 rounded-xl border border-sky-500/20 bg-sky-500/[0.06] px-4 py-2.5 text-xs text-zinc-600 dark:border-sky-400/20 dark:text-zinc-300"
+          >
+            镜像报告可能有新版 <span className="font-mono font-medium">{release.unverifiedTag}</span>，暂无法向 GitHub 核验。{" "}
             <a
               href={`${RELEASES_URL}/tag/${encodeURIComponent(release.unverifiedTag)}`}
-              className="text-sky-700 underline underline-offset-4 dark:text-sky-300"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="font-medium text-[#0066d6] underline underline-offset-4 dark:text-sky-300"
             >
-              去 GitHub 确认
+              前往 GitHub 确认
             </a>
           </p>
-        )}
+        ) : null}
 
-        {release.assets.length === 0 && (
-          <p className="mt-8 text-center text-sm text-slate-600 dark:text-white/60">
-            此版本暂无可用安装包，可查看发布详情或从源码构建。
+        {cards.length === 0 ? (
+          <p className="mt-10 text-center text-sm text-zinc-500 dark:text-zinc-400">
+            此版本暂无可用安装包，请前往 GitHub Releases 查看详情。
           </p>
-        )}
+        ) : null}
 
-        <div className="mt-12 grid grid-cols-1 gap-5 md:grid-cols-2">
-          {release.assets.map((asset) => {
-            const isRecommended = detectedPlatform === asset.id;
-            const isCopied = copiedKey === asset.id;
-            const mirrors = getDownloadMirrors(asset, release.tag);
+        <Stagger stagger={0.08} amount={0.05} className="mt-10 grid gap-5 md:grid-cols-3">
+          {cards.map(({ key, pkg, isMac, isRecommended, showRecommendedBadge }) => {
+            const icon = PLATFORM_ICONS[pkg.id];
+            const isShaCopied = copiedKey === pkg.id;
+            const mirrors = getDownloadMirrors(pkg, release.tag);
 
             return (
-              <div
-                key={asset.id}
-                className={`flex flex-col justify-between rounded-2xl border p-6 transition ${
-                  isRecommended
-                    ? "border-[#007aff]/45 bg-gradient-to-b from-sky-50 to-white shadow-[0_14px_36px_rgba(0,122,255,0.12)] dark:border-[#0a84ff]/60 dark:from-[#0a84ff]/[0.12] dark:to-[#111520] dark:shadow-[0_14px_40px_rgba(10,132,255,0.16)]"
-                    : "border-slate-900/10 bg-white shadow-xs hover:border-slate-900/20 dark:border-white/12 dark:bg-[#10131c]/90 dark:shadow-none dark:hover:border-white/22"
+              <motion.div
+                key={key}
+                variants={fadeUp}
+                whileHover={{ y: -2 }}
+                transition={{ y: { type: "spring", stiffness: 320, damping: 24 } }}
+                className={`surface-card relative flex flex-col justify-between overflow-hidden rounded-2xl p-6 ${
+                  isRecommended ? "ring-1 ring-[#007aff]/45 dark:ring-sky-400/45" : ""
                 }`}
               >
                 <div>
                   <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <span className="text-xs font-semibold uppercase tracking-wider text-sky-600 dark:text-sky-300">
-                        {asset.osLabel}
-                      </span>
-                      {isRecommended && (
-                        <span className="rounded-full bg-[#007aff]/12 px-2 py-0.5 text-[11px] font-medium text-[#0066d6] dark:bg-[#0a84ff]/20 dark:text-sky-200">
+                    <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-zinc-900/[0.08] bg-zinc-50 p-2 dark:border-white/[0.08] dark:bg-white/[0.05]">
+                      <Image
+                        src={icon.src}
+                        alt={icon.alt}
+                        width={26}
+                        height={26}
+                        className={`h-[26px] w-[26px] object-contain ${icon.invertDark ? "dark:invert" : ""}`}
+                      />
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      {showRecommendedBadge ? (
+                        <span className="rounded-full bg-sky-500/12 px-2 py-0.5 text-[10.5px] font-medium text-[#0066d6] dark:text-sky-300">
                           当前设备推荐
                         </span>
-                      )}
+                      ) : null}
+                      <span className="rounded-md bg-zinc-100 px-2 py-0.5 font-mono text-[10.5px] text-zinc-600 dark:bg-white/[0.06] dark:text-zinc-400">
+                        {pkg.badge}
+                      </span>
                     </div>
-                    <span className="rounded-md border border-slate-900/12 bg-slate-100 px-2 py-0.5 font-mono text-[11px] text-slate-600 dark:border-white/12 dark:bg-white/[0.05] dark:text-white/70">
-                      {asset.archLabel}
-                    </span>
                   </div>
 
-                  <h3 className="mt-3 break-all font-mono text-base font-semibold text-slate-900 dark:text-white">
-                    {asset.fileName}
-                  </h3>
-                  <p className="mt-1.5 text-sm text-slate-600 dark:text-white/60">
-                    {asset.description}
-                    {asset.sizeLabel && (
-                      <>
-                        {" "}·{" "}
-                        <span className="font-mono text-slate-800 dark:text-white/80">
-                          {asset.sizeLabel}
-                        </span>
-                      </>
-                    )}
+                  <div className="mt-4 flex items-center justify-between gap-3">
+                    <h3 className="text-lg font-semibold tracking-tight text-zinc-950 dark:text-white">
+                      {pkg.osLabel}
+                    </h3>
+
+                    {isMac ? (
+                      <div
+                        className="inline-flex rounded-lg border border-zinc-900/[0.08] bg-zinc-100/80 p-0.5 dark:border-white/[0.08] dark:bg-white/[0.04]"
+                        role="tablist"
+                        aria-label="选择 macOS 芯片架构"
+                      >
+                        {(
+                          [
+                            { id: "macos-arm64", label: "Apple Silicon" },
+                            { id: "macos-x86_64", label: "Intel" },
+                          ] as const
+                        ).map((opt) => {
+                          const active = activeMacArch === opt.id;
+                          return (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              role="tab"
+                              aria-selected={active}
+                              onClick={() => setSelectedMacArch(opt.id)}
+                              className={`relative whitespace-nowrap rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                                active
+                                  ? "text-zinc-950 dark:text-white"
+                                  : "text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200"
+                              }`}
+                            >
+                              {active ? (
+                                <motion.span
+                                  layoutId="mac-arch-pill"
+                                  className="absolute inset-0 rounded-md bg-white shadow-2xs ring-1 ring-zinc-900/[0.06] dark:bg-white/[0.1] dark:ring-white/[0.08]"
+                                  transition={{ type: "spring", stiffness: 420, damping: 34 }}
+                                />
+                              ) : null}
+                              <span className="relative">{opt.label}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ) : null}
+                  </div>
+
+                  <AnimatePresence mode="wait" initial={false}>
+                    <motion.p
+                      key={pkg.id}
+                      initial={{ opacity: 0, y: 2 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      exit={{ opacity: 0, y: -2 }}
+                      transition={{ duration: 0.16 }}
+                      className="mt-1 text-xs font-medium text-zinc-500 dark:text-zinc-400"
+                    >
+                      {pkg.archLabel}
+                      {pkg.sizeLabel ? ` · ${pkg.sizeLabel}` : ""}
+                    </motion.p>
+                  </AnimatePresence>
+
+                  <p className="mt-3 text-xs leading-relaxed text-zinc-500 dark:text-zinc-400">
+                    {pkg.installNote}
                   </p>
                 </div>
 
-                <div className="mt-6 space-y-3">
+                <div className="mt-6 space-y-2.5">
                   <a
-                    href={asset.url}
-                    className={`inline-flex w-full items-center justify-center gap-2 rounded-xl px-4 py-3 text-sm font-semibold transition ${
+                    href={pkg.url}
+                    className={`flex w-full items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-xs font-medium transition ${
                       isRecommended
-                        ? "bg-[#007aff] text-white hover:bg-[#0066d6] dark:bg-[#0a84ff] dark:hover:bg-[#2994ff]"
-                        : "border border-slate-900/12 bg-slate-100 text-slate-800 hover:bg-slate-200/80 dark:border-white/15 dark:bg-white/[0.06] dark:text-white dark:hover:bg-white/[0.11]"
+                        ? "bg-[#007aff] text-white shadow-xs hover:bg-[#005fcc] dark:bg-[#0a84ff] dark:hover:bg-[#2994ff]"
+                        : "bg-zinc-900 text-white hover:bg-zinc-800 dark:bg-white dark:text-zinc-950 dark:hover:bg-zinc-200"
                     }`}
                   >
-                    <Download className="h-4 w-4" />
-                    <span>{asset.buttonLabel}</span>
+                    <Download className="h-3.5 w-3.5" />
+                    <span>
+                      {isMac
+                        ? `下载 ${activeMacArch === "macos-arm64" ? "Apple Silicon" : "Intel"} 安装包`
+                        : "下载安装包"}
+                    </span>
                   </a>
 
-                  {mirrors.length > 0 && (
-                    <details className="text-xs text-slate-600 dark:text-white/65">
-                      <summary className="cursor-pointer">GitHub 下载不畅？选择第三方镜像</summary>
-                      <div className="mt-2 flex flex-wrap gap-3">
+                  {mirrors.length > 0 ? (
+                    <details className="rounded-lg border border-zinc-900/[0.06] bg-zinc-50/70 px-2.5 py-1.5 text-[11px] text-zinc-500 dark:border-white/[0.06] dark:bg-white/[0.02] dark:text-zinc-400">
+                      <summary className="cursor-pointer select-none transition hover:text-zinc-800 dark:hover:text-zinc-200">
+                        GitHub 下载不畅？选择第三方镜像
+                      </summary>
+                      <div className="mt-1.5 flex flex-wrap gap-3">
                         {mirrors.map((mirror) => (
                           <a
                             key={mirror.host}
                             href={mirror.url}
-                            className="text-sky-700 underline underline-offset-4 dark:text-sky-300"
+                            className="font-mono text-[#0066d6] underline underline-offset-4 dark:text-sky-300"
                           >
                             {mirror.host}
                           </a>
                         ))}
                       </div>
-                      <p className="mt-2">通过镜像下载后，请使用下方的 SHA-256 校验文件。</p>
+                      <p className="mt-1 text-[10.5px] text-zinc-400 dark:text-zinc-500">
+                        通过镜像下载后，请使用下方 SHA-256 核验完整性。
+                      </p>
                     </details>
-                  )}
+                  ) : null}
 
-                  {asset.sha256 && (
-                    <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-900/8 bg-slate-50 px-3 py-2 dark:border-white/8 dark:bg-black/25">
-                      <div className="flex min-w-0 items-center gap-2">
-                        <span className="shrink-0 font-mono text-[10px] uppercase tracking-wider text-slate-400 dark:text-white/40">
-                          SHA-256
-                        </span>
-                        <code className="truncate font-mono text-[11px] text-slate-600 dark:text-white/65">
-                          {asset.sha256}
+                  {pkg.sha256 ? (
+                    <div className="flex items-center justify-between gap-1.5 rounded-lg border border-zinc-900/[0.07] bg-zinc-50 px-2.5 py-1.5 dark:border-white/[0.07] dark:bg-white/[0.025]">
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <span className="shrink-0 font-mono text-[9.5px] uppercase text-zinc-400">SHA256</span>
+                        <code
+                          className="truncate font-mono text-[10.5px] text-zinc-600 dark:text-zinc-400"
+                          title={pkg.sha256}
+                        >
+                          {pkg.sha256}
                         </code>
                       </div>
                       <button
                         type="button"
-                        onClick={() => copyText(asset.id, asset.sha256!)}
-                        className="inline-flex shrink-0 items-center gap-1 rounded border border-slate-900/12 bg-white px-2 py-1 text-[11px] text-slate-700 transition hover:bg-slate-100 hover:text-slate-950 dark:border-white/12 dark:bg-white/[0.05] dark:text-white/75 dark:hover:bg-white/[0.1] dark:hover:text-white"
+                        onClick={() => copyText(pkg.id, pkg.sha256!)}
+                        aria-label={`复制 ${pkg.fileName} 的 SHA-256`}
+                        className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] font-medium text-zinc-600 transition hover:bg-zinc-200/70 hover:text-zinc-950 dark:text-zinc-400 dark:hover:bg-white/10 dark:hover:text-white"
                       >
-                        {isCopied ? (
-                          <>
-                            <Check className="h-3 w-3 text-[#16a34a] dark:text-[#30d158]" />
-                            <span className="text-[#16a34a] dark:text-[#30d158]">已复制</span>
-                          </>
+                        {isShaCopied ? (
+                          <Check className="h-2.5 w-2.5 text-emerald-500" />
                         ) : (
-                          <>
-                            <Copy className="h-3 w-3" />
-                            <span>复制</span>
-                          </>
+                          <Copy className="h-2.5 w-2.5" />
                         )}
+                        <span>{isShaCopied ? "已复制" : "复制"}</span>
                       </button>
                     </div>
-                  )}
+                  ) : null}
+
+                  <div className="text-[11px] text-zinc-400 dark:text-zinc-500">{pkg.updateNote}</div>
                 </div>
-              </div>
+              </motion.div>
             );
           })}
-        </div>
-
-        <div className="mt-6 text-center text-xs text-slate-500 dark:text-white/50 sm:text-sm">
-          需要历史版本？前往{" "}
-          <a
-            href={RELEASES_URL}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="font-medium text-sky-600 underline decoration-sky-500/35 underline-offset-4 transition hover:text-sky-700 dark:text-sky-300 dark:decoration-sky-400/35 dark:hover:text-sky-200"
-          >
-            全部 GitHub Releases
-          </a>{" "}
-          查看完整发布记录。
-        </div>
-
-        {/* Source Build Block */}
-        <div
-          id="source-build"
-          className="mt-12 scroll-mt-24 overflow-hidden rounded-2xl border border-slate-900/12 bg-white shadow-xs dark:border-white/12 dark:bg-[#10131c] dark:shadow-none"
-        >
-          <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-900/10 bg-slate-50 px-5 py-4 dark:border-white/10 dark:bg-white/[0.025]">
-            <div className="flex items-center gap-2.5">
-              <Terminal className="h-4 w-4 text-sky-600 dark:text-sky-400" />
-              <div>
-                <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
-                  从源码构建运行
-                </h3>
-                <p className="text-xs text-slate-500 dark:text-white/50">
-                  {SOURCE_COMMANDS[sourceTab].note}
-                </p>
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              <div
-                role="tablist"
-                className="inline-flex rounded-lg border border-slate-900/10 bg-slate-200/70 p-1 dark:border-white/10 dark:bg-black/30"
-              >
-                {(Object.keys(SOURCE_COMMANDS) as SourceTab[]).map((key) => (
-                  <button
-                    key={key}
-                    type="button"
-                    role="tab"
-                    aria-selected={sourceTab === key}
-                    onClick={() => setSourceTab(key)}
-                    className={`rounded-md px-3 py-1 text-xs font-medium transition ${
-                      sourceTab === key
-                        ? "bg-white text-slate-900 shadow-2xs dark:bg-white/12 dark:text-white dark:shadow-none"
-                        : "text-slate-600 hover:text-slate-950 dark:text-white/55 dark:hover:text-white"
-                    }`}
-                  >
-                    {SOURCE_COMMANDS[key].label}
-                  </button>
-                ))}
-              </div>
-
-              <button
-                type="button"
-                onClick={() => copyText("source", SOURCE_COMMANDS[sourceTab].cmd)}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-900/12 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-100 hover:text-slate-950 dark:border-white/12 dark:bg-white/[0.04] dark:text-white/80 dark:hover:bg-white/[0.08] dark:hover:text-white"
-              >
-                {copiedKey === "source" ? (
-                  <>
-                    <Check className="h-3.5 w-3.5 text-[#16a34a] dark:text-[#30d158]" />
-                    <span className="text-[#16a34a] dark:text-[#30d158]">已复制</span>
-                  </>
-                ) : (
-                  <>
-                    <Copy className="h-3.5 w-3.5" />
-                    <span>复制命令</span>
-                  </>
-                )}
-              </button>
-            </div>
-          </div>
-
-          <div className="p-5">
-            <pre className="overflow-x-auto rounded-xl border border-slate-900/10 bg-[#0d111a] p-4 font-mono text-xs leading-relaxed text-sky-100 dark:border-white/10 dark:bg-[#080a0f]">
-              <code>{SOURCE_COMMANDS[sourceTab].cmd}</code>
-            </pre>
-          </div>
-        </div>
+        </Stagger>
       </div>
     </section>
   );

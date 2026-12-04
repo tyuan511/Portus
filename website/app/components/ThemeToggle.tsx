@@ -1,31 +1,57 @@
 "use client";
 
+import { useSyncExternalStore } from "react";
 import { Moon, Sun } from "lucide-react";
 
+type Theme = "light" | "dark";
+
+const STORAGE_KEY = "portus-theme";
+const THEME_EVENT = "portus-theme-change";
+
+function subscribe(callback: () => void) {
+  const media = window.matchMedia("(prefers-color-scheme: dark)");
+  window.addEventListener(THEME_EVENT, callback);
+  window.addEventListener("storage", callback);
+  media.addEventListener("change", callback);
+  return () => {
+    window.removeEventListener(THEME_EVENT, callback);
+    window.removeEventListener("storage", callback);
+    media.removeEventListener("change", callback);
+  };
+}
+
+function getSnapshot(): Theme {
+  return document.documentElement.classList.contains("dark") ? "dark" : "light";
+}
+
+function getServerSnapshot(): Theme {
+  return "light";
+}
+
 export function ThemeToggle() {
+  const theme = useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
+  const isDark = theme === "dark";
+
   function toggleTheme() {
-    const root = document.documentElement;
-    const isCurrentlyDark = root.classList.contains("dark");
-    const nextTheme = isCurrentlyDark ? "light" : "dark";
-    root.classList.toggle("dark", nextTheme === "dark");
-    root.dataset.theme = nextTheme;
+    const next: Theme = isDark ? "light" : "dark";
+    document.documentElement.classList.toggle("dark", next === "dark");
     try {
-      localStorage.setItem("portus-theme", nextTheme);
+      localStorage.setItem(STORAGE_KEY, next);
     } catch {
-      // Storage unavailable
+      // localStorage unavailable
     }
+    window.dispatchEvent(new Event(THEME_EVENT));
   }
 
   return (
     <button
       type="button"
       onClick={toggleTheme}
-      aria-label="切换深色或浅色模式"
-      title="切换深色 / 浅色模式"
-      className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-slate-900/12 bg-slate-900/[0.04] text-slate-700 transition hover:border-slate-900/20 hover:bg-slate-900/[0.08] hover:text-slate-950 dark:border-white/12 dark:bg-white/[0.04] dark:text-white/80 dark:hover:border-white/25 dark:hover:bg-white/[0.08] dark:hover:text-white"
+      aria-label={isDark ? "切换为浅色模式" : "切换为深色模式"}
+      title={isDark ? "切换为浅色模式" : "切换为深色模式"}
+      className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-zinc-900/10 bg-white text-zinc-600 transition hover:border-zinc-900/20 hover:text-zinc-950 dark:border-white/10 dark:bg-white/[0.04] dark:text-zinc-300 dark:hover:border-white/20 dark:hover:text-white"
     >
-      <Sun className="hidden h-4 w-4 dark:block" />
-      <Moon className="block h-4 w-4 dark:hidden" />
+      {isDark ? <Sun className="h-4 w-4 text-amber-400" /> : <Moon className="h-4 w-4" />}
     </button>
   );
 }
