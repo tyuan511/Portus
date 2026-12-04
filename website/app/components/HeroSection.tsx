@@ -3,8 +3,7 @@
 import { useState } from "react";
 import Image from "next/image";
 import { Download, Terminal, Layers } from "lucide-react";
-import { LatestReleaseData } from "../data/portus";
-import { useDownloadRoute } from "./DownloadRouteContext";
+import type { LatestReleaseData } from "../data/portus";
 import { useDetectedPlatform } from "./useDetectedPlatform";
 
 type ShowcaseView = "terminal" | "hosts";
@@ -12,11 +11,7 @@ type ShowcaseView = "terminal" | "hosts";
 export function HeroSection({ release }: { release: LatestReleaseData }) {
   const [activeView, setActiveView] = useState<ShowcaseView>("terminal");
   const detectedPlatform = useDetectedPlatform();
-  const { resolveUrl } = useDownloadRoute();
-
-  const primaryAsset =
-    release.assets.find((item) => item.id === detectedPlatform) ?? release.assets[0];
-  const primaryHref = resolveUrl(primaryAsset.url);
+  const primaryAsset = release.assets.find((item) => item.id === detectedPlatform);
 
   return (
     <section id="top" className="relative overflow-hidden pt-16 pb-16 sm:pt-24 sm:pb-24">
@@ -32,7 +27,9 @@ export function HeroSection({ release }: { release: LatestReleaseData }) {
         <div className="mx-auto max-w-3xl text-center">
           <div className="inline-flex items-center gap-2 rounded-full border border-slate-900/12 bg-white/80 px-3.5 py-1.5 text-xs font-medium text-slate-700 shadow-xs backdrop-blur dark:border-white/12 dark:bg-white/[0.04] dark:text-white/80 dark:shadow-none">
             <span className="h-2 w-2 rounded-full bg-[#16a34a] shadow-[0_0_10px_#16a34a] dark:bg-[#30d158] dark:shadow-[0_0_10px_#30d158]" />
-            <span>{release.tag} 正式发布 · Rust + GPUI 原生构建 · macOS / Windows / Linux</span>
+            <span>
+              {release.tag} {release.source === "fallback" ? "备用发行版本" : "正式发布"} · Rust + GPUI 原生构建 · macOS / Windows / Linux
+            </span>
           </div>
 
           <h1 className="mt-6 text-4xl font-bold tracking-tight text-slate-900 dark:text-white sm:text-5xl lg:text-6xl lg:leading-[1.12]">
@@ -48,22 +45,26 @@ export function HeroSection({ release }: { release: LatestReleaseData }) {
 
           <div className="mt-9 flex flex-col items-center justify-center gap-3 sm:flex-row">
             <a
-              href={primaryHref}
+              href={primaryAsset?.url ?? "#download"}
               className="inline-flex w-full items-center justify-center gap-2.5 rounded-xl bg-[#007aff] px-6 py-3.5 text-sm font-semibold text-white shadow-[0_12px_30px_rgba(0,122,255,0.28)] transition hover:-translate-y-0.5 hover:bg-[#0066d6] dark:bg-[#0a84ff] dark:shadow-[0_12px_32px_rgba(10,132,255,0.36)] dark:hover:bg-[#2994ff] sm:w-auto"
             >
               <Download className="h-4 w-4" />
-              <span>{primaryAsset.buttonLabel}</span>
-              <span className="rounded-md bg-white/20 px-2 py-0.5 font-mono text-[11px] font-medium text-white">
-                {release.tag} · {primaryAsset.sizeLabel}
-              </span>
+              <span>{primaryAsset?.buttonLabel ?? "选择平台下载"}</span>
+              {primaryAsset && (
+                <span className="rounded-md bg-white/20 px-2 py-0.5 font-mono text-[11px] font-medium text-white">
+                  {release.tag}{primaryAsset.sizeLabel && ` · ${primaryAsset.sizeLabel}`}
+                </span>
+              )}
             </a>
 
-            <a
-              href="#download"
-              className="inline-flex w-full items-center justify-center rounded-xl border border-slate-900/12 bg-white px-5 py-3.5 text-sm font-medium text-slate-800 shadow-xs transition hover:border-slate-900/25 hover:bg-slate-50 dark:border-white/15 dark:bg-white/[0.05] dark:text-white/90 dark:shadow-none dark:hover:border-white/25 dark:hover:bg-white/[0.09] sm:w-auto"
-            >
-              查看全部平台下载
-            </a>
+            {primaryAsset && (
+              <a
+                href="#download"
+                className="inline-flex w-full items-center justify-center rounded-xl border border-slate-900/12 bg-white px-5 py-3.5 text-sm font-medium text-slate-800 shadow-xs transition hover:border-slate-900/25 hover:bg-slate-50 dark:border-white/15 dark:bg-white/[0.05] dark:text-white/90 dark:shadow-none dark:hover:border-white/25 dark:hover:bg-white/[0.09] sm:w-auto"
+              >
+                查看全部平台下载
+              </a>
+            )}
 
             <a
               href="#source-build"

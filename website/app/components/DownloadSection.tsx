@@ -2,19 +2,14 @@
 
 import { useState } from "react";
 import { Check, Copy, Download, Terminal } from "lucide-react";
-import {
-  LatestReleaseData,
-  RELEASES_URL,
-  SOURCE_COMMANDS,
-} from "../data/portus";
-import { useDownloadRoute } from "./DownloadRouteContext";
+import { type LatestReleaseData, RELEASES_URL, SOURCE_COMMANDS } from "../data/portus";
+import { getDownloadMirrors } from "../data/releaseAssets";
 import { useDetectedPlatform } from "./useDetectedPlatform";
 
 type SourceTab = "macos" | "linux" | "windows";
 
 export function DownloadSection({ release }: { release: LatestReleaseData }) {
   const detectedPlatform = useDetectedPlatform();
-  const { resolveUrl } = useDownloadRoute();
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [sourceTab, setSourceTab] = useState<SourceTab>("macos");
 
@@ -44,23 +39,42 @@ export function DownloadSection({ release }: { release: LatestReleaseData }) {
             下载 Portus {release.tag}
           </h2>
           <p className="mt-3 text-sm leading-relaxed text-slate-600 dark:text-white/60 sm:text-base">
-            全平台安装包自动同步自{" "}
+            {release.source === "fallback" ? "当前显示备用发行版本，最新版本请查看" : "此处只列出当前版本已发布的安装包，详情见"}{" "}
             <a
-              href={release.releaseUrl}
+              href={release.source === "fallback" ? RELEASES_URL : release.releaseUrl}
               target="_blank"
               rel="noopener noreferrer"
               className="text-sky-600 underline decoration-sky-500/35 underline-offset-4 hover:text-sky-700 dark:text-sky-300 dark:decoration-sky-400/35 dark:hover:text-sky-200"
             >
-              GitHub Releases ({release.tag})
+              GitHub Releases{release.source === "github" && ` (${release.tag})`}
             </a>
-            ，支持点击下方直接下载或核验 SHA-256 摘要。
+            。
           </p>
         </div>
+
+        {release.unverifiedTag && (
+          <p role="status" className="mt-5 text-center text-sm text-slate-600 dark:text-white/65">
+            镜像报告可能有新版 {release.unverifiedTag}，暂无法向 GitHub 核验。{" "}
+            <a
+              href={`${RELEASES_URL}/tag/${encodeURIComponent(release.unverifiedTag)}`}
+              className="text-sky-700 underline underline-offset-4 dark:text-sky-300"
+            >
+              去 GitHub 确认
+            </a>
+          </p>
+        )}
+
+        {release.assets.length === 0 && (
+          <p className="mt-8 text-center text-sm text-slate-600 dark:text-white/60">
+            此版本暂无可用安装包，可查看发布详情或从源码构建。
+          </p>
+        )}
 
         <div className="mt-12 grid grid-cols-1 gap-5 md:grid-cols-2">
           {release.assets.map((asset) => {
             const isRecommended = detectedPlatform === asset.id;
             const isCopied = copiedKey === asset.id;
+            const mirrors = getDownloadMirrors(asset, release.tag);
 
             return (
               <div
@@ -106,7 +120,7 @@ export function DownloadSection({ release }: { release: LatestReleaseData }) {
 
                 <div className="mt-6 space-y-3">
                   <a
-                    href={resolveUrl(asset.url)}
+                    href={asset.url}
                     className={`inline-flex w-full items-center justify-center gap-2 rounded-xl px-4 py-3 text-sm font-semibold transition ${
                       isRecommended
                         ? "bg-[#007aff] text-white hover:bg-[#0066d6] dark:bg-[#0a84ff] dark:hover:bg-[#2994ff]"
@@ -116,6 +130,24 @@ export function DownloadSection({ release }: { release: LatestReleaseData }) {
                     <Download className="h-4 w-4" />
                     <span>{asset.buttonLabel}</span>
                   </a>
+
+                  {mirrors.length > 0 && (
+                    <details className="text-xs text-slate-600 dark:text-white/65">
+                      <summary className="cursor-pointer">GitHub 下载不畅？选择第三方镜像</summary>
+                      <div className="mt-2 flex flex-wrap gap-3">
+                        {mirrors.map((mirror) => (
+                          <a
+                            key={mirror.host}
+                            href={mirror.url}
+                            className="text-sky-700 underline underline-offset-4 dark:text-sky-300"
+                          >
+                            {mirror.host}
+                          </a>
+                        ))}
+                      </div>
+                      <p className="mt-2">通过镜像下载后，请使用下方的 SHA-256 校验文件。</p>
+                    </details>
+                  )}
 
                   {asset.sha256 && (
                     <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-900/8 bg-slate-50 px-3 py-2 dark:border-white/8 dark:bg-black/25">

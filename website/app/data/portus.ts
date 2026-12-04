@@ -23,20 +23,21 @@ export interface LatestReleaseData {
   publishedAt: string | null;
   assets: ReleaseAsset[];
   source: "github" | "fallback";
+  unverifiedTag?: string;
 }
 
 export const GITHUB_REPO = "tyuan511/Portus";
 export const REPO_URL = `https://github.com/${GITHUB_REPO}`;
 export const RELEASES_URL = `${REPO_URL}/releases`;
 
-export const FALLBACK_VERSION = "0.2.2";
+export const FALLBACK_VERSION = "0.3.0";
 export const FALLBACK_TAG = `v${FALLBACK_VERSION}`;
 
 export const FALLBACK_RELEASE: LatestReleaseData = {
   version: FALLBACK_VERSION,
   tag: FALLBACK_TAG,
   releaseUrl: `${REPO_URL}/releases/tag/${FALLBACK_TAG}`,
-  publishedAt: "2026-12-03T11:07:58Z",
+  publishedAt: "2026-12-03T12:12:24Z",
   source: "fallback",
   assets: [
     {
@@ -48,40 +49,40 @@ export const FALLBACK_RELEASE: LatestReleaseData = {
       description: "适用 M1 / M2 / M3 / M4 系列 Mac，Metal 硬件加速",
       buttonLabel: "下载 macOS (Apple Silicon)",
       url: `${REPO_URL}/releases/download/${FALLBACK_TAG}/Portus-${FALLBACK_TAG}-macos-arm64.dmg`,
-      sha256: "00017c593b1ac4e8247160bdc5ac08db073aee41969854249daf26d8240d46b8",
+      sha256: "10d40d78b3126321b24fdfcb10308e4503ff4f4c4269fa755f7d4ac4c777d9ed",
     },
     {
       id: "macos-x86_64",
       osLabel: "macOS · Intel",
       archLabel: "x86_64",
       fileName: `Portus-${FALLBACK_TAG}-macos-x86_64.dmg`,
-      sizeLabel: "5.23 MiB",
+      sizeLabel: "5.24 MiB",
       description: "适用 Intel 处理器 Mac，原生 DMG 镜像包",
       buttonLabel: "下载 macOS (Intel)",
       url: `${REPO_URL}/releases/download/${FALLBACK_TAG}/Portus-${FALLBACK_TAG}-macos-x86_64.dmg`,
-      sha256: "d3d7a1c0b67e9347f64492249ec57dc1b0e38e57beb2c49120260db228b0cf37",
+      sha256: "60c7c561859973e88f338df3f09be5f7ff3d7dcf17d90159ba8388ceb6219727",
     },
     {
       id: "windows-x86_64",
       osLabel: "Windows x64",
       archLabel: "x86_64",
       fileName: `Portus-${FALLBACK_TAG}-windows-x86_64.zip`,
-      sizeLabel: "5.82 MiB",
+      sizeLabel: "5.84 MiB",
       description: "解压后运行 Portus.exe，本地终端默认使用 ConPTY",
       buttonLabel: "下载 Windows x64",
       url: `${REPO_URL}/releases/download/${FALLBACK_TAG}/Portus-${FALLBACK_TAG}-windows-x86_64.zip`,
-      sha256: "840e270ce07bb15ad6978b90120df42b60b6047b1e8a6ea7845ca14d9ab3434e",
+      sha256: "3349c9116e22b4d3387f8944da4544e27e2ae9907e361a4b99300ea2168daebb",
     },
     {
       id: "linux-x86_64",
       osLabel: "Linux x64",
       archLabel: "x86_64",
       fileName: `Portus-${FALLBACK_TAG}-linux-x86_64.tar.gz`,
-      sizeLabel: "10.43 MiB",
+      sizeLabel: "10.45 MiB",
       description: "含 .desktop 文件与图标，支持 Wayland / X11 + Vulkan / OpenGL",
       buttonLabel: "下载 Linux x64",
       url: `${REPO_URL}/releases/download/${FALLBACK_TAG}/Portus-${FALLBACK_TAG}-linux-x86_64.tar.gz`,
-      sha256: "50c9c655a582d6ee4f524972c4cc10c9d6a2fb388a21cacc1675b338a96e8458",
+      sha256: "e0ad84f273761dbb13bdcf9d9bbac6a2387793fdae0e607c5f546d46912fa2bf",
     },
   ],
 };
