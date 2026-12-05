@@ -4,7 +4,21 @@ on:
   push:
     branches:
       - main
+    paths-ignore:
+      - '**/*.md'
+      - 'LICENSE'
+      - 'assets/**'
+      - 'benchmarks/**'
+      - 'prototype/**'
+      - 'website/**'
   pull_request:
+    paths-ignore:
+      - '**/*.md'
+      - 'LICENSE'
+      - 'assets/**'
+      - 'benchmarks/**'
+      - 'prototype/**'
+      - 'website/**'
   workflow_dispatch:
 
 permissions:
@@ -20,54 +34,85 @@ defaults:
 
 env:
   RUSTUP_TOOLCHAIN: stable
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_TERM_COLOR: always
 
 jobs:
   macos:
     name: macOS ${{ matrix.target == 'aarch64-apple-darwin' && 'arm64' || 'x86_64' }}
     if: ${{ !github.event.deleted }}
     runs-on: macos-26
-    timeout-minutes: 45
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         target:
           - aarch64-apple-darwin
           - x86_64-apple-darwin
+    env:
+      RUST_TARGET: ${{ matrix.target }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Install Rust
-        run: |
-          rustup toolchain install stable --profile minimal --target "$RUST_TARGET" --no-self-update
-          rustup default stable
-        env:
-          RUST_TARGET: ${{ matrix.target }}
+      - name: Ensure Rust
+        id: rust
+        run: scripts/ci-ensure-rust.sh "$RUST_TARGET"
+
+      - name: Restore Rust cache
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+            target
+          key: ci-v1-${{ matrix.target }}-${{ steps.rust.outputs.stable_key }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**', 'scripts/ci-ensure-rust.sh', 'scripts/sync-vendor-mtime.py', '.github/workflows/ci.yml') }}
+          restore-keys: |
+            ci-v1-${{ matrix.target }}-${{ steps.rust.outputs.stable_key }}-
+            ci-v1-${{ matrix.target }}-
 
       - name: Prepare Metal toolchain
+        if: steps.cache.outputs.cache-hit != 'true'
         run: |
           if ! xcrun metal --version >/dev/null 2>&1; then
             xcodebuild -downloadComponent metalToolchain
           fi
           xcrun metal --version
 
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
-        with:
-          cache-on-failure: true
+      - name: Sync vendor timestamps
+        run: python3 scripts/sync-vendor-mtime.py
 
       - name: Test
         run: cargo test --locked --target "$RUST_TARGET" --bin Portus
-        env:
-          RUST_TARGET: ${{ matrix.target }}
+
+      - name: Prune portus artifacts before caching
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: cargo clean --locked --target "$RUST_TARGET" -p portus
+
+      - name: Save Rust cache
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+            target
+          key: ci-v1-${{ matrix.target }}-${{ steps.rust.outputs.stable_key }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**', 'scripts/ci-ensure-rust.sh', 'scripts/sync-vendor-mtime.py', '.github/workflows/ci.yml') }}
 
   windows:
     name: Windows x86_64
     if: ${{ !github.event.deleted }}
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 40
     env:
       RUST_TARGET: x86_64-pc-windows-msvc
 
@@ -76,26 +121,61 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Rust
-        run: |
-          rustup toolchain install stable --profile minimal --target "$RUST_TARGET" --no-self-update
-          rustup default stable
+      - name: Ensure Rust
+        id: rust
+        run: scripts/ci-ensure-rust.sh "$RUST_TARGET"
 
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+      - name: Restore Rust cache
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          cache-on-failure: true
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+            target
+          key: ci-v1-${{ env.RUST_TARGET }}-${{ steps.rust.outputs.stable_key }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**', 'scripts/ci-ensure-rust.sh', 'scripts/sync-vendor-mtime.py', '.github/workflows/ci.yml') }}
+          restore-keys: |
+            ci-v1-${{ env.RUST_TARGET }}-${{ steps.rust.outputs.stable_key }}-
+            ci-v1-${{ env.RUST_TARGET }}-
+
+      - name: Sync vendor timestamps
+        run: |
+          if command -v python3 >/dev/null 2>&1 && python3 -c "import sys" 2>/dev/null; then
+            python3 scripts/sync-vendor-mtime.py
+          else
+            python scripts/sync-vendor-mtime.py
+          fi
 
       - name: Test
         run: cargo test --locked --target "$RUST_TARGET" --bin Portus
+
+      - name: Prune portus artifacts before caching
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: cargo clean --locked --target "$RUST_TARGET" -p portus
+
+      - name: Save Rust cache
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+            target
+          key: ci-v1-${{ env.RUST_TARGET }}-${{ steps.rust.outputs.stable_key }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**', 'scripts/ci-ensure-rust.sh', 'scripts/sync-vendor-mtime.py', '.github/workflows/ci.yml') }}
 
   linux:
     name: Linux x86_64
     if: ${{ !github.event.deleted }}
     runs-on: ubuntu-22.04
-    timeout-minutes: 45
+    timeout-minutes: 30
     env:
       RUST_TARGET: x86_64-unknown-linux-gnu
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+      RUSTFLAGS: -C link-arg=-fuse-ld=lld
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -105,9 +185,9 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
-            cmake \
+          sudo apt-get install -y --no-install-recommends \
             clang \
+            lld \
             libclang-dev \
             libfontconfig1-dev \
             libudev-dev \
@@ -115,15 +195,43 @@ jobs:
             libxkbcommon-dev \
             libxkbcommon-x11-dev
 
-      - name: Install Rust
-        run: |
-          rustup toolchain install stable --profile minimal --target "$RUST_TARGET" --no-self-update
-          rustup default stable
+      - name: Ensure Rust
+        id: rust
+        run: scripts/ci-ensure-rust.sh "$RUST_TARGET"
 
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+      - name: Restore Rust cache
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          cache-on-failure: true
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+            target
+          key: ci-v1-${{ env.RUST_TARGET }}-${{ steps.rust.outputs.stable_key }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**', 'scripts/ci-ensure-rust.sh', 'scripts/sync-vendor-mtime.py', '.github/workflows/ci.yml') }}
+          restore-keys: |
+            ci-v1-${{ env.RUST_TARGET }}-${{ steps.rust.outputs.stable_key }}-
+            ci-v1-${{ env.RUST_TARGET }}-
+
+      - name: Sync vendor timestamps
+        run: python3 scripts/sync-vendor-mtime.py
 
       - name: Test
         run: cargo test --locked --target "$RUST_TARGET" --bin Portus
+
+      - name: Prune portus artifacts before caching
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: cargo clean --locked --target "$RUST_TARGET" -p portus
+
+      - name: Save Rust cache
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+            target
+          key: ci-v1-${{ env.RUST_TARGET }}-${{ steps.rust.outputs.stable_key }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**', 'scripts/ci-ensure-rust.sh', 'scripts/sync-vendor-mtime.py', '.github/workflows/ci.yml') }}

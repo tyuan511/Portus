@@ -18,6 +18,8 @@ defaults:
 
 env:
   RUSTUP_TOOLCHAIN: stable
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
 
 jobs:
   macos-arm64:
@@ -33,12 +35,11 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Rust
+      - name: Ensure Rust
+        id: rust
         run: |
           test "$(uname -m)" = arm64
-          rustup toolchain install stable --profile minimal --target "$RUST_TARGET" --no-self-update
-          rustup toolchain install nightly --profile minimal --component rust-src --target "$RUST_TARGET" --no-self-update
-          rustup default stable
+          scripts/ci-ensure-rust.sh "$RUST_TARGET" --nightly
 
       - name: Verify tag matches Cargo version
         id: version
@@ -51,6 +52,20 @@ jobs:
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
+      - name: Restore CI test cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+            target
+          key: ci-v1-${{ env.RUST_TARGET }}-${{ steps.rust.outputs.stable_key }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**', 'scripts/ci-ensure-rust.sh', 'scripts/sync-vendor-mtime.py', '.github/workflows/ci.yml') }}
+          restore-keys: |
+            ci-v1-${{ env.RUST_TARGET }}-${{ steps.rust.outputs.stable_key }}-
+            ci-v1-${{ env.RUST_TARGET }}-
+
       - name: Prepare Metal toolchain
         run: |
           if ! xcrun metal --version >/dev/null 2>&1; then
@@ -58,15 +73,35 @@ jobs:
           fi
           xcrun metal --version
 
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
-        with:
-          cache-on-failure: true
+      - name: Sync vendor timestamps
+        run: python3 scripts/sync-vendor-mtime.py
 
-      - name: Test and build
-        run: |
-          cargo test --locked --target "$RUST_TARGET" --bin Portus
-          scripts/build-release.sh "$RUST_TARGET"
+      - name: Run tests
+        env:
+          CARGO_PROFILE_TEST_DEBUG: 0
+          CARGO_PROFILE_DEV_DEBUG: 0
+        run: cargo test --locked --target "$RUST_TARGET" --bin Portus
+
+      - name: Clear debug target before release cache
+        run: rm -rf "target/$RUST_TARGET/debug" target/debug
+
+      - name: Restore release cache
+        id: release-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+            target
+          key: release-v1-${{ env.RUST_TARGET }}-${{ steps.rust.outputs.nightly_key }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**', 'scripts/build-release.sh', '.github/workflows/release.yml') }}
+          restore-keys: |
+            release-v1-${{ env.RUST_TARGET }}-${{ steps.rust.outputs.nightly_key }}-
+            release-v1-${{ env.RUST_TARGET }}-
+
+      - name: Build release binary
+        run: scripts/build-release.sh "$RUST_TARGET"
 
       - name: Import Apple Developer certificate
         env:
@@ -124,6 +159,22 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+      - name: Prune portus artifacts before caching
+        if: steps.release-cache.outputs.cache-hit != 'true'
+        run: cargo +nightly clean --locked --release --target "$RUST_TARGET" -p portus
+
+      - name: Save release cache
+        if: steps.release-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+            target
+          key: release-v1-${{ env.RUST_TARGET }}-${{ steps.rust.outputs.nightly_key }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**', 'scripts/build-release.sh', '.github/workflows/release.yml') }}
+
   macos-x86_64:
     name: macOS x86_64
     if: ${{ !github.event.deleted }}
@@ -137,11 +188,9 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Rust
-        run: |
-          rustup toolchain install stable --profile minimal --target "$RUST_TARGET" --no-self-update
-          rustup toolchain install nightly --profile minimal --component rust-src --target "$RUST_TARGET" --no-self-update
-          rustup default stable
+      - name: Ensure Rust
+        id: rust
+        run: scripts/ci-ensure-rust.sh "$RUST_TARGET" --nightly
 
       - name: Verify tag matches Cargo version
         id: version
@@ -154,6 +203,20 @@ jobs:
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
+      - name: Restore CI test cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+            target
+          key: ci-v1-${{ env.RUST_TARGET }}-${{ steps.rust.outputs.stable_key }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**', 'scripts/ci-ensure-rust.sh', 'scripts/sync-vendor-mtime.py', '.github/workflows/ci.yml') }}
+          restore-keys: |
+            ci-v1-${{ env.RUST_TARGET }}-${{ steps.rust.outputs.stable_key }}-
+            ci-v1-${{ env.RUST_TARGET }}-
+
       - name: Prepare Metal toolchain
         run: |
           if ! xcrun metal --version >/dev/null 2>&1; then
@@ -161,15 +224,35 @@ jobs:
           fi
           xcrun metal --version
 
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
-        with:
-          cache-on-failure: true
+      - name: Sync vendor timestamps
+        run: python3 scripts/sync-vendor-mtime.py
 
-      - name: Test and build
-        run: |
-          cargo test --locked --target "$RUST_TARGET" --bin Portus
-          scripts/build-release.sh "$RUST_TARGET"
+      - name: Run tests
+        env:
+          CARGO_PROFILE_TEST_DEBUG: 0
+          CARGO_PROFILE_DEV_DEBUG: 0
+        run: cargo test --locked --target "$RUST_TARGET" --bin Portus
+
+      - name: Clear debug target before release cache
+        run: rm -rf "target/$RUST_TARGET/debug" target/debug
+
+      - name: Restore release cache
+        id: release-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+            target
+          key: release-v1-${{ env.RUST_TARGET }}-${{ steps.rust.outputs.nightly_key }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**', 'scripts/build-release.sh', '.github/workflows/release.yml') }}
+          restore-keys: |
+            release-v1-${{ env.RUST_TARGET }}-${{ steps.rust.outputs.nightly_key }}-
+            release-v1-${{ env.RUST_TARGET }}-
+
+      - name: Build release binary
+        run: scripts/build-release.sh "$RUST_TARGET"
 
       - name: Import Apple Developer certificate
         env:
@@ -227,6 +310,22 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+      - name: Prune portus artifacts before caching
+        if: steps.release-cache.outputs.cache-hit != 'true'
+        run: cargo +nightly clean --locked --release --target "$RUST_TARGET" -p portus
+
+      - name: Save release cache
+        if: steps.release-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+            target
+          key: release-v1-${{ env.RUST_TARGET }}-${{ steps.rust.outputs.nightly_key }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**', 'scripts/build-release.sh', '.github/workflows/release.yml') }}
+
   windows-x86_64:
     name: Windows x86_64
     if: ${{ !github.event.deleted }}
@@ -240,11 +339,9 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Rust
-        run: |
-          rustup toolchain install stable --profile minimal --target "$RUST_TARGET" --no-self-update
-          rustup toolchain install nightly --profile minimal --component rust-src --target "$RUST_TARGET" --no-self-update
-          rustup default stable
+      - name: Ensure Rust
+        id: rust
+        run: scripts/ci-ensure-rust.sh "$RUST_TARGET" --nightly
 
       - name: Verify tag matches Cargo version
         id: version
@@ -257,15 +354,54 @@ jobs:
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+      - name: Restore CI test cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          cache-on-failure: true
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+            target
+          key: ci-v1-${{ env.RUST_TARGET }}-${{ steps.rust.outputs.stable_key }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**', 'scripts/ci-ensure-rust.sh', 'scripts/sync-vendor-mtime.py', '.github/workflows/ci.yml') }}
+          restore-keys: |
+            ci-v1-${{ env.RUST_TARGET }}-${{ steps.rust.outputs.stable_key }}-
+            ci-v1-${{ env.RUST_TARGET }}-
 
-      - name: Test and build
+      - name: Sync vendor timestamps
         run: |
-          cargo test --locked --target "$RUST_TARGET" --bin Portus
-          scripts/build-release.sh "$RUST_TARGET"
+          if command -v python3 >/dev/null 2>&1 && python3 -c "import sys" 2>/dev/null; then
+            python3 scripts/sync-vendor-mtime.py
+          else
+            python scripts/sync-vendor-mtime.py
+          fi
+
+      - name: Run tests
+        env:
+          CARGO_PROFILE_TEST_DEBUG: 0
+          CARGO_PROFILE_DEV_DEBUG: 0
+        run: cargo test --locked --target "$RUST_TARGET" --bin Portus
+
+      - name: Clear debug target before release cache
+        run: rm -rf "target/$RUST_TARGET/debug" target/debug
+
+      - name: Restore release cache
+        id: release-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+            target
+          key: release-v1-${{ env.RUST_TARGET }}-${{ steps.rust.outputs.nightly_key }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**', 'scripts/build-release.sh', '.github/workflows/release.yml') }}
+          restore-keys: |
+            release-v1-${{ env.RUST_TARGET }}-${{ steps.rust.outputs.nightly_key }}-
+            release-v1-${{ env.RUST_TARGET }}-
+
+      - name: Build release binary
+        run: scripts/build-release.sh "$RUST_TARGET"
 
       - name: Package zip
         env:
@@ -280,6 +416,22 @@ jobs:
           path: 'target/dist/*.zip'
           if-no-files-found: error
           retention-days: 1
+
+      - name: Prune portus artifacts before caching
+        if: steps.release-cache.outputs.cache-hit != 'true'
+        run: cargo +nightly clean --locked --release --target "$RUST_TARGET" -p portus
+
+      - name: Save release cache
+        if: steps.release-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+            target
+          key: release-v1-${{ env.RUST_TARGET }}-${{ steps.rust.outputs.nightly_key }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**', 'scripts/build-release.sh', '.github/workflows/release.yml') }}
 
   linux-x86_64:
     name: Linux x86_64
@@ -297,9 +449,9 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
-            cmake \
+          sudo apt-get install -y --no-install-recommends \
             clang \
+            lld \
             libclang-dev \
             libfontconfig1-dev \
             libudev-dev \
@@ -307,11 +459,9 @@ jobs:
             libxkbcommon-dev \
             libxkbcommon-x11-dev
 
-      - name: Install Rust
-        run: |
-          rustup toolchain install stable --profile minimal --target "$RUST_TARGET" --no-self-update
-          rustup toolchain install nightly --profile minimal --component rust-src --target "$RUST_TARGET" --no-self-update
-          rustup default stable
+      - name: Ensure Rust
+        id: rust
+        run: scripts/ci-ensure-rust.sh "$RUST_TARGET" --nightly
 
       - name: Verify tag matches Cargo version
         id: version
@@ -324,15 +474,51 @@ jobs:
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+      - name: Restore CI test cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          cache-on-failure: true
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+            target
+          key: ci-v1-${{ env.RUST_TARGET }}-${{ steps.rust.outputs.stable_key }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**', 'scripts/ci-ensure-rust.sh', 'scripts/sync-vendor-mtime.py', '.github/workflows/ci.yml') }}
+          restore-keys: |
+            ci-v1-${{ env.RUST_TARGET }}-${{ steps.rust.outputs.stable_key }}-
+            ci-v1-${{ env.RUST_TARGET }}-
 
-      - name: Test and build
-        run: |
-          cargo test --locked --target "$RUST_TARGET" --bin Portus
-          scripts/build-release.sh "$RUST_TARGET"
+      - name: Sync vendor timestamps
+        run: python3 scripts/sync-vendor-mtime.py
+
+      - name: Run tests
+        env:
+          CARGO_PROFILE_TEST_DEBUG: 0
+          CARGO_PROFILE_DEV_DEBUG: 0
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+          RUSTFLAGS: -C link-arg=-fuse-ld=lld
+        run: cargo test --locked --target "$RUST_TARGET" --bin Portus
+
+      - name: Clear debug target before release cache
+        run: rm -rf "target/$RUST_TARGET/debug" target/debug
+
+      - name: Restore release cache
+        id: release-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+            target
+          key: release-v1-${{ env.RUST_TARGET }}-${{ steps.rust.outputs.nightly_key }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**', 'scripts/build-release.sh', '.github/workflows/release.yml') }}
+          restore-keys: |
+            release-v1-${{ env.RUST_TARGET }}-${{ steps.rust.outputs.nightly_key }}-
+            release-v1-${{ env.RUST_TARGET }}-
+
+      - name: Build release binary
+        run: scripts/build-release.sh "$RUST_TARGET"
 
       - name: Package tarball
         run: scripts/package-linux.sh "target/$RUST_TARGET/release/Portus" "${{ steps.version.outputs.version }}" target/dist
@@ -344,6 +530,22 @@ jobs:
           path: 'target/dist/*.tar.gz'
           if-no-files-found: error
           retention-days: 1
+
+      - name: Prune portus artifacts before caching
+        if: steps.release-cache.outputs.cache-hit != 'true'
+        run: cargo +nightly clean --locked --release --target "$RUST_TARGET" -p portus
+
+      - name: Save release cache
+        if: steps.release-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+            target
+          key: release-v1-${{ env.RUST_TARGET }}-${{ steps.rust.outputs.nightly_key }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**', 'scripts/build-release.sh', '.github/workflows/release.yml') }}
 
   publish:
     name: Publish GitHub Release
