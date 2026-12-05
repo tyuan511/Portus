@@ -3,6 +3,8 @@
 import { useCallback, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import { Copy, Check, ZoomIn, ZoomOut, Route } from "lucide-react";
+import { SITE_COPY } from "../../data/i18n";
+import { useLocale } from "../LocaleContext";
 import { EASE } from "../motion/primitives";
 
 interface Row {
@@ -126,6 +128,8 @@ Host prod-api-01
   LocalForward 5432 10.0.14.32:5432`;
 
 export function JumpHostDemo() {
+  const locale = useLocale();
+  const copy = SITE_COPY[locale].jumpHost;
   const [nodes, setNodes] = useState<Node[]>(INITIAL_NODES);
   const [hover, setHover] = useState<string | null>(null);
   const [dragging, setDragging] = useState<string | null>(null);
@@ -192,7 +196,7 @@ export function JumpHostDemo() {
         <button
           type="button"
           onClick={() => setZoom((z) => clamp(z - 0.15, 0.7, 1.45))}
-          aria-label="缩小"
+          aria-label={copy.zoomOutAria}
           className="flex h-7 w-7 items-center justify-center rounded-md border border-zinc-900/10 bg-white text-zinc-600 transition hover:bg-zinc-50 dark:border-white/10 dark:bg-white/[0.04] dark:text-zinc-300 dark:hover:bg-white/10"
         >
           <ZoomOut className="h-3.5 w-3.5" />
@@ -203,7 +207,7 @@ export function JumpHostDemo() {
         <button
           type="button"
           onClick={() => setZoom((z) => clamp(z + 0.15, 0.7, 1.45))}
-          aria-label="放大"
+          aria-label={copy.zoomInAria}
           className="flex h-7 w-7 items-center justify-center rounded-md border border-zinc-900/10 bg-white text-zinc-600 transition hover:bg-zinc-50 dark:border-white/10 dark:bg-white/[0.04] dark:text-zinc-300 dark:hover:bg-white/10"
         >
           <ZoomIn className="h-3.5 w-3.5" />
@@ -219,7 +223,7 @@ export function JumpHostDemo() {
           }`}
         >
           <Route className="h-3 w-3" />
-          转发隧道
+          {copy.tunnels}
         </button>
         <button
           type="button"
@@ -227,7 +231,7 @@ export function JumpHostDemo() {
           className="ml-auto inline-flex items-center gap-1 rounded-md border border-zinc-900/10 bg-white px-2 py-1 text-[11px] font-medium text-zinc-600 transition hover:bg-zinc-50 dark:border-white/10 dark:bg-white/[0.04] dark:text-zinc-300 dark:hover:bg-white/10"
         >
           {copied ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
-          {copied ? "已复制" : "SSH Config"}
+          {copied ? copy.copied : copy.sshConfig}
         </button>
       </div>
 
@@ -239,7 +243,7 @@ export function JumpHostDemo() {
           className="relative h-full w-full touch-none select-none"
           style={{ cursor: dragging ? "grabbing" : "default" }}
           role="img"
-          aria-label="可拖拽的多级跳板机与端口转发拓扑演示"
+          aria-label={copy.svgAria}
         >
           <defs>
             <marker
@@ -393,12 +397,12 @@ export function JumpHostDemo() {
               exit={{ opacity: 0 }}
               className="pointer-events-none absolute left-2 top-2 rounded-md bg-[#007aff] px-1.5 py-0.5 font-mono text-[10px] text-white shadow"
             >
-              移动节点 {dragging} · 自动保持 ProxyJump 链路
+              {copy.draggingPrefix} {dragging} {copy.draggingSuffix}
             </motion.span>
           ) : null}
         </AnimatePresence>
         <span className="pointer-events-none absolute bottom-2 right-2 rounded-md bg-white/85 px-2 py-0.5 text-[10px] text-zinc-500 backdrop-blur dark:bg-[#0e131d]/85 dark:text-zinc-400">
-          拖拽节点 · 悬停高亮跳板链路
+          {copy.hint}
         </span>
       </div>
     </div>

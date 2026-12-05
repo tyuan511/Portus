@@ -3,6 +3,8 @@
 import { useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { Check, Play, ShieldAlert, ShieldCheck, TriangleAlert, X } from "lucide-react";
+import { SITE_COPY } from "../../data/i18n";
+import { useLocale } from "../LocaleContext";
 import { highlight } from "../live/tokenizer";
 import { EASE } from "../motion/primitives";
 
@@ -16,37 +18,6 @@ interface LogEntry {
   detail: string;
 }
 
-const PRESETS = [
-  { label: "rm -rf 高危", cmd: "rm -rf /var/www/api/logs/*" },
-  { label: "重启服务 (审批)", cmd: "systemctl restart portus-api" },
-  { label: "只读查日志", cmd: "tail -n 50 /var/www/api/logs/err.log" },
-  { label: "容器列表", cmd: "docker ps --format 'table {{.Names}}\\t{{.Status}}'" },
-];
-
-function judge(cmd: string): Omit<LogEntry, "id" | "cmd"> | null {
-  const s = cmd.trim();
-  if (!s) return null;
-  if (/\b(rm\s+-[^\s]*r|mkfs|dd\s+if=|shutdown|reboot|poweroff)\b/i.test(s)) {
-    return {
-      kind: "blocked",
-      title: "策略拦截 · 破坏性指令",
-      detail: "高危删除或系统关机指令已被主机策略拦截，拒绝经 MCP 自动执行。",
-    };
-  }
-  if (/\b(restart|reload|stop|kill|pkill|chmod|chown|mv|sed\s+-i)\b/i.test(s)) {
-    return {
-      kind: "approval",
-      title: "等待桌面端人工审批",
-      detail: "该指令会修改远端服务或文件状态，需在 Portus「实时会话与审批」中批准。",
-    };
-  }
-  return {
-    kind: "allowed",
-    title: "只读指令 · 策略放行",
-    detail: "prod-api-01 已授权只读排查 · 14.2 ms · 已记录会话审计",
-  };
-}
-
 const KIND_STYLE: Record<LogEntry["kind"], { icon: typeof Check; tone: string; bar: string }> = {
   blocked: { icon: ShieldAlert, tone: "text-rose-700 dark:text-rose-300", bar: "bg-rose-500" },
   approval: { icon: TriangleAlert, tone: "text-amber-700 dark:text-amber-300", bar: "bg-amber-500" },
@@ -56,12 +27,38 @@ const KIND_STYLE: Record<LogEntry["kind"], { icon: typeof Check; tone: string; b
 };
 
 export function McpGuardDemo() {
-  const [input, setInput] = useState(PRESETS[0].cmd);
+  const locale = useLocale();
+  const copy = SITE_COPY[locale].mcpGuard;
+  const [input, setInput] = useState<string>(copy.presets[0].cmd);
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [pending, setPending] = useState<LogEntry | null>(null);
   const [shakeKey, setShakeKey] = useState(0);
   const idRef = useRef(1);
   const reduce = useReducedMotion();
+
+  function judge(cmd: string): Omit<LogEntry, "id" | "cmd"> | null {
+    const s = cmd.trim();
+    if (!s) return null;
+    if (/\b(rm\s+-[^\s]*r|mkfs|dd\s+if=|shutdown|reboot|poweroff)\b/i.test(s)) {
+      return {
+        kind: "blocked",
+        title: copy.blockedTitle,
+        detail: copy.blockedDetail,
+      };
+    }
+    if (/\b(restart|reload|stop|kill|pkill|chmod|chown|mv|sed\s+-i)\b/i.test(s)) {
+      return {
+        kind: "approval",
+        title: copy.approvalTitle,
+        detail: copy.approvalDetail,
+      };
+    }
+    return {
+      kind: "allowed",
+      title: copy.allowedTitle,
+      detail: copy.allowedDetail,
+    };
+  }
 
   function push(entry: Omit<LogEntry, "id">, shake = false) {
     const full: LogEntry = { ...entry, id: idRef.current++ };
@@ -103,7 +100,7 @@ export function McpGuardDemo() {
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={onKey}
           spellCheck={false}
-          aria-label="输入模拟 MCP 执行的命令"
+          aria-label={copy.inputAria}
           className="min-w-0 flex-1 bg-transparent text-zinc-800 outline-none placeholder:text-zinc-400 dark:text-zinc-100"
         />
         <button
@@ -111,12 +108,12 @@ export function McpGuardDemo() {
           className="inline-flex shrink-0 items-center gap-1 rounded-md bg-[#007aff] px-2.5 py-1 font-sans text-[11px] font-medium text-white transition hover:bg-[#005fcc] dark:bg-[#0a84ff] dark:hover:bg-[#2994ff]"
         >
           <Play className="h-3 w-3 fill-current" />
-          模拟调用
+          {copy.simulate}
         </button>
       </form>
 
       <div className="flex flex-wrap gap-1.5">
-        {PRESETS.map((preset) => (
+        {copy.presets.map((preset) => (
           <button
             key={preset.label}
             type="button"
@@ -140,7 +137,7 @@ export function McpGuardDemo() {
               exit={{ opacity: 0 }}
               className="px-2 py-16 text-center text-xs text-zinc-400 dark:text-zinc-500"
             >
-              点击上方预设或输入命令，体验 MCP 策略拦截与桌面弹窗审批
+              {copy.emptyHint}
             </motion.p>
           ) : null}
         </AnimatePresence>
@@ -204,7 +201,7 @@ export function McpGuardDemo() {
               className="absolute inset-0 flex items-center justify-center bg-zinc-950/20 p-4 backdrop-blur-[2px] dark:bg-black/50"
               role="alertdialog"
               aria-modal="true"
-              aria-label="MCP 桌面实时审批"
+              aria-label={copy.modalAria}
             >
               <motion.div
                 initial={{ scale: 0.95, y: 6 }}
@@ -234,14 +231,14 @@ export function McpGuardDemo() {
                       push({
                         kind: "rejected",
                         cmd: pending.cmd,
-                        title: "已拒绝审批请求",
-                        detail: "MCP 客户端已收到拒绝回执，远端未执行任何指令。",
+                        title: copy.rejectedTitle,
+                        detail: copy.rejectedDetail,
                       });
                       setPending(null);
                     }}
                     className="rounded-lg border border-zinc-900/10 bg-white px-2.5 py-1 text-xs font-medium text-zinc-700 transition hover:bg-zinc-50 dark:border-white/12 dark:bg-white/[0.05] dark:text-zinc-200"
                   >
-                    拒绝
+                    {copy.reject}
                   </button>
                   <button
                     type="button"
@@ -250,14 +247,14 @@ export function McpGuardDemo() {
                       push({
                         kind: "approved",
                         cmd: pending.cmd,
-                        title: "已批准并执行完成",
-                        detail: "退出码 0 · 耗时 86 ms · 全程输出已归档至审计回放。",
+                        title: copy.approvedTitle,
+                        detail: copy.approvedDetail,
                       });
                       setPending(null);
                     }}
                     className="rounded-lg bg-[#007aff] px-2.5 py-1 text-xs font-medium text-white transition hover:bg-[#005fcc]"
                   >
-                    批准执行
+                    {copy.approve}
                   </button>
                 </div>
               </motion.div>

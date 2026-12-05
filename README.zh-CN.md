@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://portus.fastvibe.dev">官方网站</a> ·
+  <a href="https://portus.fastvibe.dev/zh">官方网站</a> ·
   <a href="https://github.com/tyuan511/Portus/releases">下载安装</a> ·
   <a href="README.md">English</a> ·
   <strong>简体中文</strong>

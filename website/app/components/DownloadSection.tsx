@@ -4,6 +4,7 @@ import { useState } from "react";
 import Image from "next/image";
 import { AnimatePresence, motion } from "motion/react";
 import { Download, ExternalLink, Copy, Check } from "lucide-react";
+import { localizeReleaseAsset, SITE_COPY } from "../data/i18n";
 import {
   RELEASES_URL,
   type LatestReleaseData,
@@ -11,6 +12,7 @@ import {
   type ReleaseAsset,
 } from "../data/portus";
 import { getDownloadMirrors } from "../data/releaseAssets";
+import { useLocale } from "./LocaleContext";
 import { useDetectedPlatform } from "./useDetectedPlatform";
 import { Reveal, Stagger, fadeUp } from "./motion/primitives";
 
@@ -31,15 +33,22 @@ function formatPublishDate(publishedAt: string | null): string | null {
 }
 
 export function DownloadSection({ release }: { release: LatestReleaseData }) {
+  const locale = useLocale();
+  const copy = SITE_COPY[locale].download;
   const detectedPlatform = useDetectedPlatform();
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [selectedMacArch, setSelectedMacArch] = useState<MacArch | null>(null);
   const publishDate = formatPublishDate(release.publishedAt);
 
-  const macArm = release.assets.find((a) => a.id === "macos-arm64");
-  const macIntel = release.assets.find((a) => a.id === "macos-x86_64");
-  const winPkg = release.assets.find((a) => a.id === "windows-x86_64");
-  const linuxPkg = release.assets.find((a) => a.id === "linux-x86_64");
+  const macArmRaw = release.assets.find((a) => a.id === "macos-arm64");
+  const macIntelRaw = release.assets.find((a) => a.id === "macos-x86_64");
+  const winPkgRaw = release.assets.find((a) => a.id === "windows-x86_64");
+  const linuxPkgRaw = release.assets.find((a) => a.id === "linux-x86_64");
+
+  const macArm = macArmRaw ? localizeReleaseAsset(macArmRaw, locale) : undefined;
+  const macIntel = macIntelRaw ? localizeReleaseAsset(macIntelRaw, locale) : undefined;
+  const winPkg = winPkgRaw ? localizeReleaseAsset(winPkgRaw, locale) : undefined;
+  const linuxPkg = linuxPkgRaw ? localizeReleaseAsset(linuxPkgRaw, locale) : undefined;
 
   const activeMacArch: MacArch =
     selectedMacArch ?? (detectedPlatform === "macos-x86_64" ? "macos-x86_64" : "macos-arm64");
@@ -106,13 +115,13 @@ export function DownloadSection({ release }: { release: LatestReleaseData }) {
             <div className="max-w-xl">
               <span className="inline-flex items-center gap-2 font-mono text-[11px] font-medium uppercase tracking-[0.14em] text-[#0066d6] dark:text-sky-400">
                 <span className="inline-block h-1.5 w-1.5 rounded-full bg-[#007aff] dark:bg-sky-400" />
-                Download · {release.tag}
+                {copy.kickerPrefix} · {release.tag}
               </span>
               <h2 className="mt-3 text-3xl font-semibold tracking-[-0.03em] text-zinc-950 dark:text-white sm:text-[38px]">
-                全平台原生运行
+                {copy.title}
               </h2>
               <p className="mt-3 text-[15px] text-zinc-600 dark:text-zinc-400">
-                {release.source === "fallback" ? "当前显示备用发行版本，最新版本请查看" : "仅列出经官方核验的发行包，同步自"}{" "}
+                {release.source === "fallback" ? copy.subtitleFallback : copy.subtitleLive}{" "}
                 <a
                   href={release.source === "fallback" ? RELEASES_URL : release.releaseUrl}
                   target="_blank"
@@ -121,7 +130,8 @@ export function DownloadSection({ release }: { release: LatestReleaseData }) {
                 >
                   GitHub Releases{release.source === "github" ? ` (${release.tag})` : ""}
                 </a>
-                {publishDate ? ` · ${publishDate}` : ""}，支持直接下载或核验 SHA-256。
+                {publishDate ? ` · ${publishDate}` : ""}
+                {copy.subtitleSuffix}
               </p>
             </div>
 
@@ -131,7 +141,7 @@ export function DownloadSection({ release }: { release: LatestReleaseData }) {
               rel="noopener noreferrer"
               className="inline-flex shrink-0 items-center gap-1.5 self-start rounded-xl border border-zinc-900/12 bg-white px-4 py-2 text-xs font-medium text-zinc-700 transition hover:border-zinc-900/25 hover:text-zinc-950 dark:border-white/12 dark:bg-white/[0.04] dark:text-zinc-300 dark:hover:border-white/25 dark:hover:text-white md:self-auto"
             >
-              <span>全部历史版本</span>
+              <span>{copy.allReleases}</span>
               <ExternalLink className="h-3.5 w-3.5 text-zinc-400" />
             </a>
           </div>
@@ -142,21 +152,23 @@ export function DownloadSection({ release }: { release: LatestReleaseData }) {
             role="status"
             className="mt-6 rounded-xl border border-sky-500/20 bg-sky-500/[0.06] px-4 py-2.5 text-xs text-zinc-600 dark:border-sky-400/20 dark:text-zinc-300"
           >
-            镜像报告可能有新版 <span className="font-mono font-medium">{release.unverifiedTag}</span>，暂无法向 GitHub 核验。{" "}
+            {copy.unverifiedPrefix}{" "}
+            <span className="font-mono font-medium">{release.unverifiedTag}</span>
+            {copy.unverifiedMid}{" "}
             <a
               href={`${RELEASES_URL}/tag/${encodeURIComponent(release.unverifiedTag)}`}
               target="_blank"
               rel="noopener noreferrer"
               className="font-medium text-[#0066d6] underline underline-offset-4 dark:text-sky-300"
             >
-              前往 GitHub 确认
+              {copy.unverifiedAction}
             </a>
           </p>
         ) : null}
 
         {cards.length === 0 ? (
           <p className="mt-10 text-center text-sm text-zinc-500 dark:text-zinc-400">
-            此版本暂无可用安装包，请前往 GitHub Releases 查看详情。
+            {copy.emptyState}
           </p>
         ) : null}
 
@@ -190,7 +202,7 @@ export function DownloadSection({ release }: { release: LatestReleaseData }) {
                     <div className="flex items-center gap-1.5">
                       {showRecommendedBadge ? (
                         <span className="rounded-full bg-sky-500/12 px-2 py-0.5 text-[10.5px] font-medium text-[#0066d6] dark:text-sky-300">
-                          当前设备推荐
+                          {copy.recommended}
                         </span>
                       ) : null}
                       <span className="rounded-md bg-zinc-100 px-2 py-0.5 font-mono text-[10.5px] text-zinc-600 dark:bg-white/[0.06] dark:text-zinc-400">
@@ -208,7 +220,7 @@ export function DownloadSection({ release }: { release: LatestReleaseData }) {
                       <div
                         className="inline-flex rounded-lg border border-zinc-900/[0.08] bg-zinc-100/80 p-0.5 dark:border-white/[0.08] dark:bg-white/[0.04]"
                         role="tablist"
-                        aria-label="选择 macOS 芯片架构"
+                        aria-label={copy.archTabAria}
                       >
                         {(
                           [
@@ -274,17 +286,13 @@ export function DownloadSection({ release }: { release: LatestReleaseData }) {
                     }`}
                   >
                     <Download className="h-3.5 w-3.5" />
-                    <span>
-                      {isMac
-                        ? `下载 ${activeMacArch === "macos-arm64" ? "Apple Silicon" : "Intel"} 安装包`
-                        : "下载安装包"}
-                    </span>
+                    <span>{isMac ? copy.downloadMac(activeMacArch) : copy.downloadOther}</span>
                   </a>
 
                   {mirrors.length > 0 ? (
                     <details className="rounded-lg border border-zinc-900/[0.06] bg-zinc-50/70 px-2.5 py-1.5 text-[11px] text-zinc-500 dark:border-white/[0.06] dark:bg-white/[0.02] dark:text-zinc-400">
                       <summary className="cursor-pointer select-none transition hover:text-zinc-800 dark:hover:text-zinc-200">
-                        GitHub 下载不畅？选择第三方镜像
+                        {copy.mirrorSummary}
                       </summary>
                       <div className="mt-1.5 flex flex-wrap gap-3">
                         {mirrors.map((mirror) => (
@@ -298,7 +306,7 @@ export function DownloadSection({ release }: { release: LatestReleaseData }) {
                         ))}
                       </div>
                       <p className="mt-1 text-[10.5px] text-zinc-400 dark:text-zinc-500">
-                        通过镜像下载后，请使用下方 SHA-256 核验完整性。
+                        {copy.mirrorNote}
                       </p>
                     </details>
                   ) : null}
@@ -317,7 +325,7 @@ export function DownloadSection({ release }: { release: LatestReleaseData }) {
                       <button
                         type="button"
                         onClick={() => copyText(pkg.id, pkg.sha256!)}
-                        aria-label={`复制 ${pkg.fileName} 的 SHA-256`}
+                        aria-label={copy.copyShaAria(pkg.fileName)}
                         className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] font-medium text-zinc-600 transition hover:bg-zinc-200/70 hover:text-zinc-950 dark:text-zinc-400 dark:hover:bg-white/10 dark:hover:text-white"
                       >
                         {isShaCopied ? (
@@ -325,7 +333,7 @@ export function DownloadSection({ release }: { release: LatestReleaseData }) {
                         ) : (
                           <Copy className="h-2.5 w-2.5" />
                         )}
-                        <span>{isShaCopied ? "已复制" : "复制"}</span>
+                        <span>{isShaCopied ? copy.copied : copy.copy}</span>
                       </button>
                     </div>
                   ) : null}

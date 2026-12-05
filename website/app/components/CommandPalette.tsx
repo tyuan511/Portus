@@ -9,6 +9,7 @@ import {
   Download,
   FolderSync,
   Gauge,
+  Globe,
   Image as ImageIcon,
   KeyRound,
   LayoutGrid,
@@ -24,11 +25,14 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import {
-  PROTOCOLS,
-  RELEASES_URL,
-  REPO_URL,
-  type LatestReleaseData,
-} from "../data/portus";
+  getLocalePath,
+  getOppositeLocale,
+  getProtocols,
+  localizeReleaseAsset,
+  SITE_COPY,
+} from "../data/i18n";
+import { RELEASES_URL, REPO_URL, type LatestReleaseData } from "../data/portus";
+import { useLocale } from "./LocaleContext";
 import { EASE, Kbd } from "./motion/primitives";
 
 export const OPEN_PALETTE_EVENT = "portus:open-palette";
@@ -83,6 +87,8 @@ function score(label: string, keywords: string, query: string): number {
 }
 
 export function CommandPalette({ release }: { release: LatestReleaseData }) {
+  const locale = useLocale();
+  const copy = SITE_COPY[locale].palette;
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [index, setIndex] = useState(0);
@@ -139,9 +145,10 @@ export function CommandPalette({ release }: { release: LatestReleaseData }) {
   }, [open]);
 
   const commands = useMemo<Command[]>(() => {
+    const protocols = getProtocols(locale);
     const jump = (id: string, label: string, icon: LucideIcon, keywords = ""): Command => ({
       id: `jump-${id}`,
-      group: "跳转",
+      group: copy.groups.jump,
       label,
       icon,
       keywords,
@@ -149,27 +156,27 @@ export function CommandPalette({ release }: { release: LatestReleaseData }) {
     });
     const feature = (anchor: string, label: string, icon: LucideIcon, keywords: string): Command => ({
       id: `feat-${anchor}`,
-      group: "核心功能",
+      group: copy.groups.feature,
       label,
       icon,
       keywords,
       run: () => scrollToHash(`#${anchor}`),
     });
     return [
-      jump("top", "回到顶部", LayoutGrid, "home 首页"),
-      jump("showcase", "产品实景截图", ImageIcon, "截图 screenshots tour"),
-      jump("protocols", "多协议与工作区引擎", Server, "ssh mosh telnet serial sftp docker"),
-      jump("features", "核心能力演示", LayoutGrid, "功能 features demo"),
-      jump("performance", "体积与性能实测", Gauge, "内存 体积 大小 快 benchmark pty"),
-      jump("mcp", "接入本地 stdio MCP", Terminal, "ai agent claude cursor codex"),
-      jump("download", "下载安装包", Download, "download 安装 mac windows linux"),
-      feature("feat-mcp-guard", "MCP 策略审批与命令拦截", ShieldAlert, "mcp 拦截 审批 rm 审计"),
-      feature("feat-topology", "多级跳板机与端口转发拓扑", Network, "jump host proxyjump socks5 隧道"),
-      feature("feat-sftp", "SFTP 文件抽屉与路径注入", FolderSync, "sftp 上传 下载 路径 抽屉"),
-      feature("feat-vault", "AES-256-GCM 加密金库与快捷键", KeyRound, "vault argon2 加密 快捷键"),
-      ...PROTOCOLS.map<Command>((engine) => ({
+      jump("top", copy.jumps.top, LayoutGrid, "home 首页 顶部 top"),
+      jump("showcase", copy.jumps.showcase, ImageIcon, "截图 screenshots tour"),
+      jump("protocols", copy.jumps.protocols, Server, "ssh mosh telnet serial sftp docker engines"),
+      jump("features", copy.jumps.features, LayoutGrid, "功能 features demo"),
+      jump("performance", copy.jumps.performance, Gauge, "内存 体积 大小 快 benchmark pty memory size"),
+      jump("mcp", copy.jumps.mcp, Terminal, "ai agent claude cursor codex mcp"),
+      jump("download", copy.jumps.download, Download, "download 安装 mac windows linux"),
+      feature("feat-mcp-guard", copy.features.guard, ShieldAlert, "mcp 拦截 审批 rm 审计 guard approval"),
+      feature("feat-topology", copy.features.topology, Network, "jump host proxyjump socks5 隧道 tunnel"),
+      feature("feat-sftp", copy.features.sftp, FolderSync, "sftp 上传 下载 路径 抽屉 upload download drawer"),
+      feature("feat-vault", copy.features.vault, KeyRound, "vault argon2 加密 快捷键 shortcuts"),
+      ...protocols.map<Command>((engine) => ({
         id: `proto-${engine.id}`,
-        group: "协议与模块",
+        group: copy.groups.protocol,
         label: engine.name,
         hint: engine.badge,
         icon: Server,
@@ -179,27 +186,40 @@ export function CommandPalette({ release }: { release: LatestReleaseData }) {
           scrollToHash("#protocols");
         },
       })),
-      ...release.assets.map<Command>((pkg) => ({
-        id: `pkg-${pkg.id}`,
-        group: "下载",
-        label: `${pkg.osLabel} · ${pkg.archLabel}`,
-        hint: pkg.sizeLabel,
-        icon: Download,
-        keywords: `download ${pkg.id} ${pkg.badge}`,
-        run: () => openUrl(pkg.url),
-      })),
+      ...release.assets.map<Command>((rawPkg) => {
+        const pkg = localizeReleaseAsset(rawPkg, locale);
+        return {
+          id: `pkg-${pkg.id}`,
+          group: copy.groups.download,
+          label: `${pkg.osLabel} · ${pkg.archLabel}`,
+          hint: pkg.sizeLabel,
+          icon: Download,
+          keywords: `download ${pkg.id} ${pkg.badge}`,
+          run: () => openUrl(pkg.url),
+        };
+      }),
       {
         id: "theme",
-        group: "外观",
-        label: "切换深色 / 浅色模式",
+        group: copy.groups.appearance,
+        label: copy.toggleTheme,
         icon: typeof document !== "undefined" && document.documentElement.classList.contains("dark") ? Sun : Moon,
         keywords: "theme dark light 深色 浅色 主题",
         run: toggleTheme,
       },
       {
+        id: "language",
+        group: copy.groups.appearance,
+        label: copy.toggleLang,
+        icon: Globe,
+        keywords: "language english chinese 中文 英文 语言 locale",
+        run: () => {
+          window.location.assign(getLocalePath(getOppositeLocale(locale)));
+        },
+      },
+      {
         id: "gh",
-        group: "链接",
-        label: "GitHub 仓库",
+        group: copy.groups.links,
+        label: copy.githubRepo,
         hint: "↗",
         icon: Package,
         keywords: "github source 源码",
@@ -207,15 +227,15 @@ export function CommandPalette({ release }: { release: LatestReleaseData }) {
       },
       {
         id: "releases",
-        group: "链接",
-        label: "全部发布版本",
+        group: copy.groups.links,
+        label: copy.allReleases,
         hint: "↗",
         icon: Zap,
         keywords: "releases changelog 版本",
         run: () => openUrl(RELEASES_URL),
       },
     ];
-  }, [release]);
+  }, [release, locale, copy]);
 
   const results = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -253,7 +273,7 @@ export function CommandPalette({ release }: { release: LatestReleaseData }) {
           transition={{ duration: 0.18 }}
           role="dialog"
           aria-modal="true"
-          aria-label="命令面板"
+          aria-label={copy.dialogAria}
         >
           <motion.div
             className="absolute inset-0 bg-slate-950/45 backdrop-blur-sm dark:bg-black/60"
@@ -290,9 +310,9 @@ export function CommandPalette({ release }: { release: LatestReleaseData }) {
                     run(results[index]);
                   }
                 }}
-                placeholder="搜索协议、核心功能、下载平台…"
+                placeholder={copy.placeholder}
                 className="h-8 flex-1 bg-transparent text-sm text-slate-900 outline-none placeholder:text-slate-400 dark:text-white"
-                aria-label="搜索命令"
+                aria-label={copy.searchAria}
                 aria-controls="palette-results"
                 aria-activedescendant={results[index] ? `cmd-${results[index].id}` : undefined}
               />
@@ -302,7 +322,7 @@ export function CommandPalette({ release }: { release: LatestReleaseData }) {
             <div ref={listRef} id="palette-results" className="max-h-[52vh] overflow-y-auto p-2" role="listbox">
               {results.length === 0 ? (
                 <div className="px-3 py-10 text-center text-sm text-slate-500 dark:text-slate-400">
-                  没有匹配「{query}」的命令
+                  {copy.empty(query)}
                 </div>
               ) : null}
               {results.map((cmd, i) => {
@@ -360,12 +380,12 @@ export function CommandPalette({ release }: { release: LatestReleaseData }) {
                 <Kbd>
                   <ArrowDown className="h-2.5 w-2.5" />
                 </Kbd>{" "}
-                选择
+                {copy.hintSelect}
               </span>
               <span className="inline-flex items-center gap-1">
-                <Kbd>↵</Kbd> 打开
+                <Kbd>↵</Kbd> {copy.hintOpen}
               </span>
-              <span className="ml-auto hidden sm:inline">和 Portus 里的 ⌘K 快速连接面板一样顺手</span>
+              <span className="ml-auto hidden sm:inline">{copy.hintFoot}</span>
             </div>
           </motion.div>
         </motion.div>

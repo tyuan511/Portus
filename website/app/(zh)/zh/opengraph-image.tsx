@@ -1,4 +1,4 @@
-import { OG_ALT, OG_SIZE, renderPortusOgImage } from "./lib/og";
+import { OG_ALT, OG_SIZE, renderPortusOgImage } from "../../lib/og";
 
 export const alt = OG_ALT;
 export const size = OG_SIZE;

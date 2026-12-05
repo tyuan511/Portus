@@ -3,16 +3,10 @@
 import { useRef, useState } from "react";
 import { AnimatePresence, motion, useInView } from "motion/react";
 import { Check, Copy, Keyboard, Lock, ShieldCheck } from "lucide-react";
-import { SHORTCUTS } from "../../data/portus";
+import { getShortcuts, SITE_COPY } from "../../data/i18n";
+import { useLocale } from "../LocaleContext";
 import { highlight } from "../live/tokenizer";
 import { EASE, Kbd, useCountUp } from "../motion/primitives";
-
-const VAULT_SCOPES = [
-  { id: "hosts", label: "SSH / Mosh / 串口主机", count: 6, note: "含跳板与分组" },
-  { id: "keys", label: "密钥库与密码凭据", count: 4, note: "Ed25519 / RSA" },
-  { id: "tunnels", label: "端口转发规则", count: 3, note: "L / R / SOCKS5" },
-  { id: "snippets", label: "常用命令片段", count: 5, note: "一键注入终端" },
-];
 
 const VAULT_MANIFEST = `{
   "format": "portus-vault/v1",
@@ -28,6 +22,9 @@ function Counter({ value, start }: { value: number; start: boolean }) {
 }
 
 export function VaultShortcutsDemo() {
+  const locale = useLocale();
+  const copy = SITE_COPY[locale].vaultDemo;
+  const shortcuts = getShortcuts(locale);
   const [mode, setMode] = useState<"vault" | "shortcuts">("vault");
   const [showManifest, setShowManifest] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -56,8 +53,8 @@ export function VaultShortcutsDemo() {
         <div className="relative flex rounded-lg border border-zinc-900/10 bg-zinc-50 p-0.5 dark:border-white/10 dark:bg-white/[0.04]">
           {(
             [
-              { id: "vault", label: "加密金库" },
-              { id: "shortcuts", label: "快捷键" },
+              { id: "vault", label: copy.vaultTab },
+              { id: "shortcuts", label: copy.shortcutsTab },
             ] as const
           ).map((m) => (
             <button
@@ -93,7 +90,7 @@ export function VaultShortcutsDemo() {
             className="inline-flex items-center gap-1 rounded-md border border-zinc-900/12 bg-zinc-950 px-2.5 py-1 text-[11px] font-medium text-white transition hover:bg-zinc-800 dark:border-white/15 dark:bg-white dark:text-zinc-950 dark:hover:bg-zinc-200"
           >
             <Lock className="h-3 w-3" />
-            {showManifest ? "返回选择" : "查看加密结构"}
+            {showManifest ? copy.backToScope : copy.inspectSchema}
           </button>
         ) : (
           <button
@@ -102,7 +99,7 @@ export function VaultShortcutsDemo() {
             className="inline-flex items-center gap-1 rounded-md border border-zinc-900/12 bg-white px-2.5 py-1 text-[11px] font-medium text-zinc-700 transition hover:bg-zinc-50 dark:border-white/12 dark:bg-white/[0.05] dark:text-zinc-200"
           >
             <Keyboard className="h-3 w-3" />
-            试按 ⌘K
+            {copy.tryPalette}
           </button>
         )}
       </div>
@@ -129,7 +126,7 @@ export function VaultShortcutsDemo() {
                   className="inline-flex items-center gap-1 rounded border border-zinc-900/10 px-2 py-0.5 text-[11px] text-zinc-600 transition hover:bg-zinc-100 dark:border-white/12 dark:text-zinc-300 dark:hover:bg-white/10"
                 >
                   {copied ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
-                  {copied ? "已复制" : "复制"}
+                  {copied ? copy.copied : copy.copy}
                 </button>
               </div>
               <pre className="overflow-x-auto px-3 py-2.5 font-mono text-[11px] leading-[22px]">
@@ -152,24 +149,24 @@ export function VaultShortcutsDemo() {
                   <div className="font-mono text-base font-semibold tabular-nums text-[#0066d6] dark:text-sky-300">
                     256<span className="ml-0.5 text-[10px]">bit</span>
                   </div>
-                  <div className="text-[10px] text-zinc-500 dark:text-zinc-400">AES-GCM 加密</div>
+                  <div className="text-[10px] text-zinc-500 dark:text-zinc-400">{copy.cipherLabel}</div>
                 </div>
                 <div className="rounded-lg border border-zinc-900/[0.07] bg-zinc-50/80 px-2.5 py-2 dark:border-white/[0.07] dark:bg-white/[0.03]">
                   <div className="font-mono text-base font-semibold tabular-nums text-emerald-700 dark:text-emerald-300">
                     <Counter value={18} start={inView} />
                   </div>
-                  <div className="text-[10px] text-zinc-500 dark:text-zinc-400">项配置已就绪</div>
+                  <div className="text-[10px] text-zinc-500 dark:text-zinc-400">{copy.itemsLabel}</div>
                 </div>
                 <div className="rounded-lg border border-zinc-900/[0.07] bg-zinc-50/80 px-2.5 py-2 dark:border-white/[0.07] dark:bg-white/[0.03]">
                   <div className="font-mono text-base font-semibold tabular-nums text-amber-700 dark:text-amber-300">
                     0<span className="ml-0.5 text-[10px]">MB</span>
                   </div>
-                  <div className="text-[10px] text-zinc-500 dark:text-zinc-400">派生内存滞留</div>
+                  <div className="text-[10px] text-zinc-500 dark:text-zinc-400">{copy.ramLabel}</div>
                 </div>
               </div>
 
               <ul className="mt-2.5 divide-y divide-zinc-900/[0.05] dark:divide-white/[0.05]">
-                {VAULT_SCOPES.map((item) => (
+                {copy.scopes.map((item) => (
                   <li
                     key={item.id}
                     className="flex items-center justify-between px-1.5 py-2 text-[12px]"
@@ -201,7 +198,7 @@ export function VaultShortcutsDemo() {
               transition={{ duration: 0.18 }}
               className="divide-y divide-zinc-900/[0.06] px-3 py-1 dark:divide-white/[0.06]"
             >
-              {SHORTCUTS.map((s) => (
+              {shortcuts.map((s) => (
                 <div key={s.keys} className="flex items-center justify-between gap-3 py-2.5">
                   <span className="text-xs text-zinc-700 dark:text-zinc-300">{s.label}</span>
                   <Kbd className="px-1.5 font-mono">{s.keys}</Kbd>

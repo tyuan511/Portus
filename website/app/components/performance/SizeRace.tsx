@@ -3,14 +3,15 @@
 import { useMemo, useRef, useState } from "react";
 import { motion, useInView } from "motion/react";
 import { RefreshCw } from "lucide-react";
+import { getSizeComparisons, SITE_COPY } from "../../data/i18n";
 import {
-  SIZE_COMPARISONS,
   estimateDownloadSeconds,
   formatDuration,
   getHeadlineSizeMiB,
   type LatestReleaseData,
 } from "../../data/portus";
 import { useBandwidth } from "../BandwidthContext";
+import { useLocale } from "../LocaleContext";
 
 const MAX_MB = 360;
 const PRESET_MBPS = [50, 100, 500];
@@ -20,6 +21,9 @@ function scaleDuration(seconds: number) {
 }
 
 export function SizeRace({ release }: { release: LatestReleaseData }) {
+  const locale = useLocale();
+  const copy = SITE_COPY[locale].sizeRace;
+  const comparisons = getSizeComparisons(locale);
   const { mbps, setMbps } = useBandwidth();
   const sizeMiB = getHeadlineSizeMiB(release);
   const sizeMb = sizeMiB * 1.048576;
@@ -33,14 +37,14 @@ export function SizeRace({ release }: { release: LatestReleaseData }) {
       {
         key: "portus",
         label: "Portus",
-        note: "纯 Rust 单二进制 · 内置 SSH / SFTP / Docker / MCP",
+        note: copy.portusNote,
         mb: sizeMb,
         text: `${sizeMiB.toFixed(2)} MiB`,
         timeText: formatDuration(portusSeconds),
         seconds: portusSeconds,
         portus: true,
       },
-      ...SIZE_COMPARISONS.slice(1).map((c) => {
+      ...comparisons.slice(1).map((c) => {
         const [lo, hi] = c.rangeMb ?? [1, 1];
         const s1 = estimateDownloadSeconds(lo / 1.048576, mbps);
         const s2 = estimateDownloadSeconds(hi / 1.048576, mbps);
@@ -56,15 +60,15 @@ export function SizeRace({ release }: { release: LatestReleaseData }) {
         };
       }),
     ];
-  }, [sizeMiB, sizeMb, mbps]);
+  }, [sizeMiB, sizeMb, mbps, comparisons, copy.portusNote]);
 
   return (
     <div ref={ref} className="rounded-2xl border border-white/[0.08] bg-white/[0.025] p-6 sm:p-7">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h3 className="text-lg font-semibold tracking-tight text-white">安装包体量对比</h3>
+          <h3 className="text-lg font-semibold tracking-tight text-white">{copy.title}</h3>
           <p className="mt-1 text-xs text-zinc-400">
-            无 Electron、无 Chromium 运行时，相比主流跨平台 SSH 客户端小近两个数量级
+            {copy.subtitle}
           </p>
         </div>
 
@@ -92,7 +96,7 @@ export function SizeRace({ release }: { release: LatestReleaseData }) {
             className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-white/[0.09] bg-white/[0.04] px-2.5 text-[11px] font-medium text-zinc-300 transition hover:bg-white/[0.09] hover:text-white"
           >
             <RefreshCw className="h-3 w-3" />
-            重播
+            {copy.replay}
           </button>
         </div>
       </div>

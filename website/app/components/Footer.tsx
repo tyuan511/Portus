@@ -2,9 +2,14 @@
 
 import Image from "next/image";
 import { Command } from "lucide-react";
+import { SITE_COPY } from "../data/i18n";
 import { RELEASES_LATEST_URL, REPO_URL } from "../data/portus";
+import { useLocale } from "./LocaleContext";
 
 export function Footer({ tag }: { tag: string }) {
+  const locale = useLocale();
+  const copy = SITE_COPY[locale].footer;
+
   return (
     <footer className="bg-[#fafafa] py-10 dark:bg-[#07090e]">
       <div className="mx-auto flex max-w-6xl flex-col items-start justify-between gap-6 px-4 sm:flex-row sm:items-center sm:px-6 lg:px-8">
@@ -21,34 +26,24 @@ export function Footer({ tag }: { tag: string }) {
               Portus {tag}
             </div>
             <div className="text-xs text-zinc-500 dark:text-zinc-400">
-              Rust + GPUI 原生终端、SSH、SFTP 与本地 MCP 工作台 · macOS / Windows / Linux
+              {copy.tagline}
             </div>
           </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-5 text-xs font-medium text-zinc-500 dark:text-zinc-400">
-          <a href="#protocols" className="transition hover:text-zinc-950 dark:hover:text-white">
-            多协议引擎
-          </a>
-          <a href="#features" className="transition hover:text-zinc-950 dark:hover:text-white">
-            核心能力
-          </a>
-          <a href="#performance" className="transition hover:text-zinc-950 dark:hover:text-white">
-            体积与性能
-          </a>
-          <a href="#mcp" className="transition hover:text-zinc-950 dark:hover:text-white">
-            MCP
-          </a>
-          <a href="#download" className="transition hover:text-zinc-950 dark:hover:text-white">
-            下载
-          </a>
+          {copy.links.map((link) => (
+            <a key={link.href} href={link.href} className="transition hover:text-zinc-950 dark:hover:text-white">
+              {link.label}
+            </a>
+          ))}
           <a
             href={RELEASES_LATEST_URL}
             target="_blank"
             rel="noopener noreferrer"
             className="transition hover:text-zinc-950 dark:hover:text-white"
           >
-            Releases
+            {copy.releases}
           </a>
           <a
             href={REPO_URL}
@@ -56,7 +51,7 @@ export function Footer({ tag }: { tag: string }) {
             rel="noopener noreferrer"
             className="transition hover:text-zinc-950 dark:hover:text-white"
           >
-            GitHub
+            {copy.github}
           </a>
           <button
             type="button"

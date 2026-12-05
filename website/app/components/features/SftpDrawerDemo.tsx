@@ -3,6 +3,8 @@
 import { useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import { ArrowUp, FileCode2, Folder, Lock, Terminal, Upload } from "lucide-react";
+import { SITE_COPY } from "../../data/i18n";
+import { useLocale } from "../LocaleContext";
 import { EASE } from "../motion/primitives";
 
 interface RemoteEntry {
@@ -33,6 +35,8 @@ const TREE: Record<string, RemoteEntry[]> = {
 };
 
 export function SftpDrawerDemo() {
+  const locale = useLocale();
+  const copy = SITE_COPY[locale].sftpDrawer;
   const [cwd, setCwd] = useState("/var/www/api");
   const [uploaded, setUploaded] = useState(false);
   const [uploading, setUploading] = useState(false);
@@ -78,7 +82,7 @@ export function SftpDrawerDemo() {
             <button
               type="button"
               onClick={() => setCwd("/var/www/api")}
-              aria-label="返回上级目录"
+              aria-label={copy.upAria}
               className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-zinc-900/10 bg-white text-zinc-600 transition hover:bg-zinc-50 dark:border-white/10 dark:bg-white/[0.04] dark:text-zinc-300"
             >
               <ArrowUp className="h-3 w-3" />
@@ -96,7 +100,7 @@ export function SftpDrawerDemo() {
           className="inline-flex shrink-0 items-center gap-1.5 rounded-md bg-[#007aff] px-2.5 py-1 text-[11px] font-medium text-white transition hover:bg-[#005fcc] disabled:opacity-60 dark:bg-[#0a84ff] dark:hover:bg-[#2994ff]"
         >
           <Upload className="h-3 w-3" />
-          {uploading ? "四路并发上传中…" : uploaded ? "重新上传" : "模拟拖拽上传"}
+          {uploading ? copy.uploading : uploaded ? copy.reupload : copy.upload}
         </button>
       </div>
 
@@ -112,7 +116,7 @@ export function SftpDrawerDemo() {
             <div className="rounded-lg border border-sky-600/25 bg-sky-500/[0.06] px-3 py-2 text-[11px]">
               <div className="flex items-center justify-between font-mono text-[#0066d6] dark:text-sky-300">
                 <span>release-v0.3.1.tar.gz</span>
-                <span>256 KiB × 4 并发</span>
+                <span>{copy.streamsLabel}</span>
               </div>
               <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-sky-500/15">
                 <motion.div
@@ -133,13 +137,13 @@ export function SftpDrawerDemo() {
           <thead>
             <tr className="bg-zinc-50/90 text-left dark:bg-white/[0.03]">
               <th className="border-b border-zinc-900/[0.06] px-3 py-2 font-medium text-zinc-700 dark:border-white/[0.06] dark:text-zinc-200">
-                名称
+                {copy.colName}
               </th>
               <th className="hidden border-b border-zinc-900/[0.06] px-2.5 py-2 font-medium text-zinc-500 sm:table-cell dark:border-white/[0.06] dark:text-zinc-400">
-                权限
+                {copy.colPerm}
               </th>
               <th className="border-b border-zinc-900/[0.06] px-3 py-2 text-right font-medium text-zinc-500 dark:border-white/[0.06] dark:text-zinc-400">
-                大小
+                {copy.colSize}
               </th>
             </tr>
           </thead>
@@ -181,8 +185,8 @@ export function SftpDrawerDemo() {
       </div>
 
       <div className="flex items-center justify-between text-[11px] text-zinc-400 dark:text-zinc-500">
-        <span>点击文件夹进入目录 · 点击文件注入路径到终端</span>
-        <span className="hidden font-mono sm:inline">⌘⇧E 呼出抽屉</span>
+        <span>{copy.hintLeft}</span>
+        <span className="hidden font-mono sm:inline">{copy.hintRight}</span>
       </div>
 
       {/* Path injection toast */}
@@ -198,13 +202,13 @@ export function SftpDrawerDemo() {
             role="status"
           >
             <div className="flex items-center justify-between text-[11px]">
-              <span className="font-semibold text-[#0066d6] dark:text-sky-300">已注入当前终端光标处</span>
+              <span className="font-semibold text-[#0066d6] dark:text-sky-300">{copy.injectedTitle}</span>
               <button
                 type="button"
                 onClick={() => setInjected(null)}
                 className="text-zinc-400 hover:text-zinc-700 dark:hover:text-white"
               >
-                关闭
+                {copy.close}
               </button>
             </div>
             <div className="mt-1 truncate font-mono text-[11px] text-zinc-700 dark:text-zinc-200">

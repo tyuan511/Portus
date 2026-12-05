@@ -4,13 +4,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Image from "next/image";
 import { AnimatePresence, motion, useInView, useReducedMotion } from "motion/react";
 import { ArrowRight, Download } from "lucide-react";
+import { getShowcaseTabs, localizeReleaseAsset, SITE_COPY } from "../data/i18n";
 import {
   getHeadlineSizeMiB,
   PERF_STATS,
-  SHOWCASE_TABS,
   type LatestReleaseData,
   type ShowcaseHotspot,
 } from "../data/portus";
+import { useLocale } from "./LocaleContext";
 import { useDetectedPlatform } from "./useDetectedPlatform";
 import { useCountUp, EASE } from "./motion/primitives";
 
@@ -82,27 +83,17 @@ function Hotspot({ spot, index }: { spot: ShowcaseHotspot; index: number }) {
   );
 }
 
-const TAB_BADGES: Record<string, string> = {
-  terminal: "JetBrains Mono · GPUI",
-  hosts: "SSH · Mosh · Serial",
-  themes: "深浅 20 套",
-};
-
 export function HeroSection({ release }: { release: LatestReleaseData }) {
+  const locale = useLocale();
+  const copy = SITE_COPY[locale].hero;
+  const showcaseTabs = useMemo(() => getShowcaseTabs(locale), [locale]);
   const detectedPlatform = useDetectedPlatform();
   const reduce = useReducedMotion();
 
   const sizeMiB = useMemo(() => getHeadlineSizeMiB(release), [release]);
   const sizeRounded = Math.max(1, Math.round(sizeMiB));
 
-  const phrases = useMemo(
-    () => [
-      { id: "protocols", text: "直连 SSH / Mosh / 串口。" },
-      { id: "size", text: `安装包只有 ≈${sizeRounded} MB。` },
-      { id: "memory", text: `常驻内存仅 ${Math.round(PERF_STATS.memoryResidentMb)} MB。` },
-    ],
-    [sizeRounded],
-  );
+  const phrases = useMemo(() => copy.phrases(sizeRounded), [copy, sizeRounded]);
   const [phraseIndex, setPhraseIndex] = useState(0);
   const [active, setActive] = useState(0);
   const [visited, setVisited] = useState<Set<number>>(() => new Set([0]));
@@ -131,18 +122,19 @@ export function HeroSection({ release }: { release: LatestReleaseData }) {
     const id = window.setInterval(() => {
       if (document.hidden) return;
       setActive((i) => {
-        const next = (i + 1) % SHOWCASE_TABS.length;
+        const next = (i + 1) % showcaseTabs.length;
         setVisited((prev) => (prev.has(next) ? prev : new Set(prev).add(next)));
         return next;
       });
     }, 6500);
     return () => clearInterval(id);
-  }, [reduce, hovering, showcaseInView]);
+  }, [reduce, hovering, showcaseInView, showcaseTabs.length]);
 
   const phrase = phrases[phraseIndex];
-  const tab = SHOWCASE_TABS[active] ?? SHOWCASE_TABS[0];
+  const tab = showcaseTabs[active] ?? showcaseTabs[0];
   const progressKey = useMemo(() => `${active}-${hovering ? "pause" : "run"}`, [active, hovering]);
-  const primaryAsset = release.assets.find((item) => item.id === detectedPlatform);
+  const rawPrimaryAsset = release.assets.find((item) => item.id === detectedPlatform);
+  const primaryAsset = rawPrimaryAsset ? localizeReleaseAsset(rawPrimaryAsset, locale) : undefined;
 
   return (
     <section
@@ -171,7 +163,7 @@ export function HeroSection({ release }: { release: LatestReleaseData }) {
             >
               <span className="h-1.5 w-1.5 rounded-full bg-[#007aff] dark:bg-sky-400" />
               <span>
-                {release.tag} · 纯 Rust + GPUI 原生构建 · SSH / SFTP / Docker & stdio MCP
+                {release.tag} · {copy.badgeSuffix}
               </span>
               <ArrowRight className="h-3 w-3 text-zinc-400 transition-transform group-hover:translate-x-0.5" />
             </a>
@@ -184,7 +176,7 @@ export function HeroSection({ release }: { release: LatestReleaseData }) {
               animate={{ opacity: 1, y: 0 }}
               transition={{ duration: 0.75, ease: EASE, delay: 0.06 }}
             >
-              纯 Rust 原生终端工作台，
+              {copy.headlinePrefix}
             </motion.span>
             <span className="relative mt-1 block h-[1.18em] overflow-hidden">
               <AnimatePresence mode="popLayout" initial={false}>
@@ -208,7 +200,7 @@ export function HeroSection({ release }: { release: LatestReleaseData }) {
             animate={{ opacity: 1, y: 0 }}
             transition={{ duration: 0.75, ease: EASE, delay: 0.16 }}
           >
-            基于 Rust 与 GPUI 构建，告别臃肿的 Electron 套壳终端。多标签分屏、SFTP 文件抽屉、Docker 实时日志、端口转发与本地 stdio MCP 审批通道全部静态编译进一个原生二进制。
+            {copy.subtitle}
           </motion.p>
 
           <motion.div
@@ -223,7 +215,7 @@ export function HeroSection({ release }: { release: LatestReleaseData }) {
               className="inline-flex w-full shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-xl bg-[#007aff] px-5 py-2.5 text-sm font-medium text-white shadow-sm transition hover:bg-[#005fcc] dark:bg-[#0a84ff] dark:hover:bg-[#2994ff] sm:w-auto"
             >
               <Download className="h-4 w-4 shrink-0" />
-              <span>{primaryAsset?.buttonLabel ?? "选择平台下载"}</span>
+              <span>{primaryAsset?.buttonLabel ?? copy.selectPlatform}</span>
               {primaryAsset?.sizeLabel ? (
                 <span className="rounded-md bg-white/15 px-1.5 py-0.5 font-mono text-[11px]">
                   {primaryAsset.sizeLabel}
@@ -239,7 +231,7 @@ export function HeroSection({ release }: { release: LatestReleaseData }) {
               href="#download"
               className="inline-flex w-full shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-xl border border-zinc-900/12 bg-white px-5 py-2.5 text-sm font-medium text-zinc-700 transition hover:border-zinc-900/25 hover:text-zinc-950 dark:border-white/12 dark:bg-white/[0.04] dark:text-zinc-200 dark:hover:border-white/25 dark:hover:bg-white/[0.07] dark:hover:text-white sm:w-auto"
             >
-              全部平台安装包
+              {copy.allPackages}
             </a>
           </motion.div>
         </div>
@@ -264,9 +256,9 @@ export function HeroSection({ release }: { release: LatestReleaseData }) {
             <div
               className="no-scrollbar inline-flex items-center gap-1 overflow-x-auto rounded-xl border border-zinc-900/[0.08] bg-white/85 p-1 backdrop-blur dark:border-white/[0.08] dark:bg-white/[0.03]"
               role="tablist"
-              aria-label="切换 Portus 原生真实界面"
+              aria-label={copy.tablistAria}
             >
-              {SHOWCASE_TABS.map((item, i) => {
+              {showcaseTabs.map((item, i) => {
                 const isActive = i === active;
                 return (
                   <button
@@ -289,9 +281,9 @@ export function HeroSection({ release }: { release: LatestReleaseData }) {
                       />
                     ) : null}
                     <span className="relative">{item.shortLabel}</span>
-                    {TAB_BADGES[item.id] ? (
+                    {copy.tabBadges[item.id] ? (
                       <span className="relative hidden font-mono text-[10px] text-zinc-400 sm:inline dark:text-zinc-500">
-                        {TAB_BADGES[item.id]}
+                        {copy.tabBadges[item.id]}
                       </span>
                     ) : null}
                   </button>
@@ -300,13 +292,13 @@ export function HeroSection({ release }: { release: LatestReleaseData }) {
             </div>
 
             <span className="hidden font-mono text-[11px] text-zinc-400 md:inline dark:text-zinc-500">
-              macOS 真实运行截图 · 悬停蓝色标记点查看能力
+              {copy.screenshotHint}
             </span>
           </div>
 
           <div className="shadow-mac-window relative aspect-[1200/760] overflow-hidden rounded-2xl border border-zinc-900/10 bg-[#f7f7f5] dark:border-white/[0.11] dark:bg-[#141518]">
             <AnimatePresence initial={false}>
-              {SHOWCASE_TABS.map((item, i) => {
+              {showcaseTabs.map((item, i) => {
                 const isActive = i === active;
                 if (!visited.has(i)) return null;
                 return (
@@ -369,7 +361,7 @@ export function HeroSection({ release }: { release: LatestReleaseData }) {
               </motion.p>
             </AnimatePresence>
             <span className="shrink-0 font-mono text-[11px] text-zinc-400 dark:text-zinc-500">
-              {String(active + 1).padStart(2, "0")} / {String(SHOWCASE_TABS.length).padStart(2, "0")}
+              {String(active + 1).padStart(2, "0")} / {String(showcaseTabs.length).padStart(2, "0")}
             </span>
           </div>
         </motion.div>
@@ -381,28 +373,28 @@ export function HeroSection({ release }: { release: LatestReleaseData }) {
           transition={{ duration: 0.75, ease: EASE, delay: 0.35 }}
           className="surface-card mt-8 grid divide-y divide-zinc-900/[0.07] overflow-hidden rounded-2xl dark:divide-white/[0.07] sm:grid-cols-2 sm:divide-y-0 lg:grid-cols-4 lg:divide-x"
         >
-          <StatItem value={8} unit="大模块" label="内置原生协议与工作区引擎" href="#protocols" />
+          <StatItem value={8} unit={copy.stats[0].unit} label={copy.stats[0].label} href="#protocols" />
           <StatItem
             value={sizeMiB}
             decimals={1}
             prefix="≈"
-            unit="MiB"
-            label="macOS 安装包 · 远小于竞品"
+            unit={copy.stats[1].unit}
+            label={copy.stats[1].label}
             href="#performance"
           />
           <StatItem
             value={PERF_STATS.memoryResidentMb}
             decimals={1}
-            unit="MB"
-            label="常驻内存 · 告别 Electron 套壳"
+            unit={copy.stats[2].unit}
+            label={copy.stats[2].label}
             href="#performance"
           />
           <StatItem
             value={PERF_STATS.sshThroughputGainPct}
             decimals={1}
             prefix="-"
-            unit="%"
-            label="对比上游 alacritty 网格耗时"
+            unit={copy.stats[3].unit}
+            label={copy.stats[3].label}
             href="#performance"
           />
         </motion.div>

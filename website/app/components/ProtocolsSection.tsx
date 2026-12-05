@@ -17,12 +17,14 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import {
-  PROTOCOL_CATEGORIES,
-  PROTOCOLS,
-  type ProtocolCategory,
-  type ProtocolEngine,
-} from "../data/portus";
+  getProtocolCategoryOptions,
+  getProtocols,
+  SITE_COPY,
+  type LocalizedProtocolCategory,
+  type LocalizedProtocolEngine,
+} from "../data/i18n";
 import { SELECT_PROTOCOL_EVENT } from "./CommandPalette";
+import { useLocale } from "./LocaleContext";
 import { EASE, SectionHeading } from "./motion/primitives";
 
 const SIZE = 540;
@@ -47,13 +49,18 @@ function polar(angleDeg: number, r: number) {
   return { x: C + r * Math.cos(a), y: C + r * Math.sin(a) };
 }
 
-function matchesCategory(engine: ProtocolEngine, category: ProtocolCategory) {
-  return category === "全部" || engine.category === category;
+function matchesCategory(engine: LocalizedProtocolEngine, category: LocalizedProtocolCategory) {
+  return category === "all" || engine.categoryKey === category;
 }
 
 export function ProtocolsSection() {
-  const [category, setCategory] = useState<ProtocolCategory>("全部");
-  const [selected, setSelected] = useState<string>(PROTOCOLS[0].id);
+  const locale = useLocale();
+  const copy = SITE_COPY[locale].protocols;
+  const protocols = useMemo(() => getProtocols(locale), [locale]);
+  const categories = useMemo(() => getProtocolCategoryOptions(locale), [locale]);
+
+  const [category, setCategory] = useState<LocalizedProtocolCategory>("all");
+  const [selected, setSelected] = useState<string>(protocols[0].id);
   const [hovered, setHovered] = useState<string | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   const hubRef = useRef<SVGSVGElement>(null);
@@ -61,22 +68,22 @@ export function ProtocolsSection() {
   const reduce = useReducedMotion();
 
   const filtered = useMemo(
-    () => PROTOCOLS.filter((d) => matchesCategory(d, category)),
-    [category],
+    () => protocols.filter((d) => matchesCategory(d, category)),
+    [protocols, category],
   );
 
   const activeId = hovered ?? selected;
-  const active = PROTOCOLS.find((d) => d.id === activeId) ?? PROTOCOLS[0];
-  const activeIndex = PROTOCOLS.findIndex((d) => d.id === active.id);
+  const active = protocols.find((d) => d.id === activeId) ?? protocols[0];
+  const activeIndex = protocols.findIndex((d) => d.id === active.id);
   const ActiveIcon = PROTOCOL_ICONS[active.id] ?? Terminal;
 
   const select = useCallback((id: string) => setSelected(id), []);
 
-  const changeCategory = (next: ProtocolCategory) => {
+  const changeCategory = (next: LocalizedProtocolCategory) => {
     setCategory(next);
-    const stillVisible = PROTOCOLS.some((d) => d.id === selected && matchesCategory(d, next));
+    const stillVisible = protocols.some((d) => d.id === selected && matchesCategory(d, next));
     if (!stillVisible) {
-      const first = PROTOCOLS.find((d) => matchesCategory(d, next));
+      const first = protocols.find((d) => matchesCategory(d, next));
       if (first) setSelected(first.id);
     }
   };
@@ -85,14 +92,14 @@ export function ProtocolsSection() {
     function onSelect(e: Event) {
       const detail = (e as CustomEvent<{ id?: string }>).detail;
       if (!detail?.id) return;
-      const found = PROTOCOLS.find((d) => d.id === detail.id);
+      const found = protocols.find((d) => d.id === detail.id);
       if (!found) return;
-      setCategory("全部");
+      setCategory("all");
       setSelected(found.id);
     }
     window.addEventListener(SELECT_PROTOCOL_EVENT, onSelect);
     return () => window.removeEventListener(SELECT_PROTOCOL_EVENT, onSelect);
-  }, []);
+  }, [protocols]);
 
   useEffect(() => {
     if (!hubInView || hovered) return;
@@ -113,7 +120,7 @@ export function ProtocolsSection() {
     if (next) setSelected(next.id);
   };
 
-  const n = PROTOCOLS.length;
+  const n = protocols.length;
 
   return (
     <section
@@ -124,24 +131,27 @@ export function ProtocolsSection() {
       <div className="mx-auto max-w-6xl px-4 sm:px-6 lg:px-8">
         <div className="flex flex-col justify-between gap-6 lg:flex-row lg:items-end">
           <SectionHeading
-            kicker="Built-in Native Engines"
+            kicker={copy.kicker}
             title={
               <>
-                多协议与工作区引擎，<span className="text-zinc-400 dark:text-zinc-500">开箱即连</span>
+                {copy.titleLead}
+                <span className="text-zinc-400 dark:text-zinc-500">{copy.titleMuted}</span>
               </>
             }
-            desc="从异步 SSH 跳板机到 SFTP 四路并发、Docker 日志流与串口 Console，全部静态编译进单个二进制。"
+            desc={copy.desc}
           />
           <div className="flex flex-wrap gap-1 rounded-xl border border-zinc-900/[0.08] bg-white p-1 dark:border-white/[0.08] dark:bg-white/[0.03] lg:shrink-0">
-            {(["全部", ...PROTOCOL_CATEGORIES] as ProtocolCategory[]).map((c) => {
-              const isActive = c === category;
+            {categories.map((c) => {
+              const isActive = c.id === category;
               const count =
-                c === "全部" ? PROTOCOLS.length : PROTOCOLS.filter((d) => d.category === c).length;
+                c.id === "all"
+                  ? protocols.length
+                  : protocols.filter((d) => d.categoryKey === c.id).length;
               return (
                 <button
-                  key={c}
+                  key={c.id}
                   type="button"
-                  onClick={() => changeCategory(c)}
+                  onClick={() => changeCategory(c.id)}
                   aria-pressed={isActive}
                   className={`relative whitespace-nowrap rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors ${
                     isActive
@@ -157,7 +167,7 @@ export function ProtocolsSection() {
                     />
                   ) : null}
                   <span className="relative">
-                    {c}
+                    {c.label}
                     <span
                       className={`ml-1 font-mono text-[10px] ${
                         isActive ? "opacity-80" : "text-zinc-400 dark:text-zinc-500"
@@ -180,7 +190,7 @@ export function ProtocolsSection() {
               viewBox={`0 0 ${SIZE} ${SIZE}`}
               className="mx-auto w-full max-w-[520px]"
               role="group"
-              aria-label="Portus 协议与引擎星环"
+              aria-label={copy.svgAria}
               onMouseLeave={() => setHovered(null)}
             >
               <defs>
@@ -197,7 +207,6 @@ export function ProtocolsSection() {
                 </filter>
               </defs>
 
-              {/* Subtle orbital reference rings */}
               <circle
                 cx={C}
                 cy={C}
@@ -223,8 +232,7 @@ export function ProtocolsSection() {
                 filter="url(#pt-hub-glow)"
               />
 
-              {/* Spokes */}
-              {PROTOCOLS.map((engine, i) => {
+              {protocols.map((engine, i) => {
                 const angle = -90 + (i * 360) / n;
                 const s = polar(angle, CORE_R + 12);
                 const e = polar(angle, RADIUS - NODE_R - 6);
@@ -267,7 +275,6 @@ export function ProtocolsSection() {
                 );
               })}
 
-              {/* Core */}
               <g>
                 <circle
                   cx={C}
@@ -319,8 +326,7 @@ export function ProtocolsSection() {
                 </text>
               </g>
 
-              {/* Nodes */}
-              {PROTOCOLS.map((engine, i) => {
+              {protocols.map((engine, i) => {
                 const angle = -90 + (i * 360) / n;
                 const p = polar(angle, RADIUS);
                 const isActive = engine.id === active.id;
@@ -331,7 +337,7 @@ export function ProtocolsSection() {
                     <motion.g
                       role="button"
                       tabIndex={0}
-                      aria-label={`${engine.name}，${engine.badge}`}
+                      aria-label={`${engine.name} — ${engine.badge}`}
                       aria-pressed={engine.id === selected}
                       className="cursor-pointer outline-none"
                       initial={{ scale: 0.7, opacity: 0 }}
@@ -403,7 +409,6 @@ export function ProtocolsSection() {
             </svg>
           </div>
 
-          {/* Inspector Card */}
           <div className="lg:col-span-5">
             <div className="surface-card relative flex min-h-[348px] flex-col justify-between overflow-hidden rounded-2xl p-6">
               <AnimatePresence mode="wait" initial={false}>
@@ -465,7 +470,7 @@ export function ProtocolsSection() {
                   <button
                     type="button"
                     onClick={() => step(-1)}
-                    aria-label="上一个模块"
+                    aria-label={copy.prevAria}
                     className="flex h-8 w-8 items-center justify-center rounded-lg border border-zinc-900/10 bg-white text-zinc-600 transition hover:bg-zinc-50 hover:text-zinc-950 dark:border-white/10 dark:bg-white/[0.04] dark:text-zinc-300 dark:hover:bg-white/10 dark:hover:text-white"
                   >
                     <ChevronLeft className="h-4 w-4" />
@@ -473,7 +478,7 @@ export function ProtocolsSection() {
                   <button
                     type="button"
                     onClick={() => step(1)}
-                    aria-label="下一个模块"
+                    aria-label={copy.nextAria}
                     className="flex h-8 w-8 items-center justify-center rounded-lg border border-zinc-900/10 bg-white text-zinc-600 transition hover:bg-zinc-50 hover:text-zinc-950 dark:border-white/10 dark:bg-white/[0.04] dark:text-zinc-300 dark:hover:bg-white/10 dark:hover:text-white"
                   >
                     <ChevronRight className="h-4 w-4" />
@@ -483,7 +488,7 @@ export function ProtocolsSection() {
             </div>
 
             <p className="mt-3 text-xs leading-relaxed text-zinc-500 dark:text-zinc-500">
-              内置异步 russh 引擎、256 KiB 四路并发 SFTP 与有界 Tokio 工作池；使用 Mosh 时协同本机可执行 mosh 客户端。
+              {copy.footnote}
             </p>
           </div>
         </div>
@@ -506,7 +511,7 @@ export function ProtocolsSection() {
                   </div>
                 </div>
                 <p className="mt-3 text-xs leading-relaxed text-zinc-600 dark:text-zinc-400">
-                  {engine.capabilities[0]}；{engine.capabilities[1]}。
+                  {engine.capabilities[0]} — {engine.capabilities[1]}
                 </p>
               </div>
             );
