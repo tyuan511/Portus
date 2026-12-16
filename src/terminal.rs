@@ -264,14 +264,6 @@ pub struct TerminalSession {
 }
 
 impl TerminalSession {
-    pub fn local(
-        config: TerminalConfig,
-        shell: &ShellSettings,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        Self::local_with_cwd(config, shell, None, cx)
-    }
-
     pub fn local_with_cwd(
         config: TerminalConfig,
         shell: &ShellSettings,

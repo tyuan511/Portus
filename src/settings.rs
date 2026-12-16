@@ -1144,7 +1144,10 @@ impl SavedHostRef {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SavedPane {
-    Local,
+    Local {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+    },
     Host { host: SavedHostRef },
 }
 
@@ -1490,7 +1493,9 @@ mod tests {
             tabs: vec![
                 SavedTab::Terminal {
                     panes: vec![
-                        SavedPane::Local,
+                        SavedPane::Local {
+                            cwd: Some("/tmp/portus-project".into()),
+                        },
                         SavedPane::Host {
                             host: SavedHostRef::from_host(&saved_host),
                         },
@@ -1513,6 +1518,18 @@ mod tests {
         assert_eq!(loaded.tabs.len(), 2);
         assert_eq!(loaded.active, 1);
         assert!(!loaded.in_vault);
+        let SavedTab::Terminal {
+            panes: first_panes, ..
+        } = &loaded.tabs[0]
+        else {
+            panic!("expected terminal tab");
+        };
+        assert_eq!(
+            first_panes[0],
+            SavedPane::Local {
+                cwd: Some("/tmp/portus-project".into())
+            }
+        );
 
         // Saved host resolves from current settings; deleted host returns None.
         assert_eq!(

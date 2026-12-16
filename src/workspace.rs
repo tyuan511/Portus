@@ -869,11 +869,16 @@ impl Workspace {
                 panes: tab
                     .panes
                     .iter()
-                    .map(|pane| match pane.terminal.read(cx).host_profile() {
-                        Some(host) => SavedPane::Host {
-                            host: SavedHostRef::from_host(host),
-                        },
-                        None => SavedPane::Local,
+                    .map(|pane| {
+                        let session = pane.terminal.read(cx);
+                        match session.host_profile() {
+                            Some(host) => SavedPane::Host {
+                                host: SavedHostRef::from_host(host),
+                            },
+                            None => SavedPane::Local {
+                                cwd: session.cwd().map(str::to_owned),
+                            },
+                        }
                     })
                     .collect(),
                 active_pane: tab.active_pane,
@@ -926,10 +931,11 @@ impl Workspace {
             let mut restored_panes = Vec::new();
             for pane in panes {
                 let terminal = match pane {
-                    SavedPane::Local => {
+                    SavedPane::Local { cwd } => {
                         let cfg = terminal_config.clone();
                         let shell = self.settings.read(cx).current.shell.clone();
-                        cx.new(|cx| TerminalSession::local(cfg, &shell, cx))
+                        let preferred_cwd = cwd.map(PathBuf::from);
+                        cx.new(|cx| TerminalSession::local_with_cwd(cfg, &shell, preferred_cwd, cx))
                     }
                     SavedPane::Host { host } => {
                         let settings = &self.settings.read(cx).current;
@@ -1059,6 +1065,7 @@ impl Workspace {
                         this.sync_file_drawer(window, cx);
                     }
                     this.sync_agent_bus(cx);
+                    this.save_session(cx);
                     cx.notify();
                 }
                 TerminalSessionEvent::SshConnected => {
@@ -4081,6 +4088,7 @@ impl Workspace {
             .w(px(204.))
             .flex_shrink_0()
             .h_full()
+            .bg(colors.content_bg(self.opacity))
             .p(px(8.))
             .pr_0()
             .flex()

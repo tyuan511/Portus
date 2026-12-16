@@ -85,7 +85,12 @@ mod tests {
         let writer = SessionWriter::start(dir.path().to_owned());
         let tabs = vec![
             SavedTab::Terminal {
-                panes: vec![SavedPane::Local, SavedPane::Local],
+                panes: vec![
+                    SavedPane::Local {
+                        cwd: Some("/tmp/one".into()),
+                    },
+                    SavedPane::Local { cwd: None },
+                ],
                 active_pane: 1,
             };
             4
