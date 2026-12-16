@@ -5,10 +5,10 @@ use std::{
 };
 
 use gpui_kit::{
-    App, AppContext as _, Focusable as _, IntoElement, ParentElement as _, SharedString,
-    Styled as _, Subscription, Window,
+    App, AppContext as _, Focusable as _, FontWeight, IntoElement, ParentElement as _,
+    SharedString, Styled as _, Subscription, Window,
     component::{
-        Sizable as _, WindowExt as _,
+        ActiveTheme as _, Sizable as _, WindowExt as _,
         button::{Button, ButtonVariants as _},
         input::{Input, InputEvent, InputState},
         notification::{Notification, NotificationType},
@@ -18,10 +18,12 @@ use gpui_kit::{
 use tokio::sync::oneshot;
 
 use crate::icons::Icon;
+use crate::mcp::McpPendingApprovalView;
 use crate::settings::Language;
 use crate::ssh::{SshPrompt, SshPromptKind};
 
 struct SshPromptNotification;
+struct McpApprovalNotification;
 struct TransientToast;
 struct UpdateNotification;
 
@@ -323,4 +325,131 @@ pub fn push_ssh_prompt(
 
     window.push_notification(note, cx);
     enter_sub
+}
+
+fn truncate_preview(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
+pub fn push_mcp_approval(
+    req: &McpPendingApprovalView,
+    language: Language,
+    on_resolve: impl Fn(u64, bool, &mut Window, &mut App) + 'static,
+    on_view: impl Fn(&mut Window, &mut App) + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let req_id = req.id;
+    let route_label = format!("{} → {} ({})", req.client, req.host, req.tool);
+    let cmd_preview = format!("$ {}", truncate_preview(&req.cmd, 110));
+    let reason = req.reason.clone();
+    let on_resolve = Rc::new(on_resolve);
+    let on_view = Rc::new(on_view);
+    let view_label = language.text("Details", "查看");
+    let deny_label = language.text("Deny", "拒绝");
+    let approve_label = language.text("Approve", "批准执行");
+
+    let note = Notification::new()
+        .id1::<McpApprovalNotification>(("mcp-approval", req_id as usize))
+        .with_type(NotificationType::Warning)
+        .title(language.text("MCP Approval Needed", "MCP 命令待审批"))
+        .autohide(false)
+        .content(move |_, _, cx| {
+            let on_deny = on_resolve.clone();
+            let on_approve = on_resolve.clone();
+            let on_view = on_view.clone();
+
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(7.))
+                .pt(px(2.))
+                .w_full()
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(cx.theme().foreground)
+                        .child(route_label.clone()),
+                )
+                .child(
+                    div()
+                        .px(px(8.))
+                        .py(px(5.))
+                        .rounded(px(6.))
+                        .bg(cx.theme().secondary)
+                        .text_size(px(11.5))
+                        .text_color(cx.theme().foreground)
+                        .child(cmd_preview.clone()),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(reason.clone()),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.))
+                        .pt(px(2.))
+                        .child(
+                            Button::new(("mcp-note-view", req_id as usize))
+                                .ghost()
+                                .xsmall()
+                                .h(px(24.))
+                                .px(px(6.))
+                                .label(view_label)
+                                .on_click(cx.listener(move |note, _, window, cx| {
+                                    on_view(window, cx);
+                                    note.dismiss(window, cx);
+                                })),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    Button::new(("mcp-note-deny", req_id as usize))
+                                        .danger()
+                                        .xsmall()
+                                        .h(px(24.))
+                                        .px(px(8.))
+                                        .label(deny_label)
+                                        .on_click(cx.listener(move |note, _, window, cx| {
+                                            on_deny(req_id, false, window, cx);
+                                            note.dismiss(window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new(("mcp-note-approve", req_id as usize))
+                                        .primary()
+                                        .xsmall()
+                                        .h(px(24.))
+                                        .px(px(8.))
+                                        .label(approve_label)
+                                        .on_click(cx.listener(move |note, _, window, cx| {
+                                            on_approve(req_id, true, window, cx);
+                                            note.dismiss(window, cx);
+                                        })),
+                                ),
+                        ),
+                )
+                .into_any_element()
+        });
+
+    window.push_notification(note, cx);
+}
+
+pub fn dismiss_mcp_approval(id: u64, window: &mut Window, cx: &mut App) {
+    window.remove_notification1::<McpApprovalNotification>(("mcp-approval", id as usize), cx);
 }

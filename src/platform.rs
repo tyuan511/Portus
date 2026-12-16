@@ -300,10 +300,41 @@ pub fn is_app_active() -> bool {
     true
 }
 
+/// Requests macOS Dock attention (single informational bounce) when Portus is
+/// not currently the active foreground application.
+#[cfg(target_os = "macos")]
+pub fn request_user_attention() {
+    use objc2::{MainThreadMarker, msg_send, runtime::AnyObject};
+    use objc2_app_kit::NSApplication;
+
+    const NS_INFORMATIONAL_REQUEST: isize = 10;
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    if !app.isActive() {
+        let obj: &AnyObject = &app;
+        let _: isize = unsafe { msg_send![obj, requestUserAttention: NS_INFORMATIONAL_REQUEST] };
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn request_user_attention() {}
+
 /// Sends a non-blocking macOS desktop notification via `osascript` so it works
 /// reliably in both `.app` bundles and unsigned `cargo run` dev sessions.
 #[cfg(target_os = "macos")]
 pub fn send_os_notification(title: &str, body: &str) {
+    send_os_notification_inner(title, body, None);
+}
+
+#[cfg(target_os = "macos")]
+pub fn send_os_notification_with_sound(title: &str, body: &str, sound: &str) {
+    send_os_notification_inner(title, body, Some(sound));
+}
+
+#[cfg(target_os = "macos")]
+fn send_os_notification_inner(title: &str, body: &str, sound: Option<&str>) {
     fn escape_applescript(input: &str) -> String {
         input
             .replace('\\', "\\\\")
@@ -315,11 +346,14 @@ pub fn send_os_notification(title: &str, body: &str) {
     if body.is_empty() && title.is_empty() {
         return;
     }
-    let script = if title.is_empty() {
+    let mut script = if title.is_empty() {
         format!("display notification \"{body}\" with title \"Portus\"")
     } else {
         format!("display notification \"{body}\" with title \"{title}\"")
     };
+    if let Some(sound) = sound.filter(|s| !s.trim().is_empty()) {
+        script.push_str(&format!(" sound name \"{}\"", escape_applescript(sound)));
+    }
     std::thread::spawn(move || {
         let _ = std::process::Command::new("osascript")
             .arg("-e")
@@ -330,6 +364,9 @@ pub fn send_os_notification(title: &str, body: &str) {
 
 #[cfg(not(target_os = "macos"))]
 pub fn send_os_notification(_title: &str, _body: &str) {}
+
+#[cfg(not(target_os = "macos"))]
+pub fn send_os_notification_with_sound(_title: &str, _body: &str, _sound: &str) {}
 
 /// Opens an `http://`, `https://`, or `mailto:` URL in the user's default app.
 pub fn open_external_url(url: &str) -> bool {

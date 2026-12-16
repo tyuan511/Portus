@@ -222,11 +222,8 @@ pub struct McpSnapshot {
 #[derive(Clone, Debug)]
 pub enum McpUiEvent {
     Changed,
-    ApprovalRequested {
-        client: String,
-        host: String,
-        cmd: String,
-    },
+    ApprovalRequested(McpPendingApprovalView),
+    ApprovalResolved { id: u64 },
 }
 
 struct ActiveSessionEntry {

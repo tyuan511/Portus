@@ -145,18 +145,21 @@ impl McpMonitor {
             );
             id
         };
-        self.emit(McpUiEvent::ApprovalRequested {
-            client: view.client.clone(),
-            host: view.host.clone(),
-            cmd: view.cmd.clone(),
-        });
+        self.emit(McpUiEvent::ApprovalRequested(view));
         self.emit(McpUiEvent::Changed);
 
         let approved = matches!(rx.recv_timeout(timeout), Ok(true));
         if !approved {
             // Answered entries are removed by resolve_approval; drop timed-out ones.
-            self.lock().pending_approvals.retain(|p| p.view.id != id);
-            self.emit(McpUiEvent::Changed);
+            let mut inner = self.lock();
+            let before = inner.pending_approvals.len();
+            inner.pending_approvals.retain(|p| p.view.id != id);
+            let removed = inner.pending_approvals.len() != before;
+            drop(inner);
+            if removed {
+                self.emit(McpUiEvent::ApprovalResolved { id });
+                self.emit(McpUiEvent::Changed);
+            }
         }
         json!({ "ok": true, "approved": approved })
     }
@@ -238,7 +241,7 @@ impl McpMonitor {
 
     /// Adds a fake request so the approval queue can be tried without a client.
     pub fn simulate_approval(&self, language: crate::settings::Language) {
-        let (client, host, cmd) = {
+        let view = {
             let mut inner = self.lock();
             let samples = [
                 (
@@ -270,25 +273,26 @@ impl McpMonitor {
             let id = inner.next_approval_id;
             let (client, cmd, reason) = samples[(id as usize - 1) % samples.len()];
             let now = crate::mcp::format_hms_now();
+            let view = McpPendingApprovalView {
+                id,
+                client: client.to_owned(),
+                host: "prod-api-01".to_owned(),
+                session_id: format!("sess_sim{id}"),
+                tool: "execute_command".to_owned(),
+                cmd: cmd.to_owned(),
+                reason: reason.to_owned(),
+                time: now,
+            };
             inner.pending_approvals.insert(
                 0,
                 PendingApproval {
-                    view: McpPendingApprovalView {
-                        id,
-                        client: client.to_owned(),
-                        host: "prod-api-01".to_owned(),
-                        session_id: format!("sess_sim{id}"),
-                        tool: "execute_command".to_owned(),
-                        cmd: cmd.to_owned(),
-                        reason: reason.to_owned(),
-                        time: now,
-                    },
+                    view: view.clone(),
                     responder: None,
                 },
             );
-            (client.to_owned(), "prod-api-01".to_owned(), cmd.to_owned())
+            view
         };
-        self.emit(McpUiEvent::ApprovalRequested { client, host, cmd });
+        self.emit(McpUiEvent::ApprovalRequested(view));
         self.emit(McpUiEvent::Changed);
     }
 
@@ -303,6 +307,7 @@ impl McpMonitor {
         };
         // A server that already gave up just drops the reply.
         let _ = entry.responder.map(|tx| tx.send(approved));
+        self.emit(McpUiEvent::ApprovalResolved { id });
         self.emit(McpUiEvent::Changed);
         Some(entry.view)
     }

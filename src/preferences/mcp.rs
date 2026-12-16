@@ -152,7 +152,6 @@ impl McpPage {
         }
     }
 
-    #[allow(dead_code)]
     pub fn open_sessions_tab(&mut self, cx: &mut Context<Self>) {
         self.sub_tab = McpSubTab::Sessions;
         self.stop_replay();
@@ -349,6 +348,18 @@ impl McpPage {
         let next = !self.store.read(cx).current.mcp.mask_secrets;
         let res = self.store.update(cx, |store, cx| {
             let r = store.update(|s| s.mcp.mask_secrets = next);
+            cx.notify();
+            r
+        });
+        if let Err(err) = res {
+            crate::notify::error(err, window, cx);
+        }
+    }
+
+    fn toggle_notify_on_approval(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = !self.store.read(cx).current.mcp.notify_on_approval;
+        let res = self.store.update(cx, |store, cx| {
+            let r = store.update(|s| s.mcp.notify_on_approval = next);
             cx.notify();
             r
         });
@@ -1403,6 +1414,8 @@ impl McpPage {
                         div()
                             .px(px(14.))
                             .py(px(11.))
+                            .border_b_1()
+                            .border_color(colors.hairline())
                             .flex()
                             .items_center()
                             .justify_between()
@@ -1436,6 +1449,46 @@ impl McpPage {
                                 toggle_switch("mcp-mask-sw", settings.mcp.mask_secrets, colors)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.toggle_mask_secrets(window, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px(px(14.))
+                            .py(px(11.))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(colors.foreground))
+                                            .child(language.text(
+                                                "Approval Notifications & Desktop Alerts",
+                                                "MCP 待审批弹窗与系统桌面通知",
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(rgb(colors.secondary))
+                                            .child(language.text(
+                                                "Show persistent actionable in-app alerts, plus macOS notification & Dock bounce when in background",
+                                                "有待审批请求时弹出带批准/拒绝按钮的应用内常驻通知，并在后台时发送系统桌面通知与 Dock 提醒",
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                toggle_switch("mcp-notify-sw", settings.mcp.notify_on_approval, colors)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_notify_on_approval(window, cx);
                                     })),
                             ),
                     ),

@@ -551,6 +551,13 @@ impl Preferences {
         cx.notify();
     }
 
+    pub fn open_mcp_approvals_tab(&mut self, cx: &mut Context<Self>) {
+        self.active_tab = SettingsTab::Mcp;
+        self.recording_shortcut_id = None;
+        self.mcp_page.update(cx, |mcp, cx| mcp.open_sessions_tab(cx));
+        cx.notify();
+    }
+
     fn select_theme(&mut self, choice: Theme, window: &mut Window, cx: &mut Context<Self>) {
         self.theme_mode = choice.mode();
         match self.theme_mode {

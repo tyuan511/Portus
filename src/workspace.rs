@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
@@ -235,6 +235,7 @@ pub struct Workspace {
     selected_group: Option<String>,
     tabs: Vec<Tab>,
     active: usize,
+    last_local_cwd: Option<PathBuf>,
     next_tab: u64,
     tab_scroll: ScrollHandle,
     dragging_tab_id: Option<u64>,
@@ -266,6 +267,7 @@ pub struct Workspace {
     docker_logs: Option<DockerLogsState>,
     telemetry_open: bool,
     monitored_terminal: Option<Entity<TerminalSession>>,
+    last_window_width: Pixels,
     theme: Theme,
     font_family: String,
     language: Language,
@@ -299,8 +301,15 @@ impl Workspace {
         window.defer(cx, move |window, cx| {
             apply_window_style(window, opacity, dark, cx)
         });
-        let window_bounds = cx.observe_window_bounds(window, |_this, window, _| {
+        let initial_width = window.bounds().size.width;
+        let window_bounds = cx.observe_window_bounds(window, |this, window, cx| {
             hide_traffic_lights(window);
+            let width = window.bounds().size.width;
+            if width != this.last_window_width {
+                this.last_window_width = width;
+                this.scroll_active_tab_into_view();
+                cx.notify();
+            }
         });
         let settings_updates = cx.observe_in(&settings, window, |this, settings, window, cx| {
             let saved = settings.read(cx).current.clone();
@@ -388,20 +397,54 @@ impl Workspace {
         .detach();
         cx.spawn_in(window, async move |ws, cx| {
             while let Ok(ev) = mcp_rx.recv().await {
+                let ws_for_action = ws.clone();
                 let _ = cx.update(|window, cx| {
                     let _ = ws.update(cx, |this, cx| {
                         match ev {
                             McpUiEvent::Changed => {}
-                            McpUiEvent::ApprovalRequested { client, host, cmd } => {
-                                let lang = this.language;
-                                crate::notify::warning(
-                                    format!(
-                                        "{} {client} → {host}: {cmd}",
-                                        lang.text("MCP approval needed:", "MCP 待审批：")
-                                    ),
-                                    window,
-                                    cx,
-                                );
+                            McpUiEvent::ApprovalRequested(req) => {
+                                let (lang, notify_enabled) = {
+                                    let saved = &this.settings.read(cx).current;
+                                    (saved.language, saved.mcp.notify_on_approval)
+                                };
+                                if notify_enabled {
+                                    if !crate::platform::is_app_active()
+                                        || !window.is_window_active()
+                                    {
+                                        let title = lang.text(
+                                            "Portus · MCP Approval Needed",
+                                            "Portus · MCP 命令待审批",
+                                        );
+                                        let body =
+                                            format!("{} → {}: {}", req.client, req.host, req.cmd);
+                                        crate::platform::send_os_notification_with_sound(
+                                            title, &body, "Glass",
+                                        );
+                                        crate::platform::request_user_attention();
+                                    }
+                                    let ws_resolve = ws_for_action.clone();
+                                    let ws_view = ws_for_action.clone();
+                                    crate::notify::push_mcp_approval(
+                                        &req,
+                                        lang,
+                                        move |id, approved, window, cx| {
+                                            let _ = ws_resolve.update(cx, |ws, cx| {
+                                                ws.resolve_mcp_approval(id, approved, window, cx);
+                                            });
+                                        },
+                                        move |window, cx| {
+                                            let _ = ws_view.update(cx, |ws, cx| {
+                                                ws.open_mcp_approvals(window, cx);
+                                            });
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                }
+                                this.scroll_active_tab_into_view();
+                            }
+                            McpUiEvent::ApprovalResolved { id } => {
+                                crate::notify::dismiss_mcp_approval(id, window, cx);
                             }
                         }
                         if let Some(preferences) = &this.preferences {
@@ -696,6 +739,7 @@ impl Workspace {
             selected_group: None,
             tabs: Vec::new(),
             active: 0,
+            last_local_cwd: None,
             next_tab: 1,
             tab_scroll: ScrollHandle::new(),
             dragging_tab_id: None,
@@ -727,6 +771,7 @@ impl Workspace {
             docker_logs: None,
             telemetry_open: false,
             monitored_terminal: None,
+            last_window_width: initial_width,
             theme,
             font_family,
             language,
@@ -743,6 +788,15 @@ impl Workspace {
         };
         this.restore_session(window, cx);
         this.sync_agent_bus(cx);
+        if !this.in_vault && !this.tabs.is_empty() {
+            let ws_init = cx.entity().downgrade();
+            window.on_next_frame(move |_, cx| {
+                let _ = ws_init.update(cx, |this, cx| {
+                    this.scroll_active_tab_into_view();
+                    cx.notify();
+                });
+            });
+        }
         this
     }
 
@@ -843,6 +897,7 @@ impl Workspace {
         if !self.tabs.is_empty() {
             self.active = saved.active.min(self.tabs.len() - 1);
             self.in_vault = saved.in_vault;
+            self.sync_last_local_cwd(cx);
             if !self.in_vault {
                 self.restore_active_focus(window, cx);
                 self.sync_file_drawer(window, cx);
@@ -857,12 +912,75 @@ impl Workspace {
         id
     }
 
+    fn scroll_active_tab_into_view(&self) {
+        if !self.in_vault && self.active < self.tabs.len() {
+            self.tab_scroll.scroll_to_item(self.active);
+        }
+    }
+
+    fn on_tail_tab_drag_move(
+        &mut self,
+        event: &DragMoveEvent<DraggedTab>,
+        cx: &mut Context<Self>,
+    ) {
+        if !event.bounds.contains(&event.event.position) {
+            return;
+        }
+        let dragged_id = event.drag(cx).tab_id;
+        let next_target = self
+            .tabs
+            .last()
+            .and_then(|last| self.tab_drop_target_for(dragged_id, last.id, true));
+        if self.tab_drop_target != next_target || self.dragging_tab_id != Some(dragged_id) {
+            self.dragging_tab_id = Some(dragged_id);
+            self.tab_drop_target = next_target;
+            cx.notify();
+        }
+    }
+
+    fn on_tail_tab_drop(&mut self, drag: &DraggedTab, cx: &mut Context<Self>) {
+        if let Some(last_id) = self.tabs.last().map(|t| t.id) {
+            self.reorder_tab(drag.tab_id, last_id, true, cx);
+        } else {
+            self.dragging_tab_id = None;
+            self.tab_drop_target = None;
+            cx.notify();
+        }
+    }
+
     fn active_terminal(&self) -> Option<Entity<TerminalSession>> {
         let tab = self.tabs.get(self.active)?;
         tab.panes
             .get(tab.active_pane)
             .or_else(|| tab.panes.first())
             .map(|p| p.terminal.clone())
+    }
+
+    fn active_local_cwd(&self, cx: &App) -> Option<PathBuf> {
+        let terminal = self.active_terminal()?;
+        let session = terminal.read(cx);
+        if session.is_ssh() {
+            return None;
+        }
+        resolve_new_local_tab_cwd(session.cwd(), None)
+    }
+
+    fn sync_last_local_cwd(&mut self, cx: &App) {
+        if let Some(cwd) = self.active_local_cwd(cx) {
+            self.last_local_cwd = Some(cwd);
+        }
+    }
+
+    fn preferred_new_local_tab_cwd(&self, cx: &App) -> Option<PathBuf> {
+        let active_cwd = self.active_terminal().and_then(|terminal| {
+            let session = terminal.read(cx);
+            if session.is_ssh() {
+                None
+            } else {
+                session.cwd().map(str::to_owned)
+            }
+        });
+        resolve_new_local_tab_cwd(active_cwd.as_deref(), self.last_local_cwd.as_deref())
     }
 
     fn make_pane(
@@ -878,6 +996,7 @@ impl Workspace {
                 }
                 TerminalSessionEvent::CwdChanged => {
                     if this.active_terminal().is_some_and(|a| a == *term) {
+                        this.sync_last_local_cwd(cx);
                         this.sync_file_drawer(window, cx);
                     }
                     this.sync_agent_bus(cx);
@@ -940,6 +1059,7 @@ impl Workspace {
             crate::platform::send_os_notification(&display_title, &body);
         }
         self.sync_agent_bus(cx);
+        self.scroll_active_tab_into_view();
         cx.notify();
     }
 
@@ -1049,9 +1169,11 @@ impl Workspace {
                     t.clear_attention(cx);
                     t.focus_handle().focus(window, cx);
                 });
+                self.sync_last_local_cwd(cx);
                 self.sync_file_drawer(window, cx);
                 self.sync_agent_bus(cx);
                 self.save_session(cx);
+                self.scroll_active_tab_into_view();
                 cx.notify();
                 return;
             }
@@ -1080,7 +1202,9 @@ impl Workspace {
             self.in_vault = false;
             self.telemetry_open = false;
             terminal.read(cx).focus_handle().focus(window, cx);
+            self.sync_last_local_cwd(cx);
             self.sync_file_drawer(window, cx);
+            self.scroll_active_tab_into_view();
         }
         self.sync_agent_bus(cx);
         self.save_session(cx);
@@ -1088,7 +1212,8 @@ impl Workspace {
     }
 
     fn spawn_local_tab(&mut self, activate: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.spawn_local_tab_in_cwd(None, activate, window, cx);
+        let cwd = self.preferred_new_local_tab_cwd(cx);
+        self.spawn_local_tab_in_cwd(cwd, activate, window, cx);
     }
 
     fn new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1125,9 +1250,11 @@ impl Workspace {
         self.in_vault = false;
         self.telemetry_open = false;
         terminal.read(cx).focus_handle().focus(window, cx);
+        self.sync_last_local_cwd(cx);
         self.sync_file_drawer(window, cx);
         self.sync_agent_bus(cx);
         self.save_session(cx);
+        self.scroll_active_tab_into_view();
         cx.notify();
     }
 
@@ -1173,6 +1300,7 @@ impl Workspace {
             *active_pane = panes.len() - 1;
         }
         new_term.read(cx).focus_handle().focus(window, cx);
+        self.sync_last_local_cwd(cx);
         self.sync_agent_bus(cx);
         self.save_session(cx);
         cx.notify();
@@ -1197,6 +1325,7 @@ impl Workspace {
             if let Some(first) = panes.first() {
                 first.terminal.read(cx).focus_handle().focus(window, cx);
             }
+            self.sync_last_local_cwd(cx);
             self.sync_agent_bus(cx);
             self.save_session(cx);
             cx.notify();
@@ -1263,6 +1392,8 @@ impl Workspace {
             } else {
                 self.active = 0;
                 self.in_vault = false;
+                self.sync_last_local_cwd(cx);
+                self.scroll_active_tab_into_view();
             }
         }
         if let Some(terminal) = self.active_terminal() {
@@ -1764,6 +1895,43 @@ impl Workspace {
         self.open_vault(VaultSection::Settings, window, cx);
     }
 
+    pub fn open_mcp_approvals(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_preferences(window, cx)
+            .update(cx, |p, cx| p.open_mcp_approvals_tab(cx));
+        self.open_vault(VaultSection::Settings, window, cx);
+    }
+
+    pub(crate) fn resolve_mcp_approval(
+        &mut self,
+        id: u64,
+        approved: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let language = self.language;
+        if let Some(req) = self.mcp_monitor.resolve_approval(id, approved) {
+            let msg = if approved {
+                format!(
+                    "{} {} ({})",
+                    language.text("Approved command for", "已批准执行："),
+                    req.client,
+                    req.host
+                )
+            } else {
+                format!(
+                    "{} {}",
+                    language.text("Denied request from", "已拒绝请求："),
+                    req.client
+                )
+            };
+            crate::notify::info(msg, window, cx);
+        }
+        if let Some(preferences) = &self.preferences {
+            preferences.update(cx, |p, cx| p.notify_mcp(cx));
+        }
+        cx.notify();
+    }
+
     pub fn open_updates_and_check(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_updates(window, cx);
         self.updater.check_for_updates(false);
@@ -1806,9 +1974,11 @@ impl Workspace {
                 term.update(cx, |t, cx| t.clear_attention(cx));
             }
             self.restore_active_focus(window, cx);
+            self.sync_last_local_cwd(cx);
             self.sync_file_drawer(window, cx);
             self.sync_agent_bus(cx);
             self.save_session(cx);
+            self.scroll_active_tab_into_view();
             crate::platform::reclaim_malloc_memory();
             cx.notify();
         }
@@ -1853,6 +2023,7 @@ impl Workspace {
         if !self.in_vault && self.active == tab_idx {
             self.telemetry_open = false;
             self.restore_active_focus(window, cx);
+            self.sync_last_local_cwd(cx);
             self.sync_file_drawer(window, cx);
         }
         self.sync_agent_bus(cx);
@@ -1890,7 +2061,9 @@ impl Workspace {
             if !self.in_vault {
                 self.restore_active_focus(window, cx);
             }
+            self.scroll_active_tab_into_view();
         }
+        self.sync_last_local_cwd(cx);
         self.sync_file_drawer(window, cx);
         self.sync_agent_bus(cx);
         self.save_session(cx);
@@ -1930,6 +2103,7 @@ impl Workspace {
         self.tabs.insert(dest, tab);
         self.active = active_after_move(self.active, from, dest);
         self.save_session(cx);
+        self.scroll_active_tab_into_view();
         cx.notify();
     }
 
@@ -2001,9 +2175,11 @@ impl Workspace {
         self.in_vault = false;
         self.telemetry_open = false;
         terminal.read(cx).focus_handle().focus(window, cx);
+        self.sync_last_local_cwd(cx);
         self.sync_file_drawer(window, cx);
         self.sync_agent_bus(cx);
         self.save_session(cx);
+        self.scroll_active_tab_into_view();
         cx.notify();
     }
 
@@ -2065,9 +2241,11 @@ impl Workspace {
             self.in_vault = true;
             self.telemetry_open = false;
         }
+        self.sync_last_local_cwd(cx);
         self.sync_file_drawer(window, cx);
         self.sync_agent_bus(cx);
         self.save_session(cx);
+        self.scroll_active_tab_into_view();
         cx.notify();
     }
 
@@ -2094,9 +2272,11 @@ impl Workspace {
         if !self.in_vault {
             self.restore_active_focus(window, cx);
         }
+        self.sync_last_local_cwd(cx);
         self.sync_file_drawer(window, cx);
         self.sync_agent_bus(cx);
         self.save_session(cx);
+        self.scroll_active_tab_into_view();
         cx.notify();
     }
 
@@ -2275,6 +2455,7 @@ impl Workspace {
                 )
         });
 
+        let mcp_pending_count = self.mcp_monitor.pending_count();
         let vault_btn = div()
             .id("tab-vault-home")
             .h(px(26.))
@@ -2322,7 +2503,18 @@ impl Workspace {
                     colors.secondary
                 },
             ))
-            .child(language.text("Workspace", "工作台"));
+            .child(language.text("Workspace", "工作台"))
+            .children((mcp_pending_count > 0).then(|| {
+                div()
+                    .px(px(5.5))
+                    .py(px(0.5))
+                    .rounded_full()
+                    .bg(colors.warning_soft())
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(colors.warning()))
+                    .child(mcp_pending_count.to_string())
+            }));
 
         let has_tab_drag = cx.has_active_drag();
         let dragging_tab_id = has_tab_drag.then_some(self.dragging_tab_id).flatten();
@@ -2330,7 +2522,6 @@ impl Workspace {
 
         let tabs_row = div()
             .id("session-tabs-strip")
-            .flex_1()
             .min_w_0()
             .h_full()
             .overflow_x_scroll()
@@ -2597,108 +2788,73 @@ impl Workspace {
                     )
                     .children(progress_bar)
                     .children(drop_indicator)
+            }));
+
+        let new_tab_btn = div()
+            .id("new-tab-dropdown")
+            .size(px(26.))
+            .flex_shrink_0()
+            .rounded(px(6.))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_center()
+            .border_1()
+            .border_color(if self.new_tab_menu_open {
+                colors.hairline()
+            } else {
+                transparent_black().into()
+            })
+            .bg(if self.new_tab_menu_open {
+                colors.surface_active_glass()
+            } else {
+                transparent_black().into()
+            })
+            .hover(|s| s.bg(colors.surface_hover_glass()))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_drag_move::<DraggedTab>(cx.listener(|this, event, _, cx| {
+                this.on_tail_tab_drag_move(event, cx);
             }))
-            .child(
-                div()
-                    .id("new-tab-dropdown")
-                    .size(px(26.))
-                    .flex_shrink_0()
-                    .rounded(px(6.))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .border_1()
-                    .border_color(if self.new_tab_menu_open {
-                        colors.hairline()
-                    } else {
-                        transparent_black().into()
-                    })
-                    .bg(if self.new_tab_menu_open {
-                        colors.surface_active_glass()
-                    } else {
-                        transparent_black().into()
-                    })
-                    .hover(|s| s.bg(colors.surface_hover_glass()))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_drag_move::<DraggedTab>(cx.listener(
-                        |this, event: &DragMoveEvent<DraggedTab>, _, cx| {
-                            if !event.bounds.contains(&event.event.position) {
-                                return;
-                            }
-                            let dragged_id = event.drag(cx).tab_id;
-                            let next_target = this
-                                .tabs
-                                .last()
-                                .and_then(|last| this.tab_drop_target_for(dragged_id, last.id, true));
-                            if this.tab_drop_target != next_target
-                                || this.dragging_tab_id != Some(dragged_id)
-                            {
-                                this.dragging_tab_id = Some(dragged_id);
-                                this.tab_drop_target = next_target;
-                                cx.notify();
-                            }
-                        },
-                    ))
-                    .on_drop::<DraggedTab>(cx.listener(|this, drag: &DraggedTab, _, cx| {
-                        if let Some(last_id) = this.tabs.last().map(|t| t.id) {
-                            this.reorder_tab(drag.tab_id, last_id, true, cx);
-                        } else {
-                            this.dragging_tab_id = None;
-                            this.tab_drop_target = None;
-                            cx.notify();
-                        }
-                    }))
-                    .on_click(cx.listener(|this, event: &gpui_kit::ClickEvent, _, cx| {
-                        this.tab_context_menu = None;
-                        this.new_tab_menu_open = !this.new_tab_menu_open;
-                        this.new_tab_menu_pos = Some(event.position());
-                        cx.notify();
-                    }))
-                    .child(Icon::Plus.render(
-                        px(13.),
-                        if self.new_tab_menu_open {
-                            colors.foreground
-                        } else {
-                            colors.secondary
-                        },
-                    )),
-            )
-            .child(
-                div()
-                    .id("tab-strip-tail-drop")
-                    .flex_1()
-                    .min_w(px(12.))
-                    .h_full()
-                    .on_drag_move::<DraggedTab>(cx.listener(
-                        |this, event: &DragMoveEvent<DraggedTab>, _, cx| {
-                            if !event.bounds.contains(&event.event.position) {
-                                return;
-                            }
-                            let dragged_id = event.drag(cx).tab_id;
-                            let next_target = this
-                                .tabs
-                                .last()
-                                .and_then(|last| this.tab_drop_target_for(dragged_id, last.id, true));
-                            if this.tab_drop_target != next_target
-                                || this.dragging_tab_id != Some(dragged_id)
-                            {
-                                this.dragging_tab_id = Some(dragged_id);
-                                this.tab_drop_target = next_target;
-                                cx.notify();
-                            }
-                        },
-                    ))
-                    .on_drop::<DraggedTab>(cx.listener(|this, drag: &DraggedTab, _, cx| {
-                        if let Some(last_id) = this.tabs.last().map(|t| t.id) {
-                            this.reorder_tab(drag.tab_id, last_id, true, cx);
-                        } else {
-                            this.dragging_tab_id = None;
-                            this.tab_drop_target = None;
-                            cx.notify();
-                        }
-                    })),
-            );
+            .on_drop::<DraggedTab>(cx.listener(|this, drag, _, cx| {
+                this.on_tail_tab_drop(drag, cx);
+            }))
+            .on_click(cx.listener(|this, event: &gpui_kit::ClickEvent, _, cx| {
+                this.tab_context_menu = None;
+                this.new_tab_menu_open = !this.new_tab_menu_open;
+                this.new_tab_menu_pos = Some(event.position());
+                cx.notify();
+            }))
+            .child(Icon::Plus.render(
+                px(13.),
+                if self.new_tab_menu_open {
+                    colors.foreground
+                } else {
+                    colors.secondary
+                },
+            ));
+
+        let tab_strip_tail = div()
+            .id("tab-strip-tail-drop")
+            .flex_1()
+            .min_w(px(8.))
+            .h_full()
+            .on_drag_move::<DraggedTab>(cx.listener(|this, event, _, cx| {
+                this.on_tail_tab_drag_move(event, cx);
+            }))
+            .on_drop::<DraggedTab>(cx.listener(|this, drag, _, cx| {
+                this.on_tail_tab_drop(drag, cx);
+            }));
+
+        let tabs_area = div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .child(tabs_row)
+            .child(new_tab_btn)
+            .child(tab_strip_tail);
 
         let pill_bg = if self.quick_connect_open {
             colors.surface_active_glass()
@@ -2775,6 +2931,38 @@ impl Workspace {
                     .child("⌘K"),
             );
 
+        let mcp_approval_pill = (mcp_pending_count > 0).then(|| {
+            div()
+                .id("titlebar-mcp-approval-pill")
+                .h(px(26.))
+                .flex_shrink_0()
+                .px(px(8.))
+                .rounded(px(7.))
+                .cursor_pointer()
+                .bg(rgb(colors.warning()).alpha(0.16))
+                .border_1()
+                .border_color(rgb(colors.warning()).alpha(0.75))
+                .hover(|s| s.bg(rgb(colors.warning()).alpha(0.24)))
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.open_mcp_approvals(window, cx);
+                }))
+                .child(Icon::Mcp.render(px(12.), colors.warning()))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(colors.foreground))
+                        .child(format!(
+                            "{} {mcp_pending_count}",
+                            language.text("MCP Approval", "MCP 待审批")
+                        )),
+                )
+        });
+
         let attention_count = self.unread_attention_count(cx);
         let attention_pill = (attention_count > 0).then(|| {
             div()
@@ -2828,7 +3016,8 @@ impl Workspace {
             .children(traffic_lights)
             .child(vault_btn)
             .child(div().w(px(1.)).h(px(16.)).bg(colors.hairline()))
-            .child(tabs_row)
+            .child(tabs_area)
+            .children(mcp_approval_pill)
             .children(attention_pill)
             .child(cmdk_pill)
     }
@@ -3435,10 +3624,17 @@ impl Workspace {
                             "vnav-settings",
                             Icon::Settings,
                             language.text("Settings", "设置"),
-                            self.updater
-                                .status()
-                                .has_pending_update()
-                                .then(|| "↑".to_owned()),
+                            {
+                                let mcp_pending = self.mcp_monitor.pending_count();
+                                if mcp_pending > 0 {
+                                    Some(mcp_pending.to_string())
+                                } else {
+                                    self.updater
+                                        .status()
+                                        .has_pending_update()
+                                        .then(|| "↑".to_owned())
+                                }
+                            },
                             self.vault_section == VaultSection::Settings,
                             colors,
                         )
@@ -5230,6 +5426,7 @@ impl Render for Workspace {
                                 });
                                 if tab.active_pane != pidx {
                                     tab.active_pane = pidx;
+                                    this.sync_last_local_cwd(cx);
                                     this.sync_file_drawer(window, cx);
                                     this.sync_agent_bus(cx);
                                     this.save_session(cx);
@@ -5672,6 +5869,20 @@ fn append_docker_logs_chunk(logs: &mut String, chunk: &str) {
     }
 }
 
+fn resolve_new_local_tab_cwd(
+    active_local_cwd: Option<&str>,
+    last_local_cwd: Option<&Path>,
+) -> Option<PathBuf> {
+    active_local_cwd
+        .map(PathBuf::from)
+        .filter(|path| path.is_dir())
+        .or_else(|| {
+            last_local_cwd
+                .filter(|path| path.is_dir())
+                .map(Path::to_path_buf)
+        })
+}
+
 fn active_after_move(active: usize, from: usize, to: usize) -> usize {
     if active == from {
         to
@@ -5688,6 +5899,7 @@ fn active_after_move(active: usize, from: usize, to: usize) -> usize {
 mod tests {
     use super::{
         active_after_close, active_after_close_right, active_after_move, reorder_destination,
+        resolve_new_local_tab_cwd,
     };
 
     #[test]
@@ -5724,5 +5936,33 @@ mod tests {
         assert_eq!(active_after_move(1, 3, 0), 2);
         assert_eq!(active_after_move(1, 3, 1), 2);
         assert_eq!(active_after_move(1, 3, 2), 1);
+    }
+
+    #[test]
+    fn new_local_tab_cwd_prefers_active_then_last_selected_local_dir() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let dir_a_str = dir_a.path().to_str().unwrap();
+
+        assert_eq!(
+            resolve_new_local_tab_cwd(Some(dir_a_str), Some(dir_b.path())),
+            Some(dir_a.path().to_path_buf())
+        );
+        assert_eq!(
+            resolve_new_local_tab_cwd(None, Some(dir_b.path())),
+            Some(dir_b.path().to_path_buf())
+        );
+
+        let missing_dir = dir_a.path().join("removed");
+        let missing_str = missing_dir.to_str().unwrap();
+        assert_eq!(
+            resolve_new_local_tab_cwd(Some(missing_str), Some(dir_b.path())),
+            Some(dir_b.path().to_path_buf())
+        );
+        assert_eq!(
+            resolve_new_local_tab_cwd(Some(missing_str), Some(&missing_dir)),
+            None
+        );
+        assert_eq!(resolve_new_local_tab_cwd(None, None), None);
     }
 }

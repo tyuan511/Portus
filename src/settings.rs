@@ -602,6 +602,7 @@ pub fn default_mcp_disabled_tools() -> Vec<String> {
 #[serde(default)]
 pub struct McpSettings {
     pub enabled: bool,
+    pub notify_on_approval: bool,
     pub session_ttl_mins: u16,
     pub mask_secrets: bool,
     pub disabled_tools: Vec<String>,
@@ -614,6 +615,7 @@ impl Default for McpSettings {
     fn default() -> Self {
         Self {
             enabled: true,
+            notify_on_approval: true,
             session_ttl_mins: 30,
             mask_secrets: true,
             disabled_tools: default_mcp_disabled_tools(),
@@ -1527,5 +1529,24 @@ mod tests {
         let resolved_adhoc = host.resolve(&[]).unwrap();
         assert!(resolved_adhoc.password.is_empty());
         assert!(resolved_adhoc.jump_relay_password.is_empty());
+    }
+
+    #[test]
+    fn mcp_notify_settings_default_and_round_trip() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        fs::write(&path, r#"{"theme":"graphite"}"#).unwrap();
+
+        let mut store = SettingsStore::load(path.clone()).unwrap();
+        assert!(store.current.mcp.notify_on_approval);
+
+        store
+            .update(|settings| {
+                settings.mcp.notify_on_approval = false;
+            })
+            .unwrap();
+
+        let reopened = SettingsStore::load(path).unwrap();
+        assert!(!reopened.current.mcp.notify_on_approval);
     }
 }
