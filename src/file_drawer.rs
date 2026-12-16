@@ -31,7 +31,6 @@ const GIT_STATUS_ARGS: &[&str] = &["status", "--porcelain=v1", "-b"];
 
 pub enum FileDrawerEvent {
     InsertPath(String),
-    Close,
 }
 
 impl EventEmitter<FileDrawerEvent> for FileDrawer {}
@@ -1216,14 +1215,14 @@ impl Render for FileDrawer {
             Mode::Local { root } => root.display().to_string(),
             Mode::Remote { root, .. } => root.clone(),
         };
-        let drawer_title = match &self.mode {
-            Mode::Remote { host, .. } => format!("{} · {}", language.text("Files", "文件"), host.name),
-            Mode::Local { .. } => language.text("Files", "文件").to_owned(),
+        let drawer_subtitle = match &self.mode {
+            Mode::Remote { host, .. } => host.name.clone(),
+            Mode::Local { .. } => language.text("Local", "本地").to_owned(),
         };
 
         let header = div()
-            .h(px(38.))
-            .px(px(12.))
+            .h(px(30.))
+            .px(px(10.))
             .border_b_1()
             .border_color(colors.hairline())
             .flex()
@@ -1232,11 +1231,10 @@ impl Render for FileDrawer {
             .gap(px(6.))
             .child(
                 div()
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(colors.foreground))
+                    .text_size(px(11.))
+                    .text_color(rgb(colors.muted))
                     .truncate()
-                    .child(drawer_title),
+                    .child(drawer_subtitle),
             )
             .child(
                 div()
@@ -1269,16 +1267,6 @@ impl Render for FileDrawer {
                             .tooltip(language.text("Refresh", "刷新"))
                             .icon(Icon::Refresh)
                             .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
-                    )
-                    .child(
-                        Button::new("drawer-files-close")
-                            .ghost()
-                            .xsmall()
-                            .tooltip(language.text("Close drawer", "关闭抽屉"))
-                            .icon(Icon::Close)
-                            .on_click(cx.listener(|_, _, _, cx| {
-                                cx.emit(FileDrawerEvent::Close);
-                            })),
                     ),
             );
 
@@ -1289,7 +1277,7 @@ impl Render for FileDrawer {
                     .id(id)
                     .flex_1()
                     .py(px(4.))
-                    .rounded(px(5.))
+                    .rounded_full()
                     .cursor_pointer()
                     .text_center()
                     .text_size(px(11.))
@@ -1298,8 +1286,14 @@ impl Render for FileDrawer {
                     } else {
                         FontWeight::NORMAL
                     })
+                    .border_1()
+                    .border_color(if active {
+                        colors.glass_rim()
+                    } else {
+                        transparent_black().into()
+                    })
                     .bg(if active {
-                        colors.surface_active_glass()
+                        colors.glass_active_pill()
                     } else {
                         transparent_black().into()
                     })
@@ -1318,11 +1312,11 @@ impl Render for FileDrawer {
                     .child(label)
             };
             div()
-                .p(px(2.))
-                .rounded(px(7.))
-                .bg(colors.surface_glass())
+                .p(px(2.5))
+                .rounded_full()
+                .bg(colors.glass_capsule_bg())
                 .border_1()
-                .border_color(colors.hairline())
+                .border_color(colors.glass_rim())
                 .flex()
                 .gap(px(2.))
                 .child(tab_btn(

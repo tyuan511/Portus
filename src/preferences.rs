@@ -9,9 +9,9 @@ use std::sync::Arc;
 
 use gpui_kit::{
     App, AppContext as _, ClickEvent, Context, ElementId, Entity, EventEmitter, FocusHandle,
-    Focusable, FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _,
-    PathPromptOptions, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Window,
+    Focusable, FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
+    ParentElement as _, PathPromptOptions, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Window,
     component::{
         IndexPath, Sizable as _,
         button::{Button, ButtonVariants as _},
@@ -25,6 +25,8 @@ use gpui_kit::{
 
 use crate::icons::Icon;
 use crate::mcp_bridge::McpMonitor;
+use crate::platform::{apply_window_style, drag_window, hide_window};
+use crate::{CloseTab, CloseWindow, MinimizeWindow, ToggleFullscreen};
 use crate::settings::{
     BellMode, CursorStyle, DEFAULT_FONT_SIZE, HostKeyPolicy, Language, LineHeightPreset,
     MAX_FONT_SIZE, MIN_FONT_SIZE, MIN_OPACITY, ScrollbackLimit, Settings, SettingsStore,
@@ -448,6 +450,24 @@ impl Preferences {
             crate::notify::error(msg.to_owned(), window, cx);
         }
 
+        let initial_opacity = current_opacity;
+        let initial_dark = current_theme.colors().dark;
+        window.defer(cx, move |window, cx| {
+            apply_window_style(window, initial_opacity, initial_dark, cx);
+        });
+        // On macOS, gpui-pre-macos 0.3.7 drops `accesskit_macos::SubclassingAdapter`
+        // during `NSWindow` teardown, which resets `contentView`'s isa class while
+        // AppKit's `_NSTouchBarFinderObservation` still holds a KVO observer on
+        // `nextResponder`, causing an uncatchable `NSRangeException`. Hiding the
+        // singleton Settings window via `orderOut:` avoids destroying the NSWindow
+        // mid-session and makes reopening `⌘,` instantaneous.
+        window.on_window_should_close(cx, |window, _cx| !hide_window(window));
+        let style_sub = cx.observe_in(&store, window, |_this, store, window, cx| {
+            let saved = &store.read(cx).current;
+            apply_window_style(window, saved.opacity, saved.theme.colors().dark, cx);
+            cx.notify();
+        });
+
         let mcp_page = cx.new(|cx| McpPage::new(store.clone(), Arc::clone(&mcp_monitor), window, cx));
         let sync_page = cx.new(|cx| SyncPage::new(store.clone(), sync_manager, window, cx));
 
@@ -476,6 +496,7 @@ impl Preferences {
             mcp_page,
             sync_page,
             _subs: vec![
+                style_sub,
                 opacity_sub,
                 font_size_sub,
                 font_select_sub,
@@ -893,10 +914,16 @@ impl Preferences {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
         let Some(target_id) = self.recording_shortcut_id.clone() else {
+            if key == "escape" {
+                if !hide_window(window) {
+                    window.remove_window();
+                }
+                cx.stop_propagation();
+            }
             return;
         };
-        let key = event.keystroke.key.as_str();
         if key == "escape" {
             self.recording_shortcut_id = None;
             cx.notify();
@@ -1000,127 +1027,171 @@ impl Preferences {
 }
 
 impl Render for Preferences {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let saved = self.store.read(cx).current.clone();
         let colors = saved.theme.colors_for(saved.opacity);
         let language = saved.language;
-
-        let header = div()
-            .px(px(22.))
-            .py(px(14.))
-            .border_b_1()
-            .border_color(colors.hairline())
-            .flex()
-            .items_center()
-            .child(
-                div()
-                    .text_size(px(17.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(colors.foreground))
-                    .child(language.text("Settings", "设置")),
-            );
+        let top_safe = if cfg!(target_os = "macos") && !window.is_fullscreen() {
+            px(38.)
+        } else {
+            px(12.)
+        };
 
         let nav = div()
-            .w(px(192.))
+            .w(px(214.))
             .flex_shrink_0()
             .h_full()
-            .px(px(8.))
-            .py(px(12.))
-            .border_r_1()
-            .border_color(colors.hairline())
-            .bg(rgb(if colors.dark { 0xffffff } else { 0x000000 }).alpha(0.02))
+            .p(px(8.))
+            .pr_0()
             .flex()
-            .flex_col()
-            .gap(px(2.))
-            .children(SettingsTab::ALL.into_iter().enumerate().map(|(ix, tab)| {
-                let active = self.active_tab == tab;
+            .child(
                 div()
-                    .id(("settings-nav", ix))
-                    .h(px(30.))
-                    .px(px(10.))
-                    .rounded(px(7.))
-                    .cursor_pointer()
+                    .size_full()
+                    .rounded(px(16.))
+                    .bg(colors.glass_island_bg(saved.opacity))
+                    .border_1()
+                    .border_color(colors.glass_rim())
                     .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .bg(if active {
-                        colors.accent_soft()
-                    } else {
-                        transparent_black().into()
-                    })
-                    .hover(|s| {
-                        if active {
-                            s
-                        } else {
-                            s.bg(colors.surface_hover_glass())
-                        }
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.active_tab = tab;
-                        this.recording_shortcut_id = None;
-                        cx.notify();
-                    }))
-                    .child(tab.icon().badge_with_color(px(22.), tab.badge_color()))
+                    .flex_col()
+                    .child(
+                        div()
+                            .h(top_safe)
+                            .w_full()
+                            .flex_shrink_0()
+                            .on_mouse_down(MouseButton::Left, drag_window),
+                    )
                     .child(
                         div()
                             .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(12.5))
-                            .font_weight(if active {
-                                FontWeight::MEDIUM
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .text_color(rgb(if active {
-                                colors.accent
-                            } else {
-                                colors.secondary
-                            }))
-                            .child(tab.label(language)),
-                    )
-                    .children((tab == SettingsTab::Mcp).then(|| {
-                        let pending = self.mcp_monitor.pending_count();
-                        (pending > 0).then(|| {
-                            div()
-                                .px(px(6.))
-                                .py(px(1.))
-                                .rounded_full()
-                                .bg(colors.warning_soft())
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(colors.warning()))
-                                .child(pending.to_string())
-                        })
-                    }).flatten())
-                    .children((tab == SettingsTab::Shortcuts).then(|| {
-                        self.updater.status().has_pending_update().then(|| {
-                            div()
-                                .px(px(6.))
-                                .py(px(1.))
-                                .rounded_full()
-                                .bg(colors.accent_soft())
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(colors.accent))
-                                .child("↑")
-                        })
-                    }).flatten())
-            }));
+                            .min_h_0()
+                            .px(px(9.))
+                            .pb(px(12.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.5))
+                            .children(SettingsTab::ALL.into_iter().enumerate().map(|(ix, tab)| {
+                                let active = self.active_tab == tab;
+                                div()
+                                    .id(("settings-nav", ix))
+                                    .h(px(32.))
+                                    .px(px(9.))
+                                    .rounded(px(10.))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(9.))
+                                    .border_1()
+                                    .border_color(if active {
+                                        colors.glass_rim()
+                                    } else {
+                                        transparent_black().into()
+                                    })
+                                    .bg(if active {
+                                        colors.glass_active_pill()
+                                    } else {
+                                        transparent_black().into()
+                                    })
+                                    .hover(|s| {
+                                        if active {
+                                            s
+                                        } else {
+                                            s.bg(colors.glass_hover_pill())
+                                        }
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.active_tab = tab;
+                                        this.recording_shortcut_id = None;
+                                        cx.notify();
+                                    }))
+                                    .child(tab.icon().badge_with_color(px(20.), tab.badge_color()))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(12.5))
+                                            .font_weight(if active {
+                                                FontWeight::MEDIUM
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(rgb(if active {
+                                                colors.foreground
+                                            } else {
+                                                colors.secondary
+                                            }))
+                                            .child(tab.label(language)),
+                                    )
+                                    .children(
+                                        (tab == SettingsTab::Mcp)
+                                            .then(|| {
+                                                let pending = self.mcp_monitor.pending_count();
+                                                (pending > 0).then(|| {
+                                                    div()
+                                                        .px(px(6.))
+                                                        .py(px(1.))
+                                                        .rounded_full()
+                                                        .bg(colors.warning_soft())
+                                                        .text_size(px(10.5))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(rgb(colors.warning()))
+                                                        .child(pending.to_string())
+                                                })
+                                            })
+                                            .flatten(),
+                                    )
+                                    .children(
+                                        (tab == SettingsTab::Shortcuts)
+                                            .then(|| {
+                                                self.updater.status().has_pending_update().then(
+                                                    || {
+                                                        div()
+                                                            .px(px(6.))
+                                                            .py(px(1.))
+                                                            .rounded_full()
+                                                            .bg(colors.accent_soft())
+                                                            .text_size(px(10.5))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(rgb(colors.accent))
+                                                            .child("↑")
+                                                    },
+                                                )
+                                            })
+                                            .flatten(),
+                                    )
+                            })),
+                    ),
+            );
 
-        let right_pane = if self.active_tab == SettingsTab::Mcp {
+        let pane_header = div()
+            .h(px(46.))
+            .w_full()
+            .flex_shrink_0()
+            .px(px(24.))
+            .flex()
+            .items_center()
+            .on_mouse_down(MouseButton::Left, drag_window)
+            .child(
+                div()
+                    .text_size(px(15.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(colors.foreground))
+                    .child(self.active_tab.label(language)),
+            );
+
+        let right_body = if self.active_tab == SettingsTab::Mcp {
             div()
                 .flex_1()
-                .min_w_0()
-                .h_full()
+                .min_h_0()
+                .w_full()
                 .overflow_hidden()
                 .child(self.mcp_page.clone())
                 .into_any_element()
         } else if self.active_tab == SettingsTab::Sync {
             div()
                 .flex_1()
-                .min_w_0()
-                .h_full()
+                .min_h_0()
+                .w_full()
                 .overflow_hidden()
                 .child(self.sync_page.clone())
                 .into_any_element()
@@ -1136,8 +1207,8 @@ impl Render for Preferences {
             div()
                 .id("settings-scroll")
                 .flex_1()
-                .min_w_0()
-                .h_full()
+                .min_h_0()
+                .w_full()
                 .overflow_y_scroll()
                 .px(px(24.))
                 .pt(px(18.))
@@ -1145,7 +1216,7 @@ impl Render for Preferences {
                 .child(
                     div()
                         .w_full()
-                        .max_w(px(680.))
+                        .max_w(px(660.))
                         .flex()
                         .flex_col()
                         .gap(px(16.))
@@ -1154,25 +1225,38 @@ impl Render for Preferences {
                 .into_any_element()
         };
 
+        let right_pane = div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(pane_header)
+            .child(right_body);
+
         div()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
+            .on_action(|_: &CloseTab, window, _| {
+                if !hide_window(window) {
+                    window.remove_window();
+                }
+            })
+            .on_action(|_: &CloseWindow, window, _| {
+                if !hide_window(window) {
+                    window.remove_window();
+                }
+            })
+            .on_action(|_: &MinimizeWindow, window, _| window.minimize_window())
+            .on_action(|_: &ToggleFullscreen, window, _| window.toggle_fullscreen())
             .size_full()
             .bg(colors.content_bg(saved.opacity))
             .text_color(rgb(colors.foreground))
             .flex()
-            .flex_col()
             .overflow_hidden()
-            .child(header)
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .overflow_hidden()
-                    .child(nav)
-                    .child(right_pane),
-            )
+            .child(nav)
+            .child(right_pane)
     }
 }
 
@@ -2942,10 +3026,10 @@ pub(crate) fn group_title(text: &'static str, colors: Colors) -> gpui_kit::Div {
 pub(crate) fn inset_card(colors: Colors) -> gpui_kit::Div {
     div()
         .w_full()
-        .rounded(px(10.))
-        .bg(colors.surface_glass())
+        .rounded(px(14.))
+        .bg(colors.glass_capsule_bg())
         .border_1()
-        .border_color(colors.hairline())
+        .border_color(colors.glass_rim())
         .overflow_hidden()
         .flex()
         .flex_col()
@@ -3034,11 +3118,11 @@ where
     div()
         .flex()
         .flex_shrink_0()
-        .p(px(2.))
-        .rounded(px(7.))
-        .bg(colors.surface_glass())
+        .p(px(2.5))
+        .rounded_full()
+        .bg(colors.glass_capsule_bg())
         .border_1()
-        .border_color(colors.hairline())
+        .border_color(colors.glass_rim())
         .gap(px(2.))
         .children(
             items
@@ -3046,15 +3130,21 @@ where
                 .map(|(id, active, label, handler)| {
                     div()
                         .id(id)
-                        .px(px(10.))
+                        .px(px(11.))
                         .h(px(24.))
-                        .rounded(px(5.))
+                        .rounded_full()
                         .cursor_pointer()
                         .flex()
                         .items_center()
                         .justify_center()
+                        .border_1()
+                        .border_color(if active {
+                            colors.glass_rim()
+                        } else {
+                            transparent_black().into()
+                        })
                         .bg(if active {
-                            colors.surface_active_glass()
+                            colors.glass_active_pill()
                         } else {
                             transparent_black().into()
                         })
@@ -3085,9 +3175,9 @@ fn language_option_row(
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     div()
         .id(id)
-        .px(px(12.))
+        .px(px(13.))
         .py(px(10.))
-        .rounded(px(8.))
+        .rounded(px(12.))
         .cursor_pointer()
         .border_1()
         .border_color(if selected {

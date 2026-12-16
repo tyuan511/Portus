@@ -24,7 +24,7 @@ mod workspace;
 
 use gpui_kit::{
     Action, App, AppContext as _, Bounds, KeyBinding, Menu, MenuItem, TitlebarOptions,
-    WindowBounds, WindowOptions, actions, application, px, size,
+    WindowBounds, WindowOptions, actions, application, point, px, size,
 };
 
 use settings::{Language, SettingsStore};
@@ -145,7 +145,8 @@ fn main() {
                 titlebar: Some(TitlebarOptions {
                     title: Some("Portus".into()),
                     appears_transparent: cfg!(target_os = "macos"),
-                    ..Default::default()
+                    traffic_light_position: cfg!(target_os = "macos")
+                        .then(|| point(px(13.), px(13.))),
                 }),
                 app_owns_titlebar_drag: cfg!(target_os = "macos"),
                 window_min_size: Some(size(px(680.), px(400.))),
@@ -164,7 +165,6 @@ fn main() {
                     move |_: &ShowSettings, cx| {
                         let _ = main_window.update(cx, |_, window, cx| {
                             workspace.update(cx, |ws, cx| ws.open_settings(window, cx));
-                            window.activate_window();
                         });
                     }
                 });
@@ -173,7 +173,6 @@ fn main() {
                     move |_: &CheckForUpdates, cx| {
                         let _ = main_window.update(cx, |_, window, cx| {
                             workspace.update(cx, |ws, cx| ws.open_updates_and_check(window, cx));
-                            window.activate_window();
                         });
                     }
                 });

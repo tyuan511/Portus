@@ -1837,25 +1837,31 @@ impl Render for HostsPage {
                     .child(
                         div()
                             .flex()
-                            .p(px(2.))
-                            .rounded(px(7.))
-                            .bg(colors.surface_glass())
+                            .p(px(2.5))
+                            .rounded_full()
+                            .bg(colors.glass_capsule_bg())
                             .border_1()
-                            .border_color(colors.hairline())
+                            .border_color(colors.glass_rim())
                             .gap(px(2.))
                             .child(
                                 div()
                                     .id("hosts-view-cards")
-                                    .px(px(8.))
-                                    .h(px(23.))
-                                    .rounded(px(5.))
+                                    .px(px(10.))
+                                    .h(px(24.))
+                                    .rounded_full()
                                     .cursor_pointer()
                                     .flex()
                                     .items_center()
                                     .gap(px(4.))
                                     .text_size(px(11.5))
+                                    .border_1()
+                                    .border_color(if self.view_mode == HostViewMode::Cards {
+                                        colors.glass_rim()
+                                    } else {
+                                        transparent_black().into()
+                                    })
                                     .bg(if self.view_mode == HostViewMode::Cards {
-                                        colors.surface_active_glass()
+                                        colors.glass_active_pill()
                                     } else {
                                         transparent_black().into()
                                     })
@@ -1874,16 +1880,22 @@ impl Render for HostsPage {
                             .child(
                                 div()
                                     .id("hosts-view-list")
-                                    .px(px(8.))
-                                    .h(px(23.))
-                                    .rounded(px(5.))
+                                    .px(px(10.))
+                                    .h(px(24.))
+                                    .rounded_full()
                                     .cursor_pointer()
                                     .flex()
                                     .items_center()
                                     .gap(px(4.))
                                     .text_size(px(11.5))
+                                    .border_1()
+                                    .border_color(if self.view_mode == HostViewMode::List {
+                                        colors.glass_rim()
+                                    } else {
+                                        transparent_black().into()
+                                    })
                                     .bg(if self.view_mode == HostViewMode::List {
-                                        colors.surface_active_glass()
+                                        colors.glass_active_pill()
                                     } else {
                                         transparent_black().into()
                                     })
@@ -2063,23 +2075,23 @@ impl Render for HostsPage {
                                         .id(("host-card", id))
                                         .group(card_group.clone())
                                         .w(px(264.))
-                                        .p(px(12.))
-                                        .rounded(px(10.))
+                                        .p(px(13.))
+                                        .rounded(px(14.))
                                         .cursor_pointer()
                                         .bg(if is_sel {
                                             colors.accent_soft()
                                         } else {
-                                            colors.surface_glass()
+                                            colors.glass_capsule_bg()
                                         })
                                         .border_1()
                                         .border_color(if is_sel {
                                             colors.accent_border()
                                         } else {
-                                            colors.hairline()
+                                            colors.glass_rim()
                                         })
                                         .hover(|s| {
-                                            s.bg(colors.surface_hover_glass())
-                                                .border_color(colors.hairline_strong())
+                                            s.bg(colors.glass_hover_pill())
+                                                .border_color(colors.glass_rim_strong())
                                         })
                                         .flex()
                                         .flex_col()

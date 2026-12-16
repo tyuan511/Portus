@@ -51,7 +51,7 @@ pub enum Icon {
     Keyboard,
     Mcp,
     Copy,
-    Home,
+    MoreHorizontal,
 }
 
 impl Icon {
@@ -92,7 +92,7 @@ impl Icon {
             Self::Keyboard => "icons/keyboard.svg",
             Self::Mcp => "icons/mcp.svg",
             Self::Copy => "icons/copy.svg",
-            Self::Home => "icons/home.svg",
+            Self::MoreHorizontal => "icons/more_horizontal.svg",
         }
     }
 
@@ -141,8 +141,8 @@ impl Icon {
 
     pub fn badge_with_color(self, size: Pixels, bg: u32) -> Div {
         let raw: f32 = size.into();
-        let radius = px((raw * 0.24).clamp(4.0, 12.0));
-        let glyph = px((raw * 0.56).max(10.0));
+        let radius = px((raw * 0.28).clamp(5.0, 14.0));
+        let glyph = px((raw * 0.54).max(10.0));
         div()
             .size(size)
             .flex_shrink_0()
@@ -273,8 +273,8 @@ impl Icon {
             "icons/mcp.svg" => Some(
                 br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a4 4 0 0 1 4 4v2h2a3 3 0 0 1 0 6h-2v2a4 4 0 0 1-8 0v-2H6a3 3 0 0 1 0-6h2V6a4 4 0 0 1 4-4z"/><circle cx="12" cy="11" r="1.5"/></svg>"##,
             ),
-            "icons/home.svg" => Some(
-                br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8"/><path d="M3 10a2 2 0 0 1 .709-1.528l7-5.999a2 2 0 0 1 2.582 0l7 5.999A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>"##,
+            "icons/more_horizontal.svg" => Some(
+                br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><circle cx="5.5" cy="12" r="1.75"/><circle cx="12" cy="12" r="1.75"/><circle cx="18.5" cy="12" r="1.75"/></svg>"##,
             ),
             _ => None,
         }

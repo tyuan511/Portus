@@ -856,31 +856,27 @@ impl Colors {
             return 1.0;
         }
         let clamped = opacity.clamp(50, 100);
+        let t = f32::from(clamped - 50) / 50.0;
         if self.dark {
-            // Because sRGB luminance is gamma-encoded, mixing a low-alpha dark
-            // surface over a bright backdrop washes out contrast far faster than
-            // in light mode. Map 50%..100% smoothly onto a dark-safe alpha band
-            // that preserves frosted translucency without sacrificing legibility.
-            let t = f32::from(clamped - 50) / 50.0;
+            // Interpolate continuously all the way to 1.0 at 100% so there is
+            // no sudden visual cliff between 99% and 100%, while keeping dark
+            // themes legible at 50% minimum opacity.
             let dark_floor = (floor + 0.22).min(0.95);
-            let dark_ceil = (0.94 + 0.05 * factor).min(0.99);
-            dark_floor + t * (dark_ceil - dark_floor)
+            dark_floor + t * (1.0 - dark_floor)
         } else {
-            let scale = f32::from(clamped) / 100.0;
-            (scale * factor).max(floor)
+            // Continuous luminous frost curve from 50%..100% (smoothly meets 1.0).
+            let light_floor = (floor * 0.64 * factor).clamp(0.28, 0.50);
+            light_floor + t * (1.0 - light_floor)
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn sidebar_bg(self, opacity: u8) -> Rgba {
         rgb(self.panel).alpha(self.surface_alpha(opacity, 0.92, 0.44))
     }
 
     pub fn panel_bg(self, opacity: u8) -> Rgba {
         rgb(self.panel).alpha(self.surface_alpha(opacity, 0.96, 0.48))
-    }
-
-    pub fn titlebar_bg(self, opacity: u8) -> Rgba {
-        rgb(self.chrome).alpha(self.surface_alpha(opacity, 0.95, 0.46))
     }
 
     pub fn content_bg(self, opacity: u8) -> Rgba {
@@ -896,7 +892,63 @@ impl Colors {
     }
 
     pub fn popover_bg(self) -> Rgba {
-        rgb(self.panel).alpha(if self.dark { 0.94 } else { 0.96 })
+        if self.dark {
+            rgb(self.panel).alpha(0.92)
+        } else {
+            rgb(0xffffff).alpha(0.94)
+        }
+    }
+
+    pub fn glass_capsule_bg(self) -> Rgba {
+        if self.dark {
+            rgb(0xffffff).alpha(0.07)
+        } else {
+            rgb(0xffffff).alpha(0.62)
+        }
+    }
+
+    pub fn glass_hover_pill(self) -> Rgba {
+        if self.dark {
+            rgb(0xffffff).alpha(0.115)
+        } else {
+            rgb(0xffffff).alpha(0.80)
+        }
+    }
+
+    pub fn glass_active_pill(self) -> Rgba {
+        if self.dark {
+            rgb(0xffffff).alpha(0.16)
+        } else {
+            rgb(0xffffff).alpha(0.95)
+        }
+    }
+
+    pub fn glass_rim(self) -> Rgba {
+        if self.dark {
+            rgb(0xffffff).alpha(0.13)
+        } else {
+            rgb(0x000000).alpha(0.075)
+        }
+    }
+
+    pub fn glass_rim_strong(self) -> Rgba {
+        if self.dark {
+            rgb(0xffffff).alpha(0.22)
+        } else {
+            rgb(0x000000).alpha(0.12)
+        }
+    }
+
+    pub fn glass_island_bg(self, opacity: u8) -> Rgba {
+        let clamped = opacity.clamp(50, 100);
+        let t = f32::from(clamped - 50) / 50.0;
+        if self.dark {
+            let alpha = 0.44 + t * (0.82 - 0.44);
+            rgb(self.panel).alpha(alpha)
+        } else {
+            let alpha = 0.48 + t * (0.78 - 0.48);
+            rgb(self.panel).alpha(alpha)
+        }
     }
 
     pub fn surface_glass(self) -> Rgba {
@@ -948,13 +1000,15 @@ impl Colors {
             // designed dimensions without shrinking or clipping text.
             theme.font_size = px(16.);
             theme.mono_font_size = px(13.);
+            theme.radius = px(9.);
+            theme.radius_lg = px(14.);
             theme.focus_ring = false;
             theme.notification.placement = Anchor::BottomRight;
             theme.notification.width = px(300.);
             theme.notification.max_items = 2;
-            theme.notification.margins.top = px(46.);
+            theme.notification.margins.top = px(42.);
             theme.notification.margins.right = px(14.);
-            theme.notification.margins.bottom = px(36.);
+            theme.notification.margins.bottom = px(14.);
             theme.notification.margins.left = px(14.);
             let c = &mut theme.colors;
             c.background = rgb(self.background).into();

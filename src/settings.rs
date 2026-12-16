@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::theme::Theme;
 
 pub const MIN_OPACITY: u8 = 50;
+pub const DEFAULT_OPACITY: u8 = 84;
 pub const MIN_FONT_SIZE: u8 = 10;
 pub const MAX_FONT_SIZE: u8 = 22;
 pub const DEFAULT_FONT_SIZE: u8 = 13;
@@ -271,6 +272,7 @@ pub enum HostProtocol {
 }
 
 impl HostProtocol {
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Self::Ssh => "SSH",
@@ -819,7 +821,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             theme: Theme::default(),
-            opacity: 100,
+            opacity: DEFAULT_OPACITY,
             font_family: String::new(),
             font_size: DEFAULT_FONT_SIZE,
             line_height: LineHeightPreset::default(),
@@ -1395,7 +1397,7 @@ mod tests {
         };
 
         assert!(store.update(|settings| settings.opacity = 50).is_err());
-        assert_eq!(store.current.opacity, 100);
+        assert_eq!(store.current.opacity, DEFAULT_OPACITY);
         assert_eq!(store.revision(), 0);
     }
 

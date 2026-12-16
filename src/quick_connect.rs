@@ -3,11 +3,9 @@ use gpui_kit::{
     IntoElement, KeyDownEvent, Keystroke, ParentElement as _, Render,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window,
     component::{
-        Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Input, InputEvent, InputState},
         kbd::Kbd,
-        tag::Tag,
     },
     div, px, rgb, transparent_black,
 };
@@ -22,8 +20,20 @@ pub enum QuickConnectEvent {
     ConnectHost(HostProfile),
     RunSnippet(Snippet),
     NewLocalTab,
+    NewGitWorktree,
+    ToggleSplitPane,
+    ToggleFilesDrawer,
+    ToggleSnippetsDrawer,
+    ToggleDockerDrawer,
+    ToggleTunnelsDrawer,
+    FindInTerminal,
+    JumpNextAttention,
     OpenHosts,
+    OpenKeychain,
+    OpenTunnels,
+    OpenSnippets,
     OpenSettings,
+    ToggleThemeMode,
     Close,
 }
 
@@ -33,8 +43,20 @@ enum PaletteItem {
     SavedHost(HostProfile),
     Snippet(Snippet),
     NewLocalTab,
+    NewGitWorktree,
+    ToggleSplitPane,
+    ToggleFilesDrawer,
+    ToggleSnippetsDrawer,
+    ToggleDockerDrawer,
+    ToggleTunnelsDrawer,
+    FindInTerminal,
+    JumpNextAttention,
     OpenHosts,
+    OpenKeychain,
+    OpenTunnels,
+    OpenSnippets,
     OpenSettings,
+    ToggleThemeMode,
 }
 
 struct HostSearchEntry {
@@ -127,17 +149,35 @@ impl PaletteSearch {
         );
 
         if let Some(direct) = parse_quick_ssh(raw) {
-            items.push(PaletteItem::DirectSsh(direct));
+            items.insert(0, PaletteItem::DirectSsh(direct));
         }
 
-        if needle.is_empty() || "local terminal shell new tab 本地 终端".contains(&needle) {
-            items.push(PaletteItem::NewLocalTab);
-        }
-        if needle.is_empty() || "ssh hosts manage 主机 管理".contains(&needle) {
-            items.push(PaletteItem::OpenHosts);
-        }
-        if needle.is_empty() || "settings preferences 设置 偏好".contains(&needle) {
-            items.push(PaletteItem::OpenSettings);
+        let matches_action = |keywords: &str| {
+            needle.is_empty() || terms.iter().all(|&t| keywords.contains(t))
+        };
+
+        let actions: [(&str, PaletteItem); 15] = [
+            ("new local terminal shell tab 新建 本地 终端 标签", PaletteItem::NewLocalTab),
+            ("new git worktree branch 新建 分支", PaletteItem::NewGitWorktree),
+            ("split pane divide horizontal vertical 分屏 左右", PaletteItem::ToggleSplitPane),
+            ("files sftp explorer git changes drawer 文件 浏览 抽屉", PaletteItem::ToggleFilesDrawer),
+            ("snippets commands drawer 命令 片段 抽屉", PaletteItem::ToggleSnippetsDrawer),
+            ("docker containers logs drawer 容器 日志 抽屉", PaletteItem::ToggleDockerDrawer),
+            ("tunnels port forwarding drawer 端口 转发 隧道 抽屉", PaletteItem::ToggleTunnelsDrawer),
+            ("find search terminal 查找 搜索 终端", PaletteItem::FindInTerminal),
+            ("jump next agent attention waiting 跳转 待处理", PaletteItem::JumpNextAttention),
+            ("ssh hosts manage 主机 管理", PaletteItem::OpenHosts),
+            ("keychain keys credentials 密钥 库", PaletteItem::OpenKeychain),
+            ("port forwarding tunnels manage 端口 转发 隧道 管理", PaletteItem::OpenTunnels),
+            ("snippets manage 命令 片段 管理", PaletteItem::OpenSnippets),
+            ("settings preferences appearance theme 设置 偏好 外观", PaletteItem::OpenSettings),
+            ("toggle dark light theme mode 切换 深色 浅色 主题 暗黑", PaletteItem::ToggleThemeMode),
+        ];
+
+        for (keywords, item) in actions {
+            if matches_action(keywords) {
+                items.push(item);
+            }
         }
 
         self.results = items;
@@ -230,8 +270,20 @@ impl QuickConnectPalette {
             }
             PaletteItem::Snippet(snippet) => cx.emit(QuickConnectEvent::RunSnippet(snippet)),
             PaletteItem::NewLocalTab => cx.emit(QuickConnectEvent::NewLocalTab),
+            PaletteItem::NewGitWorktree => cx.emit(QuickConnectEvent::NewGitWorktree),
+            PaletteItem::ToggleSplitPane => cx.emit(QuickConnectEvent::ToggleSplitPane),
+            PaletteItem::ToggleFilesDrawer => cx.emit(QuickConnectEvent::ToggleFilesDrawer),
+            PaletteItem::ToggleSnippetsDrawer => cx.emit(QuickConnectEvent::ToggleSnippetsDrawer),
+            PaletteItem::ToggleDockerDrawer => cx.emit(QuickConnectEvent::ToggleDockerDrawer),
+            PaletteItem::ToggleTunnelsDrawer => cx.emit(QuickConnectEvent::ToggleTunnelsDrawer),
+            PaletteItem::FindInTerminal => cx.emit(QuickConnectEvent::FindInTerminal),
+            PaletteItem::JumpNextAttention => cx.emit(QuickConnectEvent::JumpNextAttention),
             PaletteItem::OpenHosts => cx.emit(QuickConnectEvent::OpenHosts),
+            PaletteItem::OpenKeychain => cx.emit(QuickConnectEvent::OpenKeychain),
+            PaletteItem::OpenTunnels => cx.emit(QuickConnectEvent::OpenTunnels),
+            PaletteItem::OpenSnippets => cx.emit(QuickConnectEvent::OpenSnippets),
             PaletteItem::OpenSettings => cx.emit(QuickConnectEvent::OpenSettings),
+            PaletteItem::ToggleThemeMode => cx.emit(QuickConnectEvent::ToggleThemeMode),
         }
     }
 
@@ -291,9 +343,21 @@ impl Render for QuickConnectPalette {
                     language.text("HOSTS", "主机")
                 }
                 PaletteItem::Snippet(_) => language.text("SNIPPETS", "命令片段"),
-                PaletteItem::NewLocalTab | PaletteItem::OpenHosts | PaletteItem::OpenSettings => {
-                    language.text("ACTIONS", "快捷操作")
-                }
+                PaletteItem::NewLocalTab
+                | PaletteItem::NewGitWorktree
+                | PaletteItem::ToggleSplitPane
+                | PaletteItem::ToggleFilesDrawer
+                | PaletteItem::ToggleSnippetsDrawer
+                | PaletteItem::ToggleDockerDrawer
+                | PaletteItem::ToggleTunnelsDrawer
+                | PaletteItem::FindInTerminal
+                | PaletteItem::JumpNextAttention => language.text("TERMINAL", "终端与抽屉"),
+                PaletteItem::OpenHosts
+                | PaletteItem::OpenKeychain
+                | PaletteItem::OpenTunnels
+                | PaletteItem::OpenSnippets
+                | PaletteItem::OpenSettings
+                | PaletteItem::ToggleThemeMode => language.text("MANAGE", "管理与偏好"),
             };
             if last_section != Some(section) {
                 if last_section.is_some() {
@@ -303,7 +367,7 @@ impl Render for QuickConnectPalette {
                     div()
                         .px(px(10.))
                         .py(px(4.))
-                        .text_size(px(10.5))
+                        .text_size(px(10.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(colors.muted))
                         .child(section),
@@ -317,7 +381,7 @@ impl Render for QuickConnectPalette {
                     Icon::Play,
                     format!(
                         "{} {}",
-                        language.text("Quick Connect:", "快速连接："),
+                        language.text("Connect:", "直连："),
                         host.endpoint()
                     ),
                     language
@@ -335,7 +399,7 @@ impl Render for QuickConnectPalette {
                     Icon::Code,
                     snippet.name.clone(),
                     snippet.command.lines().next().unwrap_or("").trim().to_owned(),
-                    Some(language.text("Snippet", "片段").to_owned()),
+                    Some(language.text("Run", "执行").to_owned()),
                 ),
                 PaletteItem::NewLocalTab => (
                     Icon::Terminal,
@@ -345,21 +409,117 @@ impl Render for QuickConnectPalette {
                         .to_owned(),
                     Some("⌘T".to_owned()),
                 ),
+                PaletteItem::NewGitWorktree => (
+                    Icon::Split,
+                    language.text("New Git Worktree Tab…", "新建 Git Worktree 标签…").to_owned(),
+                    language
+                        .text("Create an isolated git worktree session", "创建隔离的 Git Worktree 会话")
+                        .to_owned(),
+                    Some("⇧⌘G".to_owned()),
+                ),
+                PaletteItem::ToggleSplitPane => (
+                    Icon::Split,
+                    language.text("Toggle Split Pane", "切换左右分屏").to_owned(),
+                    language
+                        .text("Split or close side-by-side terminal pane", "开启或关闭左右双栏终端")
+                        .to_owned(),
+                    Some("⌘D".to_owned()),
+                ),
+                PaletteItem::ToggleFilesDrawer => (
+                    Icon::Folder,
+                    language.text("Toggle Files Inspector", "切换文件抽屉").to_owned(),
+                    language
+                        .text("Browse local or remote SFTP files and git changes", "浏览本地或远端 SFTP 文件与 Git 变更")
+                        .to_owned(),
+                    Some("⇧⌘E".to_owned()),
+                ),
+                PaletteItem::ToggleSnippetsDrawer => (
+                    Icon::Code,
+                    language.text("Toggle Snippets Inspector", "切换命令片段抽屉").to_owned(),
+                    language
+                        .text("Quickly insert saved shell commands", "快速插入已保存的常用命令")
+                        .to_owned(),
+                    Some("⇧⌘S".to_owned()),
+                ),
+                PaletteItem::ToggleDockerDrawer => (
+                    Icon::HardDrive,
+                    language.text("Toggle Docker Inspector", "切换 Docker 抽屉").to_owned(),
+                    language
+                        .text("Inspect containers and stream logs on SSH host", "查看远端 SSH 主机的容器与实时日志")
+                        .to_owned(),
+                    None,
+                ),
+                PaletteItem::ToggleTunnelsDrawer => (
+                    Icon::Network,
+                    language.text("Toggle Port Forwarding Inspector", "切换端口转发抽屉").to_owned(),
+                    language
+                        .text("Manage active SSH tunnels for current host", "管理当前主机的 SSH 端口转发")
+                        .to_owned(),
+                    None,
+                ),
+                PaletteItem::FindInTerminal => (
+                    Icon::Search,
+                    language.text("Find in Terminal", "终端内搜索").to_owned(),
+                    language
+                        .text("Search scrollback output in active terminal", "在当前终端输出中搜索文本")
+                        .to_owned(),
+                    Some("⌘F".to_owned()),
+                ),
+                PaletteItem::JumpNextAttention => (
+                    Icon::Terminal,
+                    language.text("Next Agent Attention", "跳转待处理 Agent").to_owned(),
+                    language
+                        .text("Focus next terminal waiting for input", "聚焦下一个等待处理的终端会话")
+                        .to_owned(),
+                    Some("⇧⌘U".to_owned()),
+                ),
                 PaletteItem::OpenHosts => (
                     Icon::Server,
-                    language.text("Manage SSH Hosts", "管理 SSH 主机").to_owned(),
+                    language.text("Hosts Manager", "主机管理").to_owned(),
                     language
-                        .text("Edit hosts, groups, and OpenSSH imports", "编辑主机、分组与导入配置")
+                        .text("Open hosts manager tab", "打开主机管理标签页")
+                        .to_owned(),
+                    Some("⌘0".to_owned()),
+                ),
+                PaletteItem::OpenKeychain => (
+                    Icon::Key,
+                    language.text("Keychain", "密钥库").to_owned(),
+                    language
+                        .text("Manage SSH keys and saved credentials", "管理 SSH 密钥与登录凭据")
+                        .to_owned(),
+                    None,
+                ),
+                PaletteItem::OpenTunnels => (
+                    Icon::Network,
+                    language.text("Port Forwarding", "端口转发").to_owned(),
+                    language
+                        .text("Configure local and remote SSH tunnels", "配置本地与远端端口转发规则")
+                        .to_owned(),
+                    None,
+                ),
+                PaletteItem::OpenSnippets => (
+                    Icon::Code,
+                    language.text("Snippets", "命令片段").to_owned(),
+                    language
+                        .text("Edit reusable command snippets", "编辑可复用的命令片段")
                         .to_owned(),
                     None,
                 ),
                 PaletteItem::OpenSettings => (
                     Icon::Settings,
-                    language.text("Open Settings", "打开设置").to_owned(),
+                    language.text("Settings…", "设置…").to_owned(),
                     language
-                        .text("Appearance, themes, shell, and language", "外观主题、Shell 与界面语言")
+                        .text("Open standalone preferences window", "打开独立设置窗口")
                         .to_owned(),
                     Some("⌘,".to_owned()),
+                ),
+                PaletteItem::ToggleThemeMode => (
+                    Icon::Palette,
+                    language.text("Switch Dark / Light Theme", "切换深色 / 浅色主题").to_owned(),
+                    language
+                        .text("Instantly toggle between dark and light appearance", "一键切换深色与浅色外观")
+                        .to_owned(),
+                    None,
                 ),
             };
 
@@ -368,23 +528,40 @@ impl Render for QuickConnectPalette {
                     .ghost()
                     .relative()
                     .w_full()
-                    .h(px(46.))
+                    .h(px(42.))
                     .px(px(10.))
-                    .rounded_lg()
-                    .bg(if is_selected {
-                        colors.accent_subtle()
+                    .rounded(px(11.))
+                    .border_1()
+                    .border_color(if is_selected {
+                        colors.glass_rim()
                     } else {
                         transparent_black().into()
                     })
-                    .border_1()
-                    .border_color(if is_selected {
-                        colors.accent_border()
+                    .bg(if is_selected {
+                        colors.glass_active_pill()
                     } else {
                         transparent_black().into()
                     })
                     .justify_start()
                     .gap(px(10.))
-                    .child(icon.badge(px(26.)))
+                    .child(
+                        div()
+                            .size(px(26.))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(colors.glass_capsule_bg())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon.render(
+                                px(13.),
+                                if is_selected {
+                                    colors.foreground
+                                } else {
+                                    colors.secondary
+                                },
+                            )),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -397,8 +574,12 @@ impl Render for QuickConnectPalette {
                                 div()
                                     .w_full()
                                     .truncate()
-                                    .text_size(px(13.))
-                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_size(px(12.5))
+                                    .font_weight(if is_selected {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
                                     .text_color(rgb(colors.foreground))
                                     .child(title),
                             )
@@ -406,21 +587,27 @@ impl Render for QuickConnectPalette {
                                 div()
                                     .w_full()
                                     .truncate()
-                                    .text_size(px(11.5))
+                                    .text_size(px(11.))
                                     .text_color(rgb(colors.muted))
                                     .child(subtitle),
                             ),
                     )
-                    .children(badge.map(|badge| Tag::secondary().small().child(badge)))
+                    .children(badge.map(|badge| {
+                        div()
+                            .px(px(7.))
+                            .py(px(1.5))
+                            .rounded_full()
+                            .bg(colors.glass_capsule_bg())
+                            .border_1()
+                            .border_color(colors.glass_rim())
+                            .text_size(px(10.))
+                            .text_color(rgb(colors.secondary))
+                            .child(badge)
+                    }))
                     .children(is_selected.then(|| {
                         div()
-                            .px(px(5.))
-                            .py(px(1.))
-                            .rounded(px(4.))
-                            .bg(colors.accent_soft())
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(colors.accent))
+                            .text_size(px(11.))
+                            .text_color(rgb(colors.secondary))
                             .child("↵")
                     }))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -436,12 +623,12 @@ impl Render for QuickConnectPalette {
                 .gap(px(5.))
                 .child(
                     div()
-                        .px(px(5.))
-                        .py(px(1.))
-                        .rounded(px(4.))
-                        .bg(rgb(colors.surface))
+                        .px(px(6.5))
+                        .py(px(1.5))
+                        .rounded_full()
+                        .bg(colors.glass_capsule_bg())
                         .border_1()
-                        .border_color(colors.hairline())
+                        .border_color(colors.glass_rim())
                         .text_size(px(10.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(colors.secondary))
@@ -464,7 +651,7 @@ impl Render for QuickConnectPalette {
             .flex()
             .items_start()
             .justify_center()
-            .pt(px(72.))
+            .pt(px(64.))
             .pb(px(32.))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
@@ -472,13 +659,13 @@ impl Render for QuickConnectPalette {
             .child(
                 div()
                     .id("quick-connect-card")
-                    .w(px(580.))
-                    .max_w(px(580.))
-                    .max_h(px(480.))
-                    .rounded_2xl()
+                    .w(px(560.))
+                    .max_w(px(560.))
+                    .max_h(px(470.))
+                    .rounded(px(20.))
                     .bg(colors.popover_bg())
                     .border_1()
-                    .border_color(colors.hairline_strong())
+                    .border_color(colors.glass_rim_strong())
                     .shadow_2xl()
                     .overflow_hidden()
                     .flex()
@@ -486,7 +673,7 @@ impl Render for QuickConnectPalette {
                     .on_click(|_, _, cx| cx.stop_propagation())
                     .child(
                         div()
-                            .px(px(14.))
+                            .px(px(16.))
                             .py(px(12.))
                             .border_b_1()
                             .border_color(colors.hairline())
@@ -498,7 +685,7 @@ impl Render for QuickConnectPalette {
                                     Input::new(&self.query)
                                         .appearance(false)
                                         .text_xs()
-                                        .prefix(Icon::Search.render(px(16.), colors.accent))
+                                        .prefix(Icon::Search.render(px(15.), colors.secondary))
                                         .cleanable(true),
                                 ),
                             )
@@ -507,10 +694,9 @@ impl Render for QuickConnectPalette {
                     .child(list)
                     .child(
                         div()
-                            .px(px(14.))
-                            .py(px(8.))
-                            .rounded_b(px(15.))
-                            .bg(rgb(colors.chrome))
+                            .px(px(16.))
+                            .py(px(9.))
+                            .bg(colors.glass_capsule_bg())
                             .border_t_1()
                             .border_color(colors.hairline())
                             .flex()

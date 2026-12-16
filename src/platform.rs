@@ -13,7 +13,10 @@ pub fn drag_window(event: &MouseDownEvent, window: &mut Window, _: &mut App) {
 
 pub fn window_background_appearance(opacity: u8) -> WindowBackgroundAppearance {
     if opacity < 100 {
-        WindowBackgroundAppearance::Blurred
+        // Use `Transparent` so GPUI keeps the Metal surface alpha-composited
+        // without injecting its broken `BlurredView`; we apply native macOS
+        // WindowServer behind-window optical blur directly via SkyLight below.
+        WindowBackgroundAppearance::Transparent
     } else {
         WindowBackgroundAppearance::Opaque
     }
@@ -35,58 +38,56 @@ pub fn reclaim_malloc_memory() {
 pub fn reclaim_malloc_memory() {}
 
 #[cfg(target_os = "macos")]
-pub fn hide_traffic_lights(window: &Window) {
-    use objc2_app_kit::{NSView, NSWindowButton};
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+fn set_macos_window_blur_radius(window_number: isize, radius: i32) {
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
 
-    let Ok(handle) = HasWindowHandle::window_handle(window) else {
-        return;
-    };
-    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
-        return;
-    };
-    // GPUI provides a live NSView borrowed from this window on the AppKit thread.
-    let view = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
-    let Some(native) = view.window() else {
-        return;
-    };
-    for kind in [
-        NSWindowButton::CloseButton,
-        NSWindowButton::MiniaturizeButton,
-        NSWindowButton::ZoomButton,
-    ] {
-        if let Some(button) = native.standardWindowButton(kind)
-            && !button.isHidden()
-        {
-            button.setHidden(true);
+    type CgsMainConnectionIdFn = unsafe extern "C" fn() -> u32;
+    type CgsSetWindowBlurFn = unsafe extern "C" fn(u32, u32, i32) -> i32;
+
+    unsafe extern "C" {
+        fn dlopen(path: *const std::ffi::c_char, mode: i32) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const std::ffi::c_char) -> *mut c_void;
+    }
+
+    const RTLD_LAZY: i32 = 0x1;
+
+    static SYMBOLS: OnceLock<Option<(CgsMainConnectionIdFn, CgsSetWindowBlurFn)>> = OnceLock::new();
+    let syms = SYMBOLS.get_or_init(|| unsafe {
+        let handle = dlopen(
+            c"/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight".as_ptr(),
+            RTLD_LAZY,
+        );
+        if handle.is_null() {
+            return None;
+        }
+        let cid_ptr = dlsym(handle, c"CGSMainConnectionID".as_ptr());
+        let blur_ptr = dlsym(handle, c"CGSSetWindowBackgroundBlurRadius".as_ptr());
+        if cid_ptr.is_null() || blur_ptr.is_null() {
+            return None;
+        }
+        Some((
+            std::mem::transmute::<*mut c_void, CgsMainConnectionIdFn>(cid_ptr),
+            std::mem::transmute::<*mut c_void, CgsSetWindowBlurFn>(blur_ptr),
+        ))
+    });
+
+    if let Some((get_cid, set_blur)) = syms
+        && window_number > 0
+    {
+        unsafe {
+            let cid = get_cid();
+            let _ = set_blur(cid, window_number as u32, radius);
         }
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-pub fn hide_traffic_lights(_window: &Window) {}
-
 #[cfg(target_os = "macos")]
-fn sync_macos_window_vibrancy(window: &Window, vibrancy: bool, dark: bool) {
+fn sync_macos_window_vibrancy(window: &Window, opacity: u8, dark: bool) {
     use objc2::msg_send;
     use objc2::runtime::{AnyClass, AnyObject};
     use objc2_app_kit::NSView;
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-
-    const PORTUS_VIBRANCY_ID: &std::ffi::CStr = c"portus.native.vibrancy";
-    const NS_VIEW_WIDTH_SIZABLE: usize = 1 << 1;
-    const NS_VIEW_HEIGHT_SIZABLE: usize = 1 << 4;
-    const NS_WINDOW_BELOW: isize = -1;
-    // `gpui-pre-macos 0.3.7` creates a custom `BlurredView` (`NSVisualEffectView`
-    // subclass) that both defaults to `Selection` (no `CABackdropLayer` on macOS
-    // 27+) and strips all tint/fill layers in `updateLayer`. That leaves a raw,
-    // untinted blur where bright windows behind Portus wash out dark-mode text.
-    // Mounting a stock `NSVisualEffectView` with `HUDWindow` (13) + `BehindWindow`
-    // (0) + `Active` (1) preserves macOS's native DarkAqua/Aqua frosted tint and
-    // color saturation while hiding `BlurredView` to avoid double blur passes.
-    const NS_VISUAL_EFFECT_MATERIAL_HUD_WINDOW: isize = 13;
-    const NS_VISUAL_EFFECT_BLENDING_BEHIND_WINDOW: isize = 0;
-    const NS_VISUAL_EFFECT_STATE_ACTIVE: isize = 1;
 
     let Ok(handle) = HasWindowHandle::window_handle(window) else {
         return;
@@ -100,9 +101,8 @@ fn sync_macos_window_vibrancy(window: &Window, vibrancy: bool, dark: bool) {
     };
 
     // Match the native window's NSAppearance to Portus's active theme so
-    // macOS vibrancy uses DarkAqua (dark frosted glass) in dark themes even
-    // when the system is in Light mode, avoiding washed-out bright backdrops.
-    let appearance: *mut AnyObject = unsafe {
+    // native traffic lights and window chrome follow dark/light mode.
+    unsafe {
         if let (Some(ns_string_cls), Some(ns_appearance_cls)) = (
             AnyClass::get(c"NSString"),
             AnyClass::get(c"NSAppearance"),
@@ -123,124 +123,122 @@ fn sync_macos_window_vibrancy(window: &Window, vibrancy: bool, dark: bool) {
                 let win_obj: &AnyObject = &native;
                 let _: () = msg_send![win_obj, setAppearance: appearance];
             }
-            appearance
-        } else {
-            std::ptr::null_mut()
-        }
-    };
-
-    let Some(content_view) = native.contentView() else {
-        return;
-    };
-    let (Some(ns_string_cls), Some(vev_cls)) = (
-        AnyClass::get(c"NSString"),
-        AnyClass::get(c"NSVisualEffectView"),
-    ) else {
-        return;
-    };
-
-    unsafe {
-        let portus_id: *mut AnyObject =
-            msg_send![ns_string_cls, stringWithUTF8String: PORTUS_VIBRANCY_ID.as_ptr()];
-        let mut portus_vev: *mut AnyObject = std::ptr::null_mut();
-        let mut gpui_blurred_views: Vec<*mut AnyObject> = Vec::new();
-
-        for subview in content_view.subviews() {
-            let obj: &AnyObject = &subview;
-            let is_visual_effect: bool = msg_send![obj, isKindOfClass: vev_cls];
-            if !is_visual_effect {
-                continue;
-            }
-            let ident: *mut AnyObject = msg_send![obj, identifier];
-            let is_portus = !ident.is_null() && !portus_id.is_null() && {
-                let eq: bool = msg_send![ident, isEqualToString: portus_id];
-                eq
-            };
-            let ptr = (obj as *const AnyObject).cast_mut();
-            if is_portus {
-                portus_vev = ptr;
-            } else {
-                gpui_blurred_views.push(ptr);
-            }
-        }
-
-        if !vibrancy {
-            if !portus_vev.is_null() {
-                let _: () = msg_send![portus_vev, removeFromSuperview];
-            }
-            for bv in gpui_blurred_views {
-                let _: () = msg_send![bv, setHidden: true];
-            }
-            return;
-        }
-
-        for bv in gpui_blurred_views {
-            let _: () = msg_send![bv, setHidden: true];
-        }
-
-        if portus_vev.is_null() {
-            let alloc: *mut AnyObject = msg_send![vev_cls, alloc];
-            if alloc.is_null() {
-                return;
-            }
-            let frame = content_view.bounds();
-            let vev: *mut AnyObject = msg_send![alloc, initWithFrame: frame];
-            if vev.is_null() {
-                return;
-            }
-            if !portus_id.is_null() {
-                let _: () = msg_send![vev, setIdentifier: portus_id];
-            }
-            let mask = NS_VIEW_WIDTH_SIZABLE | NS_VIEW_HEIGHT_SIZABLE;
-            let _: () = msg_send![vev, setAutoresizingMask: mask];
-            if !appearance.is_null() {
-                let _: () = msg_send![vev, setAppearance: appearance];
-            }
-            let _: () = msg_send![vev, setMaterial: NS_VISUAL_EFFECT_MATERIAL_HUD_WINDOW];
-            let _: () =
-                msg_send![vev, setBlendingMode: NS_VISUAL_EFFECT_BLENDING_BEHIND_WINDOW];
-            let _: () = msg_send![vev, setState: NS_VISUAL_EFFECT_STATE_ACTIVE];
-            let cv_obj: &AnyObject = &content_view;
-            let nil: *mut AnyObject = std::ptr::null_mut();
-            let _: () = msg_send![
-                cv_obj,
-                addSubview: vev,
-                positioned: NS_WINDOW_BELOW,
-                relativeTo: nil
-            ];
-            let _: () = msg_send![vev, release];
-        } else {
-            if !appearance.is_null() {
-                let _: () = msg_send![portus_vev, setAppearance: appearance];
-            }
-            let _: () = msg_send![portus_vev, setMaterial: NS_VISUAL_EFFECT_MATERIAL_HUD_WINDOW];
-            let _: () =
-                msg_send![portus_vev, setBlendingMode: NS_VISUAL_EFFECT_BLENDING_BEHIND_WINDOW];
-            let _: () = msg_send![portus_vev, setState: NS_VISUAL_EFFECT_STATE_ACTIVE];
-            let _: () = msg_send![portus_vev, setHidden: false];
-            let _: () = msg_send![portus_vev, setNeedsDisplay: true];
         }
     }
+
+    // Apply pure behind-window Gaussian glass blur via macOS WindowServer
+    // (same mechanism used by Ghostty/Alacritty/Kitty), smoothly ramping blur
+    // radius from 100% -> 84% so dragging from 100% to 99% never pops harshly.
+    let win_obj: &AnyObject = &native;
+    let window_number: isize = unsafe { msg_send![win_obj, windowNumber] };
+    let blur_radius = if opacity >= 100 {
+        0
+    } else {
+        let delta = i32::from(100u8.saturating_sub(opacity.clamp(50, 100)));
+        ((delta * 30) / 16).clamp(1, 30)
+    };
+    set_macos_window_blur_radius(window_number, blur_radius);
 }
 
 #[cfg(not(target_os = "macos"))]
-fn sync_macos_window_vibrancy(_window: &Window, _vibrancy: bool, _dark: bool) {}
+fn sync_macos_window_vibrancy(_window: &Window, _opacity: u8, _dark: bool) {}
 
 pub fn apply_window_style(window: &Window, opacity: u8, dark: bool, cx: &mut App) {
     // `gpui-component`'s RootPlugin paints an opaque `theme.tokens.background`
     // on the Base `Root` surface unless overridden on `Root`'s own style.
     // Clear it to transparent so `Workspace`'s translucent surfaces and the
-    // native macOS blur/transparency layers beneath can actually show through.
+    // native macOS glass/vibrancy layers beneath can actually show through.
     if let Some(Some(root)) = window.root::<Root>() {
         root.update(cx, |root, cx| {
             root.style().background = Some(transparent_black().into());
             cx.notify();
         });
     }
-    let blurred = opacity < 100;
     window.set_background_appearance(window_background_appearance(opacity));
-    sync_macos_window_vibrancy(window, blurred, dark);
-    hide_traffic_lights(window);
+    sync_macos_window_vibrancy(window, opacity, dark);
+}
+
+#[cfg(target_os = "macos")]
+pub fn hide_window(window: &Window) -> bool {
+    use objc2::msg_send;
+    use objc2::runtime::AnyObject;
+    use objc2_app_kit::NSView;
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return false;
+    };
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+        return false;
+    };
+    let view = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
+    let Some(native) = view.window() else {
+        return false;
+    };
+    let win_obj: &AnyObject = &native;
+    let nil: *mut AnyObject = std::ptr::null_mut();
+    unsafe {
+        let _: () = msg_send![win_obj, orderOut: nil];
+    }
+    true
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn hide_window(_window: &Window) -> bool {
+    false
+}
+
+#[cfg(target_os = "macos")]
+pub fn show_window(window: &Window) {
+    use objc2::msg_send;
+    use objc2::runtime::AnyObject;
+    use objc2_app_kit::NSView;
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+        return;
+    };
+    let view = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
+    let Some(native) = view.window() else {
+        return;
+    };
+    let win_obj: &AnyObject = &native;
+    let nil: *mut AnyObject = std::ptr::null_mut();
+    unsafe {
+        let _: () = msg_send![win_obj, makeKeyAndOrderFront: nil];
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn show_window(_window: &Window) {}
+
+#[cfg(target_os = "macos")]
+pub fn is_window_visible(window: &Window) -> bool {
+    use objc2::msg_send;
+    use objc2::runtime::AnyObject;
+    use objc2_app_kit::NSView;
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return false;
+    };
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+        return false;
+    };
+    let view = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
+    let Some(native) = view.window() else {
+        return false;
+    };
+    let win_obj: &AnyObject = &native;
+    unsafe { msg_send![win_obj, isVisible] }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn is_window_visible(_window: &Window) -> bool {
+    true
 }
 
 #[cfg(target_os = "macos")]

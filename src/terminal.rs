@@ -1770,8 +1770,8 @@ impl Render for TerminalSession {
             .flex()
             .flex_col()
             .text_color(rgb(fg))
-            .px(px(14.))
-            .pt(px(10.))
+            .px(px(12.))
+            .pt(px(8.))
             .pb(px(10.));
 
         if let Some(view) = &self.terminal {
