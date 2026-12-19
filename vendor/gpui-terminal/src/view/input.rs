@@ -591,7 +591,7 @@ impl<T: Transport> TerminalView<T> {
         self.last_hover_cell = cell;
         let next = cell.and_then(|(col, row)| {
             self.terminal
-                .with_grid(|grid| grid.link_at(col, row).map(|m| (row, m.columns)))
+                .with_grid(|grid| grid.link_at(col, row).map(|matched| matched.spans))
         });
         if self.hovered_link != next {
             self.hovered_link = next;

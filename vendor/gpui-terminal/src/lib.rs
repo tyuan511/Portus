@@ -20,7 +20,8 @@ mod view;
 pub use consts::DEFAULT_GRID_SIZE;
 pub use error::{Error, Result};
 pub use event::TerminalEvent;
-pub use grid::{Grid, GridSize, LinkKind, LinkMatch, SearchMatch, SearchOptions, SelectionSide};
+pub use grid::{Grid, GridSize, LinkKind, LinkMatch, LinkSpan, SearchMatch, SearchOptions,
+               SelectionSide};
 pub use keys::{KeyEventKind, KeyInput, KeyModes, key_event_to_bytes_with_modes, key_to_bytes, key_to_bytes_with_modes};
 pub use mouse::{MouseButton, MouseInput, MouseModifiers, mouse_to_bytes};
 pub use osc::{OscEvent, OscScanner, ShellMark, TerminalProgress};

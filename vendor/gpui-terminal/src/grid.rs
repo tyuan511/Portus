@@ -21,8 +21,7 @@ use crate::osc::{GraphicsEscape, OscEvent, OscScanner, ShellMark};
 use crate::view::TerminalPalette;
 
 mod links;
-pub use links::{LinkKind, LinkMatch};
-use links::find_link_at_column;
+pub use links::{LinkKind, LinkMatch, LinkSpan};
 
 mod search;
 pub use search::{SearchMatch, SearchOptions};
@@ -546,7 +545,9 @@ impl Grid {
     }
 
     /// Returns either an OSC 8 hyperlink, a detected `http(s)://` URL, or a
-    /// local file path reference under visible cell `(column, row)`.
+    /// local file path reference under visible cell `(column, row)`. Detected
+    /// links are matched on the whole logical line, so one the terminal
+    /// soft-wrapped across rows is returned whole from every row it covers.
     pub fn link_at(&self, column: usize, row: usize) -> Option<LinkMatch> {
         let size = self.size();
         if row >= size.rows || column >= size.columns || size.columns == 0 {
@@ -575,36 +576,11 @@ impl Grid {
             while end < size.columns && matches_uri(end) {
                 end += 1;
             }
-            return Some(LinkMatch { kind:    LinkKind::Url(uri),
-                                    columns: start..end, });
+            return Some(LinkMatch { kind:  LinkKind::Url(uri),
+                                    spans: vec![LinkSpan { row, columns: start..end }] });
         }
 
-        let mut text = String::with_capacity(size.columns);
-        let mut char_spans: Vec<(usize, usize, usize)> = Vec::with_capacity(size.columns);
-        for (col, cell) in self.row_cells(row).enumerate() {
-            if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
-                continue;
-            }
-            let col_end = if cell.flags.contains(Flags::WIDE_CHAR) && col + 1 < size.columns {
-                col + 2
-            }
-            else {
-                col + 1
-            };
-            let ch = if cell.c == '\0' { ' ' } else { cell.c };
-            char_spans.push((text.len(), col, col_end));
-            text.push(ch);
-        }
-        let trimmed_len = text.trim_end_matches(' ').len();
-        text.truncate(trimmed_len);
-        while char_spans.last().is_some_and(|&(b, _, _)| b >= trimmed_len) {
-            char_spans.pop();
-        }
-        if text.is_empty() {
-            return None;
-        }
-
-        find_link_at_column(&text, &char_spans, column)
+        self.detected_link_at(column, row)
     }
 
     /// Returns either an OSC 8 hyperlink or a detected `http(s)://` URL under `(column, row)`.

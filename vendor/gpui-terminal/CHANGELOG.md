@@ -20,6 +20,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Cmd+Click on a URL or file path the terminal had soft-wrapped across rows
+  opened a truncated link from its first row and nothing from the rows after
+  it, since links were only detected within a single row. Detection now
+  follows the wrapped rows of the whole logical line, so the complete link
+  opens from any row it covers, and hovering underlines it on every row.
+  Combining marks are kept in the detected text, and wide characters that
+  straddle a row boundary stay whole.
 - `PtyTransport::terminate`, dropping it, and `process_id` could block until
   the child exited, so a child that didn't exit on its own hung them forever:
   the reader thread held the child's lock across its blocking `wait`, and

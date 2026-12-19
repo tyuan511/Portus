@@ -508,7 +508,7 @@ fn search_supports_case_sensitivity_regex_wide_chars_and_wrapped_lines() {
 
 #[test]
 fn link_at_detects_urls_osc8_and_file_paths_with_cjk_alignment() {
-    use crate::{LinkKind, LinkMatch};
+    use crate::{LinkKind, LinkMatch, LinkSpan};
 
     let mut grid = grid(80, 6);
     grid.feed(b"\x1b]8;;https://example.com\x07ClickMe\x1b]8;;\x07\r\n");
@@ -522,7 +522,7 @@ fn link_at_detects_urls_osc8_and_file_paths_with_cjk_alignment() {
         grid.link_at(3, 0),
         Some(LinkMatch {
             kind: LinkKind::Url("https://example.com".to_owned()),
-            columns: 0..7,
+            spans: vec![LinkSpan { row: 0, columns: 0..7 }],
         })
     );
 
@@ -531,7 +531,7 @@ fn link_at_detects_urls_osc8_and_file_paths_with_cjk_alignment() {
         grid.link_at(6, 1),
         Some(LinkMatch {
             kind: LinkKind::Url("https://portus.dev/docs?a=1".to_owned()),
-            columns: 5..32,
+            spans: vec![LinkSpan { row: 1, columns: 5..32 }],
         })
     );
     assert!(grid.link_at(0, 1).is_none());
@@ -545,7 +545,7 @@ fn link_at_detects_urls_osc8_and_file_paths_with_cjk_alignment() {
                 line: Some(42),
                 column: Some(10),
             },
-            columns: 9..26,
+            spans: vec![LinkSpan { row: 2, columns: 9..26 }],
         })
     );
 
@@ -579,6 +579,146 @@ fn link_at_detects_urls_osc8_and_file_paths_with_cjk_alignment() {
     for col in [9, 22, 30, 40] {
         assert!(grid.link_at(col, 4).is_none(), "unexpected match at col {col}");
     }
+}
+
+#[test]
+fn link_at_follows_soft_wrapped_rows() {
+    use crate::{LinkKind, LinkMatch, LinkSpan};
+
+    let mut grid = grid(20, 8);
+    grid.feed(b"open https://portus.dev/docs/getting-started/quick-tour now\r\n");
+    grid.feed(b"see src/terminal/view/input.rs:120:5 ok\r\n");
+    assert_eq!(grid.row_text(0), "open https://portus.");
+    assert_eq!(grid.row_text(1), "dev/docs/getting-sta");
+    assert_eq!(grid.row_text(2), "rted/quick-tour now");
+    assert_eq!(grid.row_text(3), "see src/terminal/vie");
+    assert_eq!(grid.row_text(4), "w/input.rs:120:5 ok");
+
+    let url = || {
+        Some(LinkMatch {
+            kind: LinkKind::Url("https://portus.dev/docs/getting-started/quick-tour".to_owned()),
+            spans: vec![LinkSpan { row: 0, columns: 5..20 },
+                         LinkSpan { row: 1, columns: 0..20 },
+                         LinkSpan { row: 2, columns: 0..15 }],
+        })
+    };
+    // Every row of the wrapped URL resolves to the whole URL, start to end.
+    for (col, row) in [(5, 0), (19, 0), (0, 1), (19, 1), (0, 2), (14, 2)] {
+        assert_eq!(grid.link_at(col, row), url(), "no whole link at ({col}, {row})");
+    }
+    // Text before and after it on its rows is not part of the link.
+    for (col, row) in [(0, 0), (4, 0), (15, 2), (16, 2), (19, 2)] {
+        assert!(grid.link_at(col, row).is_none(), "unexpected match at ({col}, {row})");
+    }
+
+    // A file path reference wrapped across rows, with its :line:col.
+    assert_eq!(
+        grid.link_at(10, 4),
+        Some(LinkMatch {
+            kind: LinkKind::FilePath {
+                path:   "src/terminal/view/input.rs".to_owned(),
+                line:   Some(120),
+                column: Some(5),
+            },
+            spans: vec![LinkSpan { row: 3, columns: 4..20 }, LinkSpan { row: 4, columns: 0..16 }],
+        })
+    );
+    assert!(grid.link_at(10, 3).is_some());
+    assert!(grid.link_at(15, 4).is_some());
+    for (col, row) in [(0, 3), (3, 3), (16, 4), (19, 4)] {
+        assert!(grid.link_at(col, row).is_none(), "unexpected match at ({col}, {row})");
+    }
+}
+
+#[test]
+fn link_at_keeps_hard_wrapped_rows_apart() {
+    let mut grid = grid(20, 6);
+    grid.feed(b"goto https://portus.dev/docs.\r\n");
+    grid.feed(b"https://a.dev\r\n/x\r\n");
+    assert_eq!(grid.row_text(0), "goto https://portus.");
+    assert_eq!(grid.row_text(1), "dev/docs.");
+
+    // Trailing punctuation is still trimmed off a wrapped URL.
+    assert_eq!(
+        grid.url_at(2, 1).as_deref(),
+        Some("https://portus.dev/docs")
+    );
+    assert_eq!(grid.url_at(7, 1).as_deref(), Some("https://portus.dev/docs"));
+    assert!(grid.url_at(8, 1).is_none());
+
+    // A hard newline ends the logical line: the next row is not a continuation.
+    assert_eq!(grid.url_at(3, 2).as_deref(), Some("https://a.dev"));
+    assert!(grid.url_at(1, 3).is_none());
+}
+
+#[test]
+fn link_at_opens_a_long_oauth_url_wrapped_over_four_rows_whole() {
+    // A `colab-cli` authorization URL in a 225-column terminal, indented by
+    // two columns: it soft-wraps over three full rows and a short fourth, and
+    // only the first row carries the `https://` scheme.
+    const URL: &str = concat!(
+        "https://accounts.google.com/o/oauth2/auth?response_type=code",
+        "&client_id=764086051850-6qr4p6gpi6hn506pt8ejug83di341hur.apps.googleusercontent.com",
+        "&redirect_uri=https%3A%2F%2Fsdk.cloud.google.com%2Fapplicationdefaultauthcode.html",
+        "&scope=openid+https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fuserinfo.profile",
+        "+https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fuserinfo.email",
+        "+https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcloud-platform",
+        "+https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcollaboratory",
+        "+https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fdrive.file",
+        "&state=BigdCvvpLC0paY7QhkOtSJruWCqOoK",
+        "&code_challenge=kz9ISk-x8V796-D4OtPw0Rzeq24ym6wdPQbQMjdYoI",
+        "&code_challenge_method=S256&prompt=consent&token_usage=remote&access_type=offline",
+    );
+    let mut grid = grid(225, 8);
+    grid.feed(format!("  {URL}\r\n").as_bytes());
+    assert_eq!(grid.row_text(0), format!("  {}", &URL[..223]));
+    assert_eq!(grid.row_text(1), &URL[223..448]);
+    assert_eq!(grid.row_text(2), &URL[448..673]);
+    assert_eq!(grid.row_text(3), "ote&access_type=offline");
+
+    for (col, row) in [(2, 0), (100, 0), (224, 0), (0, 1), (224, 1), (0, 2), (224, 2), (0, 3), (22, 3)] {
+        assert_eq!(
+            grid.url_at(col, row).as_deref(),
+            Some(URL),
+            "no whole link at ({col}, {row})"
+        );
+    }
+    assert!(grid.url_at(0, 0).is_none(), "the indent is not part of the link");
+    assert!(grid.url_at(23, 3).is_none(), "past the end of the link");
+}
+
+#[test]
+fn link_at_across_wraps_keeps_wide_chars_whole() {
+    // "你" spans cols 1..3 of the wrapped row; clicking either half is on it.
+    let mut wide = grid(13, 4);
+    wide.feed("https://a.dev/你好 ok\r\n".as_bytes());
+    assert_eq!(wide.row_text(0), "https://a.dev");
+    for (col, row) in [(0, 0), (12, 0), (0, 1), (1, 1), (2, 1), (3, 1), (4, 1)] {
+        assert_eq!(
+            wide.url_at(col, row).as_deref(),
+            Some("https://a.dev/你好"),
+            "no whole link at ({col}, {row})"
+        );
+    }
+    assert!(wide.url_at(5, 1).is_none());
+    assert!(wide.url_at(7, 1).is_none());
+
+    // A wide char that does not fit at the row's end is pushed to the next
+    // row behind a blank placeholder, which is not part of the text.
+    let mut pushed = grid(14, 4);
+    pushed.feed("https://a.dev你 ok\r\n".as_bytes());
+    assert_eq!(pushed.row_text(0), "https://a.dev");
+    assert_eq!(pushed.url_at(12, 0).as_deref(), Some("https://a.dev你"));
+    assert_eq!(pushed.url_at(1, 1).as_deref(), Some("https://a.dev你"));
+    assert!(pushed.url_at(2, 1).is_none());
+
+    // Combining marks ride on the cell before them and stay in the URL.
+    let mut combining = grid(30, 2);
+    combining.feed("https://a.dev/cafe\u{301} ok\r\n".as_bytes());
+    assert_eq!(
+        combining.url_at(10, 0).as_deref(),
+        Some("https://a.dev/cafe\u{301}")
+    );
 }
 
 #[test]

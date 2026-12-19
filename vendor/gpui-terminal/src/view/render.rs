@@ -20,7 +20,7 @@ use super::metrics::{CellMetrics, terminal_font};
 use super::{TerminalCursorStyle, TerminalPalette, TerminalView, palette};
 use crate::graphics::VisibleImage;
 use crate::grid::SearchHighlight;
-use crate::{Grid, SelectionSide, Transport};
+use crate::{Grid, LinkSpan, SelectionSide, Transport};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CursorRender {
@@ -55,7 +55,7 @@ struct CachedRow {
 pub(super) struct RowRenderCache {
     revision:     Option<u64>,
     solid_cursor: bool,
-    hovered_link: Option<(usize, Range<usize>)>,
+    hovered_link: Option<Vec<LinkSpan>>,
     rows:         Vec<CachedRow>,
     pool:         HashMap<u64, (u64, Option<Arc<ShapedLine>>)>,
     pool_tick:    u64,
@@ -368,7 +368,8 @@ impl<T: Transport> TerminalView<T> {
                     let hovered_cols = self
                         .hovered_link
                         .as_ref()
-                        .and_then(|(r, cols)| (*r == row).then_some(cols));
+                        .and_then(|spans| spans.iter().find(|span| span.row == row))
+                        .map(|span| &span.columns);
                     let trigger_colors = if triggers.has_colors() {
                         row_trigger_colors(grid, row, triggers)
                     } else {

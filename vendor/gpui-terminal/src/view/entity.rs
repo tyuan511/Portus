@@ -1,6 +1,5 @@
 //! The view entity: its state, its pump, and what a host can ask of it.
 
-use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -12,7 +11,8 @@ use gpui_kit::{
 use super::TerminalStyle;
 use super::metrics::CellMetrics;
 use super::render::RowRenderCache;
-use crate::{GridSize, MouseButton, Result, SelectionSide, Terminal, TerminalEvent, Transport};
+use crate::{GridSize, LinkSpan, MouseButton, Result, SelectionSide, Terminal, TerminalEvent,
+            Transport};
 
 const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(530);
 const SYNC_UPDATE_SAFETY_TIMER: Duration = Duration::from_millis(64);
@@ -55,7 +55,7 @@ pub struct TerminalView<T> {
     pub(super) selection_dragged:  bool,
     pub(super) mirror_input:       bool,
     pub(super) held_keys:          std::collections::HashSet<String>,
-    pub(super) hovered_link:       Option<(usize, Range<usize>)>,
+    pub(super) hovered_link:       Option<Vec<LinkSpan>>,
     pub(super) focused:            bool,
     pub(super) cursor_blink_on:   bool,
     pub(super) row_cache:         RowRenderCache,
