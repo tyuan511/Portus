@@ -3,6 +3,21 @@ use std::time::{Duration, Instant};
 
 use gpui_terminal::{GridSize, PtyCommand, PtyTransport, TerminalBuilder};
 
+use super::TerminalConfig;
+use crate::settings::{HostKeyPolicy, Settings};
+
+#[test]
+fn terminal_config_carries_connection_settings_for_reconnects() {
+    let settings = Settings {
+        host_key_policy: HostKeyPolicy::Strict,
+        connect_timeout_secs: 45,
+        ..Settings::default()
+    };
+    let config = TerminalConfig::from_settings(&settings);
+    assert_eq!(config.host_key_policy, HostKeyPolicy::Strict);
+    assert_eq!(config.connect_timeout_secs, 45);
+}
+
 #[test]
 #[ignore = "release-mode grid throughput benchmark"]
 fn benchmark_grid_output_fragments() {

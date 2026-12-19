@@ -876,6 +876,7 @@ impl TerminalSession {
         self.trigger_enabled.store(has_triggers, Ordering::Relaxed);
         self.ssh_route.keep_alive_secs = self.config.keep_alive_secs;
         self.ssh_route.connect_timeout_secs = self.config.connect_timeout_secs;
+        self.ssh_route.host_key_policy = self.config.host_key_policy;
         if let Some(view) = &self.terminal {
             if scrollback_changed {
                 view.read(cx)

@@ -12,7 +12,8 @@ use gpui_terminal::{
 use crate::agent_bus::default_socket_path;
 use crate::protocols::{SerialTransport, TelnetTransport};
 use crate::settings::{
-    BellMode, CursorStyle, HostProtocol, Language, LineHeightPreset, ScrollbackLimit, Settings,
+    BellMode, CursorStyle, HostKeyPolicy, HostProtocol, Language, LineHeightPreset,
+    ScrollbackLimit, Settings,
     ShellSettings, TriggerRule,
 };
 use crate::ssh::SshTransport;
@@ -95,6 +96,7 @@ pub struct TerminalConfig {
     pub scrollback: ScrollbackLimit,
     pub keep_alive_secs: u16,
     pub connect_timeout_secs: u16,
+    pub host_key_policy: HostKeyPolicy,
     pub auto_reconnect: bool,
     pub language: Language,
 }
@@ -123,6 +125,7 @@ impl TerminalConfig {
             scrollback: settings.scrollback,
             keep_alive_secs: settings.keep_alive_secs,
             connect_timeout_secs: settings.connect_timeout_secs,
+            host_key_policy: settings.host_key_policy,
             auto_reconnect: settings.auto_reconnect,
             language: settings.language,
         }
