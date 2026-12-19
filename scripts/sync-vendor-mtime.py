@@ -1,18 +1,26 @@
 #!/usr/bin/env python3
-"""Set deterministic modification times on clean git-tracked files under vendor/.
+"""Keep unchanged vendor/ file mtimes warm across CI caches without hiding edits.
 
 GitHub Actions checkouts assign the current timestamp to every file, which
-causes Cargo to treat path-patched crates under vendor/ and all downstream GPUI
-crates as dirty even when their contents have not changed since the cached
-build. Mapping each file's git blob SHA-1 to a fixed timestamp keeps unchanged
-crates fresh across CI runs while changing the mtime whenever content changes.
+causes Cargo to treat unchanged path-patched crates under vendor/ as dirty.
+Previously this script mapped each blob SHA-1 to a fixed timestamp across
+[2001, 2027], which could set a newly modified file's mtime *older* than a
+cached .rlib so Cargo skipped recompiling it.
+
+Instead, we persist the `{path: [blob_sha, mtime]}` manifest inside `target/`:
+- If a file's blob SHA-1 matches the cached manifest, restore its saved mtime
+  so unchanged crates stay fresh.
+- If a file is new, changed, or no manifest exists yet, keep its current
+  checkout mtime (strictly newer than cached artifacts) and record it.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
+import time
 
 
 def git_lines(args: list[str]) -> list[str]:
@@ -20,26 +28,66 @@ def git_lines(args: list[str]) -> list[str]:
     return [line for line in out.splitlines() if line]
 
 
+def load_manifest(path: str) -> dict[str, tuple[str, float]]:
+    if not os.path.isfile(path):
+        return {}
+    try:
+        raw = json.loads(open(path, encoding="utf-8").read())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, tuple[str, float]] = {}
+    for k, v in raw.items():
+        if isinstance(k, str) and isinstance(v, list) and len(v) == 2:
+            sha, ts = v
+            if isinstance(sha, str) and isinstance(ts, (int, float)):
+                out[k] = (sha, float(ts))
+    return out
+
+
 def main() -> int:
     root = sys.argv[1] if len(sys.argv) > 1 else "vendor"
     if not os.path.isdir(root):
         return 0
 
+    target_dir = "target"
+    manifest_path = os.path.join(target_dir, ".vendor-mtimes.json")
+    prev = load_manifest(manifest_path)
+
     dirty = set(git_lines(["diff", "--name-only", "--", root]))
     dirty.update(git_lines(["diff", "--cached", "--name-only", "--", root]))
 
-    updated = 0
+    next_manifest: dict[str, list[object]] = {}
+    restored = 0
+    kept_new = 0
+    now = time.time()
+
     for line in git_lines(["ls-files", "-s", "--", root]):
         meta, path = line.split("\t", 1)
         if path in dirty or not os.path.isfile(path):
             continue
         blob_sha = meta.split()[1]
-        # Spread timestamps deterministically across [2001-09-09, 2027-01-15].
-        ts = 1_000_000_000 + (int(blob_sha[:8], 16) % 800_000_000)
-        os.utime(path, (ts, ts))
-        updated += 1
+        cached = prev.get(path)
+        if cached is not None and cached[0] == blob_sha:
+            ts = cached[1]
+            os.utime(path, (ts, ts))
+            next_manifest[path] = [blob_sha, ts]
+            restored += 1
+        else:
+            ts = max(os.stat(path).st_mtime, now)
+            os.utime(path, (ts, ts))
+            next_manifest[path] = [blob_sha, ts]
+            kept_new += 1
 
-    print(f"Synced deterministic mtimes on {updated} tracked files in {root}/")
+    os.makedirs(target_dir, exist_ok=True)
+    with open(manifest_path, "w", encoding="utf-8") as f:
+        json.dump(next_manifest, f, sort_keys=True)
+
+    print(
+        f"Synced {root}/ mtimes: {restored} unchanged restored, "
+        f"{kept_new} new/changed kept fresh"
+    )
     return 0
 
 
