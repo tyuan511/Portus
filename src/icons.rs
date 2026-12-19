@@ -52,6 +52,7 @@ pub enum Icon {
     Mcp,
     Copy,
     MoreHorizontal,
+    Info,
 }
 
 impl Icon {
@@ -93,6 +94,7 @@ impl Icon {
             Self::Mcp => "icons/mcp.svg",
             Self::Copy => "icons/copy.svg",
             Self::MoreHorizontal => "icons/more_horizontal.svg",
+            Self::Info => "icons/info.svg",
         }
     }
 
@@ -130,6 +132,7 @@ impl Icon {
             Self::Palette => 0xaf52de,    // Apple Purple
             Self::Keyboard => 0x636366,   // Apple System Gray
             Self::Mcp => 0x5856d6,        // Apple Indigo
+            Self::Info => 0x0a84ff,       // Apple Sky Blue
             _ => 0x007aff,
         }
     }
@@ -275,6 +278,9 @@ impl Icon {
             ),
             "icons/more_horizontal.svg" => Some(
                 br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><circle cx="5.5" cy="12" r="1.75"/><circle cx="12" cy="12" r="1.75"/><circle cx="18.5" cy="12" r="1.75"/></svg>"##,
+            ),
+            "icons/info.svg" => Some(
+                br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 11.5V16"/><path d="M12 8h.01"/></svg>"##,
             ),
             _ => None,
         }

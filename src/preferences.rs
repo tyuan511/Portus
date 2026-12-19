@@ -61,10 +61,11 @@ enum SettingsTab {
     Sync,
     Security,
     Shortcuts,
+    About,
 }
 
 impl SettingsTab {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Appearance,
         Self::Terminal,
         Self::Connection,
@@ -72,6 +73,7 @@ impl SettingsTab {
         Self::Sync,
         Self::Security,
         Self::Shortcuts,
+        Self::About,
     ];
 
     fn label(self, language: Language) -> &'static str {
@@ -82,7 +84,8 @@ impl SettingsTab {
             Self::Mcp => language.text("MCP Server", "MCP 服务"),
             Self::Sync => language.text("Cloud Sync", "云同步"),
             Self::Security => language.text("Security & Vault", "安全与备份"),
-            Self::Shortcuts => language.text("Shortcuts & About", "快捷键与关于"),
+            Self::Shortcuts => language.text("Shortcuts", "快捷键"),
+            Self::About => language.text("About", "关于"),
         }
     }
 
@@ -95,6 +98,7 @@ impl SettingsTab {
             Self::Sync => Icon::Cloud,
             Self::Security => Icon::Lock,
             Self::Shortcuts => Icon::Keyboard,
+            Self::About => Icon::Info,
         }
     }
 
@@ -107,6 +111,7 @@ impl SettingsTab {
             Self::Sync => 0x30b0c7,
             Self::Security => 0xff3b30,
             Self::Shortcuts => 0x636366,
+            Self::About => 0x0a84ff,
         }
     }
 }
@@ -616,7 +621,7 @@ impl Preferences {
     }
 
     pub fn open_about_tab(&mut self, cx: &mut Context<Self>) {
-        self.active_tab = SettingsTab::Shortcuts;
+        self.active_tab = SettingsTab::About;
         self.recording_shortcut_id = None;
         cx.notify();
     }
@@ -1185,7 +1190,7 @@ impl Render for Preferences {
                                             .flatten(),
                                     )
                                     .children(
-                                        (tab == SettingsTab::Shortcuts)
+                                        (tab == SettingsTab::About)
                                             .then(|| {
                                                 self.updater.status().has_pending_update().then(
                                                     || {
@@ -1246,6 +1251,7 @@ impl Render for Preferences {
                 SettingsTab::Connection => self.render_connection(&saved, colors, language, cx),
                 SettingsTab::Security => self.render_security(colors, language, cx),
                 SettingsTab::Shortcuts => self.render_shortcuts(&saved, colors, language, cx),
+                SettingsTab::About => self.render_about(&saved, colors, language, cx),
                 SettingsTab::Mcp | SettingsTab::Sync => unreachable!(),
             };
             div()

@@ -1531,6 +1531,48 @@ impl Preferences {
             }),
         );
 
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(16.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .mb(px(-8.))
+                    .child(group_title(
+                        language.text(
+                            "Keyboard Shortcuts (click pill to record)",
+                            "键盘快捷键（点击徽章可录制新按键）",
+                        ),
+                        colors,
+                    ))
+                    .child(
+                        secondary_button(
+                            "pref-reset-shortcuts",
+                            None,
+                            language.text("Reset Defaults", "恢复默认"),
+                            colors,
+                        )
+                        .h(px(23.))
+                        .px(px(8.))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.reset_shortcuts(window, cx);
+                        })),
+                    ),
+            )
+            .child(shortcuts_card)
+    }
+
+    /// Version, updates, and the local configuration folder.
+    pub(super) fn render_about(
+        &self,
+        saved: &Settings,
+        colors: Colors,
+        language: Language,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Div {
         let config_path_display = self
             .store
             .read(cx)
@@ -1950,33 +1992,18 @@ impl Preferences {
                                 this.save(|s| s.auto_check_updates = v, window, cx);
                             })),
                     ),
-            )
+            );
+        let diagnostics_card = inset_card(colors)
             .child(
-                inset_row(true, colors)
+                inset_row(false, colors)
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(colors.foreground))
-                                    .child(language.text(
-                                        "Local Config & Diagnostics",
-                                        "本地配置与诊断",
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(11.))
-                                    .text_color(rgb(colors.secondary))
-                                    .child(config_path_display),
-                            ),
+                            .truncate()
+                            .text_size(px(11.))
+                            .text_color(rgb(colors.secondary))
+                            .child(config_path_display),
                     )
                     .child(
                         div()
@@ -2012,39 +2039,13 @@ impl Preferences {
             .flex()
             .flex_col()
             .gap(px(16.))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .mb(px(-8.))
-                    .child(group_title(
-                        language.text(
-                            "Keyboard Shortcuts (click pill to record)",
-                            "键盘快捷键（点击徽章可录制新按键）",
-                        ),
-                        colors,
-                    ))
-                    .child(
-                        secondary_button(
-                            "pref-reset-shortcuts",
-                            None,
-                            language.text("Reset Defaults", "恢复默认"),
-                            colors,
-                        )
-                        .h(px(23.))
-                        .px(px(8.))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.reset_shortcuts(window, cx);
-                        })),
-                    ),
-            )
-            .child(shortcuts_card)
+            .child(group_title(language.text("Updates", "更新"), colors))
+            .child(about_card)
             .child(group_title(
-                language.text("About & Updates", "关于与更新"),
+                language.text("Local Config & Diagnostics", "本地配置与诊断"),
                 colors,
             ))
-            .child(about_card)
+            .child(diagnostics_card)
     }
 }
 
@@ -2077,6 +2078,13 @@ fn shortcut_meta(id: &str, language: Language) -> (&'static str, &'static str) {
         "new_tab" => (
             language.text("New Local Terminal", "新建本地终端"),
             language.text("Open a new local shell tab in the titlebar", "在标题栏创建新的本地 Shell 标签"),
+        ),
+        "reopen_tab" => (
+            language.text("Reopen Closed Tab", "恢复已关闭标签"),
+            language.text(
+                "Bring back the most recently closed tab",
+                "恢复最近关闭的标签页",
+            ),
         ),
         "new_window" => (
             language.text("New Window", "新建窗口"),
