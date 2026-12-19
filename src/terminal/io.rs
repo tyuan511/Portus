@@ -189,6 +189,12 @@ impl TerminalSession {
             )
             .into(),
         ));
+        let remote_dir = self
+            .cwd()
+            .filter(|c| c.starts_with('/') && !c.contains('\0'))
+            .map(|c| c.trim_end_matches('/').to_owned())
+            .filter(|c| !c.is_empty())
+            .unwrap_or_else(|| "/tmp/portus-uploads".to_owned());
         const MAX_DROP_UPLOAD_BYTES: u64 = 64 * 1024 * 1024;
         cx.spawn(async move |session, cx| {
             let mut uploaded_paths = Vec::new();
@@ -232,7 +238,7 @@ impl TerminalSession {
                         return;
                     }
                 };
-                let remote = format!("/tmp/portus-uploads/{name}");
+                let remote = format!("{remote_dir}/{name}");
                 let rx = ctrl.upload_bytes(remote, bytes);
                 match rx.await {
                     Ok(Ok(path)) => uploaded_paths.push(path),

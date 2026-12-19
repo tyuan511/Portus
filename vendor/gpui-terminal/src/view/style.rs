@@ -37,6 +37,7 @@ pub struct TerminalStyle {
     pub paste_protection: bool,
     pub ligatures:        bool,
     pub font_fallbacks:   Vec<String>,
+    pub triggers:         crate::TriggerSet,
 }
 
 impl TerminalStyle {
@@ -54,7 +55,8 @@ impl TerminalStyle {
                option_as_meta: true,
                paste_protection: true,
                ligatures: true,
-               font_fallbacks: Vec::new() }
+               font_fallbacks: Vec::new(),
+               triggers: crate::TriggerSet::default() }
     }
 
     /// Line height multiplier relative to `font_size` (e.g. `1.4`, `1.6`, `1.8`).
@@ -114,6 +116,12 @@ impl TerminalStyle {
     /// Ordered fallback font families for CJK, symbol, and emoji glyphs.
     pub fn font_fallbacks(mut self, font_fallbacks: Vec<String>) -> Self {
         self.font_fallbacks = font_fallbacks;
+        self
+    }
+
+    /// Compiled trigger rules for inline keyword highlighting.
+    pub fn triggers(mut self, triggers: crate::TriggerSet) -> Self {
+        self.triggers = triggers;
         self
     }
 }

@@ -54,6 +54,7 @@ pub struct TerminalView<T> {
     pub(super) reporting_button:   Option<MouseButton>,
     pub(super) selection_dragged:  bool,
     pub(super) mirror_input:       bool,
+    pub(super) held_keys:          std::collections::HashSet<String>,
     pub(super) hovered_link:       Option<(usize, Range<usize>)>,
     pub(super) focused:            bool,
     pub(super) cursor_blink_on:   bool,
@@ -124,6 +125,7 @@ impl<T: Transport> TerminalView<T> {
                reporting_button: None,
                selection_dragged: false,
                mirror_input: false,
+               held_keys: std::collections::HashSet::new(),
                hovered_link: None,
                focused: false,
                cursor_blink_on: true,
@@ -227,6 +229,7 @@ impl<T: Transport> TerminalView<T> {
                              });
             let on_blur = cx.on_blur(&focus_handle, window, |this, _, cx| {
                                 this.focused = false;
+                                this.held_keys.clear();
                                 this.stop_cursor_blink();
                                 this.send_focus_event(false);
                                 cx.notify();
@@ -240,6 +243,7 @@ impl<T: Transport> TerminalView<T> {
                 self.reset_cursor_blink(cx);
             }
             else {
+                self.held_keys.clear();
                 self.stop_cursor_blink();
             }
             self.send_focus_event(is_focused);

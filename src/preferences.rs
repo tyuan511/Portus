@@ -125,6 +125,13 @@ pub struct Preferences {
     store: Entity<SettingsStore>,
     shell_path: Entity<InputState>,
     font_fallback: Entity<InputState>,
+    osc52_max_bytes_input: Entity<InputState>,
+    command_notify_input: Entity<InputState>,
+    quake_hotkey_input: Entity<InputState>,
+    trigger_pattern_input: Entity<InputState>,
+    trigger_new_color: Option<u32>,
+    trigger_new_notify: bool,
+    trigger_new_bell: bool,
     sftp_download_dir: Entity<InputState>,
     vault_passphrase: Entity<InputState>,
     show_passphrase: bool,
@@ -184,6 +191,9 @@ impl Preferences {
         let current_auto_lock = current.auto_lock_mins;
         let current_download_dir = current.sftp_download_dir.clone();
         let current_font_fallback = current.font_fallback.clone();
+        let current_osc52_max_bytes = current.osc52_max_bytes.to_string();
+        let current_command_notify = current.command_notify_secs.to_string();
+        let current_quake_hotkey = current.quake_hotkey.clone();
         let (shell_path, login_shell) = (current.shell.executable.clone(), current.shell.login);
 
         let shell_path = cx.new(|cx| {
@@ -204,6 +214,25 @@ impl Preferences {
             InputState::new(window, cx)
                 .placeholder("PingFang SC, Symbols Nerd Font")
                 .default_value(current_font_fallback)
+        });
+        let osc52_max_bytes_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("1048576")
+                .default_value(current_osc52_max_bytes)
+        });
+        let command_notify_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("10")
+                .default_value(current_command_notify)
+        });
+        let quake_hotkey_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(language.text("e.g. ⌥Space or ⌃`", "例如 ⌥Space 或 ⌃`"))
+                .default_value(current_quake_hotkey)
+        });
+        let trigger_pattern_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(language.text("Regex (e.g. ERROR|FATAL)", "正则（例如 ERROR|FATAL）"))
         });
         let vault_passphrase = cx.new(|cx| {
             InputState::new(window, cx)
@@ -361,6 +390,68 @@ impl Preferences {
                 }
             },
         );
+        let osc52_max_sub = cx.subscribe_in(
+            &osc52_max_bytes_input,
+            window,
+            |this, state, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                    let raw = state.read(cx).value().trim().to_owned();
+                    if let Ok(bytes) = raw.parse::<usize>() {
+                        let clamped = bytes.clamp(1024, 16 * 1024 * 1024);
+                        if this.store.read(cx).current.osc52_max_bytes != clamped {
+                            this.save(move |s| s.osc52_max_bytes = clamped, window, cx);
+                        }
+                    }
+                }
+            },
+        );
+        let command_notify_sub = cx.subscribe_in(
+            &command_notify_input,
+            window,
+            |this, state, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                    let raw = state.read(cx).value().trim().to_owned();
+                    if let Ok(secs) = raw.parse::<u16>() {
+                        let clamped = secs.min(3600);
+                        if this.store.read(cx).current.command_notify_secs != clamped {
+                            this.save(move |s| s.command_notify_secs = clamped, window, cx);
+                        }
+                    }
+                }
+            },
+        );
+        let quake_hotkey_sub = cx.subscribe_in(
+            &quake_hotkey_input,
+            window,
+            |this, state, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                    let next = state.read(cx).value().trim().to_owned();
+                    if !next.is_empty() && crate::platform::parse_global_hotkey(&next).is_none() {
+                        crate::notify::error(
+                            this.store.read(cx).current.language.text(
+                                "Invalid hotkey format. Try ⌥Space, ⌃`, or ctrl-shift-space.",
+                                "全局热键格式无效，请尝试 ⌥Space、⌃` 或 ctrl-shift-space。",
+                            ),
+                            window,
+                            cx,
+                        );
+                        return;
+                    }
+                    if this.store.read(cx).current.quake_hotkey != next {
+                        this.save(move |s| s.quake_hotkey = next, window, cx);
+                    }
+                }
+            },
+        );
+        let trigger_enter_sub = cx.subscribe_in(
+            &trigger_pattern_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.add_trigger_rule(window, cx);
+                }
+            },
+        );
         let passphrase_sub = cx.subscribe_in(
             &vault_passphrase,
             window,
@@ -405,6 +496,13 @@ impl Preferences {
             store,
             shell_path,
             font_fallback,
+            osc52_max_bytes_input,
+            command_notify_input,
+            quake_hotkey_input,
+            trigger_pattern_input,
+            trigger_new_color: Some(0xff5f56),
+            trigger_new_notify: true,
+            trigger_new_bell: false,
             sftp_download_dir,
             vault_passphrase,
             show_passphrase: false,
@@ -432,6 +530,10 @@ impl Preferences {
                 auto_lock_sub,
                 download_dir_sub,
                 font_fallback_sub,
+                osc52_max_sub,
+                command_notify_sub,
+                quake_hotkey_sub,
+                trigger_enter_sub,
                 passphrase_sub,
             ],
         }
@@ -440,6 +542,47 @@ impl Preferences {
     pub fn notify_mcp(&mut self, cx: &mut Context<Self>) {
         self.mcp_page.update(cx, |_, cx| cx.notify());
         cx.notify();
+    }
+
+    fn add_trigger_rule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pattern = self.trigger_pattern_input.read(cx).value().trim().to_owned();
+        if pattern.is_empty() {
+            return;
+        }
+        let test = gpui_terminal::TriggerSet::compile([(0, pattern.clone(), false, false, None)]);
+        if test.is_empty() {
+            crate::notify::error(
+                self.store.read(cx).current.language.text(
+                    "Invalid regular expression pattern.",
+                    "正则表达式无效，请检查语法。",
+                ),
+                window,
+                cx,
+            );
+            return;
+        }
+        let color = self.trigger_new_color;
+        let notify = self.trigger_new_notify;
+        let bell = self.trigger_new_bell;
+        self.save(
+            move |s| {
+                let id = s.next_trigger_id;
+                s.next_trigger_id = s.next_trigger_id.saturating_add(1);
+                s.triggers.push(crate::settings::TriggerRule {
+                    id,
+                    pattern,
+                    enabled: true,
+                    notify,
+                    bell,
+                    color,
+                });
+            },
+            window,
+            cx,
+        );
+        self.trigger_pattern_input.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+        });
     }
 
     pub fn notify_sync(&mut self, cx: &mut Context<Self>) {

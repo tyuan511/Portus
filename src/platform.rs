@@ -507,3 +507,274 @@ unsafe fn nsdata_to_vec(data: *mut objc2::runtime::AnyObject) -> Option<Vec<u8>>
 pub fn read_clipboard_image_png() -> Option<Vec<u8>> {
     None
 }
+
+/// Parses a display or dash-separated hotkey string (e.g. `"⌥Space"`, `"⌃`"`,
+/// `"ctrl-alt-space"`) into `(macOS virtual key code, Carbon modifier mask)`.
+pub fn parse_global_hotkey(spec: &str) -> Option<(u32, u32)> {
+    const CMD_KEY: u32 = 1 << 8;
+    const SHIFT_KEY: u32 = 1 << 9;
+    const OPTION_KEY: u32 = 1 << 11;
+    const CONTROL_KEY: u32 = 1 << 12;
+
+    let raw = spec.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let mut mods = 0u32;
+    let mut rest = raw;
+
+    // Support compact macOS glyph prefixes (`⌃⌥⇧⌘`).
+    loop {
+        if let Some(next) = rest.strip_prefix('⌘') {
+            mods |= CMD_KEY;
+            rest = next;
+        } else if let Some(next) = rest.strip_prefix('⌥') {
+            mods |= OPTION_KEY;
+            rest = next;
+        } else if let Some(next) = rest.strip_prefix('⌃') {
+            mods |= CONTROL_KEY;
+            rest = next;
+        } else if let Some(next) = rest.strip_prefix('⇧') {
+            mods |= SHIFT_KEY;
+            rest = next;
+        } else {
+            break;
+        }
+    }
+
+    // Also support dash/plus-separated tokens (`ctrl-alt-space`, `cmd+shift+t`).
+    let mut key_token = rest.trim();
+    if rest.contains('-') || rest.contains('+') {
+        let parts: Vec<&str> = rest
+            .split(['-', '+'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if let Some((last, prefix)) = parts.split_last() {
+            key_token = last;
+            for p in prefix {
+                match p.to_ascii_lowercase().as_str() {
+                    "cmd" | "command" | "secondary" | "meta" | "super" => mods |= CMD_KEY,
+                    "alt" | "option" | "opt" => mods |= OPTION_KEY,
+                    "ctrl" | "control" => mods |= CONTROL_KEY,
+                    "shift" => mods |= SHIFT_KEY,
+                    _ => return None,
+                }
+            }
+        }
+    }
+
+    if mods == 0 {
+        // Require at least one modifier for global hotkeys.
+        return None;
+    }
+
+    let key_code = match key_token.to_ascii_lowercase().as_str() {
+        "space" | " " => 0x31,
+        "`" | "~" | "grave" | "backtick" => 0x32,
+        "return" | "enter" | "↩" => 0x24,
+        "tab" | "⇥" => 0x30,
+        "escape" | "esc" => 0x35,
+        "a" => 0x00,
+        "b" => 0x0b,
+        "c" => 0x08,
+        "d" => 0x02,
+        "e" => 0x0e,
+        "f" => 0x03,
+        "g" => 0x05,
+        "h" => 0x04,
+        "i" => 0x22,
+        "j" => 0x26,
+        "k" => 0x28,
+        "l" => 0x25,
+        "m" => 0x2e,
+        "n" => 0x2d,
+        "o" => 0x1f,
+        "p" => 0x23,
+        "q" => 0x0c,
+        "r" => 0x0f,
+        "s" => 0x01,
+        "t" => 0x11,
+        "u" => 0x20,
+        "v" => 0x09,
+        "w" => 0x0d,
+        "x" => 0x07,
+        "y" => 0x10,
+        "z" => 0x06,
+        "0" => 0x1d,
+        "1" => 0x12,
+        "2" => 0x13,
+        "3" => 0x14,
+        "4" => 0x15,
+        "5" => 0x17,
+        "6" => 0x16,
+        "7" => 0x1a,
+        "8" => 0x1c,
+        "9" => 0x19,
+        "f1" => 0x7a,
+        "f2" => 0x78,
+        "f3" => 0x63,
+        "f4" => 0x76,
+        "f5" => 0x60,
+        "f6" => 0x61,
+        "f7" => 0x62,
+        "f8" => 0x64,
+        "f9" => 0x65,
+        "f10" => 0x6d,
+        "f11" => 0x67,
+        "f12" => 0x6f,
+        _ => return None,
+    };
+    Some((key_code, mods))
+}
+
+#[cfg(target_os = "macos")]
+pub fn register_global_hotkey(spec: &str, tx: async_channel::Sender<()>) -> Result<bool, String> {
+    use std::ffi::c_void;
+    use std::sync::{Mutex, OnceLock};
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct EventTypeSpec {
+        event_class: u32,
+        event_kind: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct EventHotKeyID {
+        signature: u32,
+        id: u32,
+    }
+
+    type EventHandlerProc =
+        extern "C" fn(next: *mut c_void, event: *mut c_void, user_data: *mut c_void) -> i32;
+
+    #[link(name = "Carbon", kind = "framework")]
+    unsafe extern "C" {
+        fn GetApplicationEventTarget() -> *mut c_void;
+        fn InstallEventHandler(
+            target: *mut c_void,
+            handler: EventHandlerProc,
+            num_types: u32,
+            list: *const EventTypeSpec,
+            user_data: *mut c_void,
+            out_ref: *mut *mut c_void,
+        ) -> i32;
+        fn RegisterEventHotKey(
+            hot_key_code: u32,
+            hot_key_modifiers: u32,
+            hot_key_id: EventHotKeyID,
+            target: *mut c_void,
+            options: u32,
+            out_ref: *mut *mut c_void,
+        ) -> i32;
+        fn UnregisterEventHotKey(hot_key_ref: *mut c_void) -> i32;
+    }
+
+    const EVENT_CLASS_KEYBOARD: u32 = 0x6b65_7962; // 'keyb'
+    const EVENT_HOTKEY_PRESSED: u32 = 5;
+    const HOTKEY_SIGNATURE: u32 = 0x5054_5253; // 'PTRS'
+    const HOTKEY_ID: u32 = 1;
+
+    static HOTKEY_TX: OnceLock<Mutex<Option<async_channel::Sender<()>>>> = OnceLock::new();
+    static HANDLER_INSTALLED: OnceLock<bool> = OnceLock::new();
+    static ACTIVE_HOTKEY_REF: Mutex<usize> = Mutex::new(0);
+
+    extern "C" fn on_hotkey_event(
+        _next: *mut c_void,
+        _event: *mut c_void,
+        _user_data: *mut c_void,
+    ) -> i32 {
+        if let Some(mutex) = HOTKEY_TX.get()
+            && let Ok(guard) = mutex.try_lock()
+            && let Some(sender) = guard.as_ref()
+        {
+            let _ = sender.try_send(());
+        }
+        0
+    }
+
+    // Always unregister any previous global hotkey first.
+    if let Ok(mut active) = ACTIVE_HOTKEY_REF.lock() {
+        if *active != 0 {
+            unsafe {
+                let _ = UnregisterEventHotKey(*active as *mut c_void);
+            }
+            *active = 0;
+        }
+    }
+
+    if spec.trim().is_empty() {
+        return Ok(false);
+    }
+    let Some((key_code, mods)) = parse_global_hotkey(spec) else {
+        return Err(format!("Unsupported global hotkey: {spec}"));
+    };
+
+    if let Ok(mut slot) = HOTKEY_TX.get_or_init(|| Mutex::new(None)).lock() {
+        *slot = Some(tx);
+    }
+
+    if !*HANDLER_INSTALLED.get_or_init(|| unsafe {
+        let spec = EventTypeSpec {
+            event_class: EVENT_CLASS_KEYBOARD,
+            event_kind: EVENT_HOTKEY_PRESSED,
+        };
+        let mut handler_ref: *mut c_void = std::ptr::null_mut();
+        InstallEventHandler(
+            GetApplicationEventTarget(),
+            on_hotkey_event,
+            1,
+            &spec,
+            std::ptr::null_mut(),
+            &mut handler_ref,
+        ) == 0
+    }) {
+        return Err("Failed to install macOS Carbon hotkey handler".into());
+    }
+
+    let mut hk_ref: *mut c_void = std::ptr::null_mut();
+    let status = unsafe {
+        RegisterEventHotKey(
+            key_code,
+            mods,
+            EventHotKeyID {
+                signature: HOTKEY_SIGNATURE,
+                id: HOTKEY_ID,
+            },
+            GetApplicationEventTarget(),
+            0,
+            &mut hk_ref,
+        )
+    };
+    if status != 0 {
+        return Err(format!("RegisterEventHotKey failed (OSStatus {status})"));
+    }
+    if let Ok(mut active) = ACTIVE_HOTKEY_REF.lock() {
+        *active = hk_ref as usize;
+    }
+    Ok(true)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn register_global_hotkey(_spec: &str, _tx: async_channel::Sender<()>) -> Result<bool, String> {
+    Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_global_hotkey;
+
+    #[test]
+    fn parses_global_hotkey_glyphs_and_names() {
+        assert_eq!(parse_global_hotkey("⌥Space"), Some((0x31, 1 << 11)));
+        assert_eq!(parse_global_hotkey("⌃`"), Some((0x32, 1 << 12)));
+        assert_eq!(
+            parse_global_hotkey("ctrl-shift-space"),
+            Some((0x31, (1 << 12) | (1 << 9)))
+        );
+        assert_eq!(parse_global_hotkey("space"), None);
+        assert_eq!(parse_global_hotkey(""), None);
+    }
+}

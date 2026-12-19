@@ -655,3 +655,23 @@ fn multiline_paste_requests_confirmation_when_enabled(cx: &mut TestAppContext) {
     assert_eq!(String::from_utf8_lossy(&harness.log.lock().written),
                "echo one\recho two");
 }
+
+#[gpui_kit::test]
+fn kitty_mode_reports_repeat_release_and_bypasses_legacy_alt_editing_chord(cx: &mut TestAppContext) {
+    let (harness, mut cx) = harness(cx);
+    harness.sink.output(b"\x1b[>3u");
+    cx.run_until_parked();
+
+    let alt_left = gpui_kit::Keystroke::parse("alt-left").unwrap();
+    harness.view.update_in(&mut cx, |view, window, cx| {
+        assert!(view.handle_key(&alt_left, cx));
+        assert!(view.handle_key(&alt_left, cx));
+        view.on_key_up(&gpui_kit::KeyUpEvent { keystroke: alt_left.clone() }, window, cx);
+    });
+    cx.run_until_parked();
+
+    assert_eq!(
+        String::from_utf8_lossy(&harness.log.lock().written),
+        "\x1b[1;3D\x1b[1;3:2D\x1b[1;3:3D"
+    );
+}

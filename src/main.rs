@@ -40,6 +40,7 @@ actions!(
     portus,
     [
         NewTab,
+        ReopenClosedTab,
         NewWindow,
         NewGitWorktree,
         CloseTab,
@@ -72,6 +73,10 @@ actions!(
         ToggleFilesDrawer,
         FindInTerminal,
         FindNext,
+        FindPrevious,
+        UseSelectionForFind,
+        CopyLastCommandOutput,
+        ToggleQuakeTerminal,
         ZoomIn,
         ZoomOut,
         ResetZoom,
@@ -107,7 +112,12 @@ fn main() {
         let mut active_theme = saved.theme;
         let mut active_opacity = saved.opacity;
         let mut active_shortcuts = saved.shortcuts.clone();
+        let mut active_quake_hotkey = saved.quake_hotkey.clone();
         let mut tracked_shortcuts: Vec<(String, SharedString)> = Vec::new();
+        let (hotkey_tx, hotkey_rx) = async_channel::bounded::<()>(8);
+        if let Err(err) = platform::register_global_hotkey(&active_quake_hotkey, hotkey_tx.clone()) {
+            eprintln!("Global hotkey warning: {err}");
+        }
         active_theme.colors_for(active_opacity).apply(cx);
 
         cx.on_action(|_: &Quit, cx| cx.quit());
@@ -117,12 +127,21 @@ fn main() {
 
         cx.observe(&settings, move |settings, cx| {
             let saved = &settings.read(cx).current;
-            let (next_language, next_theme, next_opacity, next_shortcuts) = (
+            let (next_language, next_theme, next_opacity, next_shortcuts, next_quake_hotkey) = (
                 saved.language,
                 saved.theme,
                 saved.opacity,
                 saved.shortcuts.clone(),
+                saved.quake_hotkey.clone(),
             );
+            if active_quake_hotkey != next_quake_hotkey {
+                active_quake_hotkey = next_quake_hotkey;
+                if let Err(err) =
+                    platform::register_global_hotkey(&active_quake_hotkey, hotkey_tx.clone())
+                {
+                    eprintln!("Global hotkey warning: {err}");
+                }
+            }
             let mut refresh_menus = false;
             if language != next_language {
                 language = next_language;
@@ -146,6 +165,8 @@ fn main() {
 
         let open_windows: Rc<RefCell<Vec<(AnyWindowHandle, Entity<Workspace>)>>> =
             Rc::new(RefCell::new(Vec::new()));
+        let quake_window: Rc<RefCell<Option<(AnyWindowHandle, Entity<Workspace>)>>> =
+            Rc::new(RefCell::new(None));
         let shared_services: Rc<RefCell<Option<SharedWorkspaceServices>>> =
             Rc::new(RefCell::new(None));
 
@@ -226,6 +247,92 @@ fn main() {
             return;
         }
 
+        let toggle_quake_window = {
+            let settings = settings.clone();
+            let quake_window = Rc::clone(&quake_window);
+            let shared_services = Rc::clone(&shared_services);
+            move |cx: &mut App| {
+                if let Some((win, ws)) = quake_window.borrow().clone() {
+                    let was_visible = win
+                        .update(cx, |_, window, _| platform::is_window_visible(window))
+                        .unwrap_or(false);
+                    if was_visible {
+                        let _ = win.update(cx, |_, window, _| {
+                            if !platform::hide_window(window) {
+                                window.remove_window();
+                            }
+                        });
+                    } else {
+                        let _ = win.update(cx, |_, window, cx| {
+                            platform::show_window(window);
+                            window.activate_window();
+                            ws.read(cx).active_terminal().inspect(|t| {
+                                t.read(cx).focus_handle().focus(window, cx);
+                            });
+                        });
+                        cx.activate(true);
+                    }
+                    return;
+                }
+                let (initial_opacity, initial_dark) = {
+                    let saved = &settings.read(cx).current;
+                    (saved.opacity, saved.theme.colors().dark)
+                };
+                let initial_bg = platform::window_background_appearance(initial_opacity);
+                let display_bounds = cx
+                    .primary_display()
+                    .map(|d| d.bounds())
+                    .unwrap_or_else(|| Bounds::new(point(px(0.), px(0.)), size(px(1440.), px(900.))));
+                let w = display_bounds.size.width * 0.80;
+                let h = display_bounds.size.height * 0.42;
+                let x = display_bounds.origin.x + (display_bounds.size.width - w) * 0.5;
+                let y = display_bounds.origin.y + px(28.);
+                let bounds = Bounds::new(point(x, y), size(w, h));
+                let shared = shared_services.borrow().clone();
+                let settings_clone = settings.clone();
+                if let Ok((win_handle, ws)) = gpui_kit::open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        window_background: initial_bg,
+                        app_id: Some(env!("CARGO_PKG_NAME").into()),
+                        titlebar: Some(TitlebarOptions {
+                            title: Some("Portus Quake".into()),
+                            appears_transparent: cfg!(target_os = "macos"),
+                            traffic_light_position: cfg!(target_os = "macos")
+                                .then(|| point(px(13.), px(13.))),
+                        }),
+                        app_owns_titlebar_drag: cfg!(target_os = "macos"),
+                        window_min_size: Some(size(px(640.), px(260.))),
+                        ..Default::default()
+                    },
+                    cx,
+                    |window, cx| {
+                        cx.new(|cx| Workspace::new_with_options(settings_clone, shared, window, cx))
+                    },
+                ) {
+                    let _ = win_handle.update(cx, |_, window, cx| {
+                        platform::apply_window_style(window, initial_opacity, initial_dark, cx);
+                        window.activate_window();
+                    });
+                    *quake_window.borrow_mut() = Some((win_handle, ws));
+                    cx.activate(true);
+                }
+            }
+        };
+
+        cx.on_action({
+            let toggle_quake_window = toggle_quake_window.clone();
+            move |_: &ToggleQuakeTerminal, cx| {
+                toggle_quake_window(cx);
+            }
+        });
+        cx.spawn(async move |cx| {
+            while hotkey_rx.recv().await.is_ok() {
+                let _ = cx.update(|cx| toggle_quake_window(cx));
+            }
+        })
+        .detach();
+
         cx.on_action({
             let spawn_window = spawn_window.clone();
             move |_: &NewWindow, cx| {
@@ -284,10 +391,18 @@ fn main() {
         });
         cx.on_window_closed({
             let open_windows = Rc::clone(&open_windows);
+            let quake_window = Rc::clone(&quake_window);
             move |cx, id| {
+                if quake_window
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|(h, _)| h.window_id() == id)
+                {
+                    *quake_window.borrow_mut() = None;
+                }
                 let mut windows = open_windows.borrow_mut();
                 windows.retain(|(handle, _)| handle.window_id() != id);
-                if windows.is_empty() {
+                if windows.is_empty() && quake_window.borrow().is_none() {
                     cx.quit();
                 }
             }
@@ -320,6 +435,9 @@ fn bind_static_keybindings(cx: &mut App) {
         KeyBinding::new("secondary-0", ShowVault, None),
         KeyBinding::new("secondary-f", FindInTerminal, None),
         KeyBinding::new("secondary-g", FindNext, None),
+        KeyBinding::new("secondary-shift-g", FindPrevious, Some("TerminalSearch")),
+        KeyBinding::new("secondary-e", UseSelectionForFind, None),
+        KeyBinding::new("secondary-shift-o", CopyLastCommandOutput, None),
         KeyBinding::new("secondary-m", MinimizeWindow, None),
         KeyBinding::new("ctrl-secondary-f", ToggleFullscreen, None),
         KeyBinding::new("secondary-q", Quit, None),
@@ -363,6 +481,9 @@ fn apply_portus_keybindings(
                 push_dynamic_binding(&binding.keys, ToggleQuickConnect, &mut bindings, prev);
             }
             "new_tab" => push_dynamic_binding(&binding.keys, NewTab, &mut bindings, prev),
+            "reopen_tab" => {
+                push_dynamic_binding(&binding.keys, ReopenClosedTab, &mut bindings, prev);
+            }
             "new_window" => push_dynamic_binding(&binding.keys, NewWindow, &mut bindings, prev),
             "split_v" => push_dynamic_binding(&binding.keys, SplitVertical, &mut bindings, prev),
             "split_h" => push_dynamic_binding(&binding.keys, SplitHorizontal, &mut bindings, prev),
@@ -404,11 +525,14 @@ fn set_menus(language: Language, cx: &mut App) {
             disabled: false,
             items: vec![
                 MenuItem::action(text("New Local Tab", "新建本地标签"), NewTab),
+                MenuItem::action(text("Reopen Closed Tab", "恢复已关闭标签"), ReopenClosedTab),
                 MenuItem::action(text("New Window", "新建窗口"), NewWindow),
+                MenuItem::action(text("Toggle Quake Terminal", "切换下拉终端"), ToggleQuakeTerminal),
                 MenuItem::action(text("New Git Worktree Tab…", "新建 Git Worktree 标签…"), NewGitWorktree),
                 MenuItem::action(text("Quick Connect…", "快速连接…"), ToggleQuickConnect),
                 MenuItem::action(text("Next Agent Attention", "跳转待处理 Agent"), JumpNextAttention),
                 MenuItem::action(text("Find in Terminal…", "终端内搜索…"), FindInTerminal),
+                MenuItem::action(text("Copy Last Command Output", "复制上一条命令输出"), CopyLastCommandOutput),
                 MenuItem::action(text("Toggle Broadcast Input", "开关同步广播输入"), ToggleBroadcastInput),
                 MenuItem::action(text("Export Session Log…", "导出会话日志…"), ExportSessionLog),
                 MenuItem::action(text("SSH Hosts", "SSH 主机"), ShowHosts),

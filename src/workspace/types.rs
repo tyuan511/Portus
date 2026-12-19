@@ -10,7 +10,7 @@ use gpui_kit::{
 use super::Workspace;
 use crate::icons::Icon;
 use crate::pane_tree::{PaneNode, SplitAxis};
-use crate::settings::{SavedHostRef, SavedPane, SavedPaneNode};
+use crate::settings::{SavedHostRef, SavedPane, SavedPaneNode, SavedTab};
 use crate::terminal::TerminalSession;
 use crate::theme::Colors;
 
@@ -153,6 +153,8 @@ pub(super) struct Tab {
     pub(super) active_pane_id: u64,
     pub(super) zoomed_pane_id: Option<u64>,
     pub(super) broadcast_input: bool,
+    pub(super) custom_title: Option<String>,
+    pub(super) pinned: bool,
 }
 
 impl Tab {
@@ -164,6 +166,8 @@ impl Tab {
             active_pane_id: pane_id,
             zoomed_pane_id: None,
             broadcast_input: false,
+            custom_title: None,
+            pinned: false,
         }
     }
 
@@ -175,6 +179,8 @@ impl Tab {
             active_pane_id: 0,
             zoomed_pane_id: None,
             broadcast_input: false,
+            custom_title: None,
+            pinned: false,
         }
     }
 
@@ -298,6 +304,27 @@ pub(super) fn snapshot_pane_node(node: &PaneNode<TerminalPane>, cx: &Context<Wor
             second: Box::new(snapshot_pane_node(second, cx)),
         },
     }
+}
+
+pub(super) fn snapshot_tab(tab: &Tab, cx: &Context<Workspace>) -> Option<SavedTab> {
+    if tab.is_vault {
+        return None;
+    }
+    let root = tab.root.as_ref()?;
+    let leaves = root.leaves();
+    let panes = leaves
+        .iter()
+        .map(|(_, pane)| snapshot_pane(pane, cx))
+        .collect();
+    let active_pane = root.leaf_index(tab.active_pane_id).unwrap_or(0);
+    let layout = Some(snapshot_pane_node(root, cx));
+    Some(SavedTab::Terminal {
+        panes,
+        active_pane,
+        layout,
+        custom_title: tab.custom_title.clone(),
+        pinned: tab.pinned,
+    })
 }
 
 pub(super) fn vault_nav_item(

@@ -454,6 +454,62 @@ impl Grid {
         }
     }
 
+    /// Returns the text output of the most recently completed command using
+    /// recorded OSC 133 prompt markers (joining soft-wrapped lines).
+    pub fn last_command_output(&self) -> Option<String> {
+        let len = self.prompt_marks.len();
+        if len == 0 {
+            return None;
+        }
+        let history = self.history_size() as i32;
+        let rows = self.size().rows as i32;
+        let cols = self.size().columns;
+        let (start_line, end_line) = if len >= 2 {
+            (self.prompt_marks[len - 2] + 1, self.prompt_marks[len - 1] - 1)
+        } else {
+            (self.prompt_marks[0] + 1, self.term.grid().cursor.point.line.0 - 1)
+        };
+        let start = start_line.clamp(-history, rows - 1);
+        let end = end_line.clamp(-history, rows - 1);
+        if start > end {
+            return None;
+        }
+        let grid = self.term.grid();
+        let mut lines = Vec::new();
+        let mut current = String::new();
+        for l in start..=end {
+            let row = &grid[Line(l)];
+            let mut wrapped = false;
+            for c in 0..cols {
+                let cell = &row[Column(c)];
+                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    continue;
+                }
+                if c + 1 == cols && cell.flags.contains(Flags::WRAPLINE) {
+                    wrapped = true;
+                }
+                current.push(cell.c);
+                if let Some(zero) = cell.zerowidth() {
+                    for ch in zero {
+                        current.push(*ch);
+                    }
+                }
+            }
+            if !wrapped {
+                lines.push(current.trim_end().to_owned());
+                current.clear();
+            }
+        }
+        if !current.is_empty() {
+            lines.push(current.trim_end().to_owned());
+        }
+        while lines.last().is_some_and(String::is_empty) {
+            lines.pop();
+        }
+        let out = lines.join("\n");
+        (!out.is_empty()).then_some(out)
+    }
+
     /// How many rows back into the scrollback the view is: 0 on the live
     /// screen.
     pub fn display_offset(&self) -> usize {

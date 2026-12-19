@@ -81,11 +81,21 @@ impl Workspace {
                         t.is_ssh(),
                         t.is_connected(),
                         t.has_error(),
-                        t.title().to_owned(),
+                        tab.custom_title
+                            .clone()
+                            .unwrap_or_else(|| t.title().to_owned()),
                     ),
-                    None => (false, false, false, "Terminal".into()),
+                    None => (
+                        false,
+                        false,
+                        false,
+                        tab.custom_title
+                            .clone()
+                            .unwrap_or_else(|| "Terminal".into()),
+                    ),
                 };
                 let split_suffix = tab.split_suffix();
+                let pin_prefix = if tab.pinned { "📌 " } else { "" };
                 let (show_dot, dot) = if any_attention {
                     (true, colors.warning())
                 } else if any_error || has_error {
@@ -97,7 +107,12 @@ impl Workspace {
                 } else {
                     (false, colors.muted)
                 };
-                (format!("{title}{split_suffix}"), show_dot, dot, active_prog)
+                (
+                    format!("{pin_prefix}{title}{split_suffix}"),
+                    show_dot,
+                    dot,
+                    active_prog,
+                )
             };
 
             let progress_line = tab_progress.is_active().then(|| {
@@ -145,6 +160,15 @@ impl Workspace {
                         .items_center()
                         .justify_center()
                         .gap(px(6.))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, event: &gpui_kit::MouseDownEvent, window, cx| {
+                                if event.click_count == 2 {
+                                    cx.stop_propagation();
+                                    this.open_rename_tab_modal(tab_id, window, cx);
+                                }
+                            }),
+                        )
                         .on_mouse_down(
                             MouseButton::Right,
                             cx.listener(move |this, event: &gpui_kit::MouseDownEvent, _, cx| {
@@ -268,9 +292,18 @@ impl Workspace {
                                 t.is_ssh(),
                                 t.is_connected(),
                                 t.has_error(),
-                                t.title().to_owned(),
+                                tab.custom_title
+                                    .clone()
+                                    .unwrap_or_else(|| t.title().to_owned()),
                             ),
-                            None => (false, false, false, "Terminal".into()),
+                            None => (
+                                false,
+                                false,
+                                false,
+                                tab.custom_title
+                                    .clone()
+                                    .unwrap_or_else(|| "Terminal".into()),
+                            ),
                         };
                         let (dot, show) = if any_attention {
                             (colors.warning(), true)
@@ -286,10 +319,11 @@ impl Workspace {
                             (colors.muted, false)
                         };
                         let split_suffix = tab.split_suffix();
+                        let pin_prefix = if tab.pinned { "📌 " } else { "" };
                         (
                             dot,
                             show,
-                            format!("{title}{split_suffix}"),
+                            format!("{pin_prefix}{title}{split_suffix}"),
                             any_attention,
                             active_prog,
                         )
@@ -393,9 +427,24 @@ impl Workspace {
                                 s.bg(colors.glass_hover_pill())
                             }
                         })
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                            cx.stop_propagation();
-                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, event: &gpui_kit::MouseDownEvent, window, cx| {
+                                cx.stop_propagation();
+                                if event.click_count == 2 && !is_vault_tab {
+                                    this.open_rename_tab_modal(tab_id, window, cx);
+                                }
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, event: &gpui_kit::MouseDownEvent, window, cx| {
+                                if event.click_count == 2 {
+                                    cx.stop_propagation();
+                                    this.open_rename_tab_modal(tab_id, window, cx);
+                                }
+                            }),
+                        )
                         .on_mouse_down(
                             MouseButton::Right,
                             cx.listener(move |this, event: &gpui_kit::MouseDownEvent, _, cx| {
@@ -451,7 +500,7 @@ impl Workspace {
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.select_tab(idx, window, cx);
                         }))
-                        .child(
+                        .children((!tab.pinned).then(|| {
                             div()
                                 .id(("tab-close", tab_id))
                                 .absolute()
@@ -471,8 +520,8 @@ impl Workspace {
                                     cx.stop_propagation();
                                     this.close_tab(idx, window, cx);
                                 }))
-                                .child(Icon::Close.render(px(9.5), colors.secondary)),
-                        )
+                                .child(Icon::Close.render(px(9.5), colors.secondary))
+                        }))
                         .child(
                             div()
                                 .max_w_full()
@@ -995,6 +1044,23 @@ impl Workspace {
             }))
             .children((!in_vault).then(|| {
                 item_row(
+                    "tools-menu-copy-last-output",
+                    Icon::Copy,
+                    language
+                        .text("Copy Last Command Output", "复制上一条命令输出")
+                        .into(),
+                    Some("⇧⌘O"),
+                    false,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.tools_menu_open = false;
+                    if let Some(terminal) = this.active_terminal() {
+                        terminal.update(cx, |t, cx| t.copy_last_command_output(window, cx));
+                    }
+                }))
+            }))
+            .children((!in_vault).then(|| {
+                item_row(
                     "tools-menu-export",
                     Icon::Upload,
                     language.text("Export Session Log…", "导出会话日志…").into(),
@@ -1007,7 +1073,73 @@ impl Workspace {
                         terminal.update(cx, |t, cx| t.export_scrollback(window, cx));
                     }
                 }))
-            }));
+            }))
+            .child(divider())
+            .child(
+                item_row(
+                    "tools-menu-save-preset",
+                    Icon::Plus,
+                    language
+                        .text("Save Workspace Preset…", "保存当前为工作区预设…")
+                        .into(),
+                    None,
+                    false,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.tools_menu_open = false;
+                    this.open_save_preset_modal(window, cx);
+                })),
+            );
+
+        let presets: Vec<(u64, String)> = self
+            .settings
+            .read(cx)
+            .current
+            .presets
+            .iter()
+            .map(|p| (p.id, p.name.clone()))
+            .collect();
+        for (preset_id, preset_name) in presets {
+            menu = menu.child(
+                div()
+                    .id(("tools-menu-preset", preset_id))
+                    .h(px(30.))
+                    .px(px(10.))
+                    .rounded(px(9.))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .hover(|s| s.bg(colors.glass_hover_pill()))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.tools_menu_open = false;
+                        this.apply_workspace_preset(preset_id, window, cx);
+                    }))
+                    .child(Icon::LayoutGrid.render(px(12.5), colors.secondary))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.))
+                            .text_color(rgb(colors.foreground))
+                            .child(preset_name),
+                    )
+                    .child(
+                        div()
+                            .id(("tools-menu-preset-del", preset_id))
+                            .p(px(2.))
+                            .rounded(px(4.))
+                            .hover(|s| s.bg(colors.danger_soft()))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.delete_workspace_preset(preset_id, cx);
+                            }))
+                            .child(Icon::Close.render(px(10.), colors.muted)),
+                    ),
+            );
+        }
 
         if !in_vault {
             let docker_label: SharedString = if docker_count > 0 {
@@ -1352,8 +1484,11 @@ impl Workspace {
             .flatten();
         let is_ssh = active_term.is_some_and(|t| t.is_ssh());
         let cwd = active_term.and_then(|t| t.cwd().map(str::to_owned));
-        let can_close_others = self.tabs.len() > 1;
-        let can_close_right = idx + 1 < self.tabs.len();
+        let is_pinned = tab.pinned;
+        let can_reopen = !self.closed_tabs.is_empty();
+        let can_close = !is_pinned;
+        let can_close_others = self.tabs.iter().any(|t| t.id != tab_id && !t.pinned);
+        let can_close_right = self.tabs[idx + 1..].iter().any(|t| !t.pinned);
 
         let menu_item = |id: &'static str, icon: Icon, label: &'static str, enabled: bool| {
             let text_color = if enabled {
@@ -1383,6 +1518,47 @@ impl Workspace {
             }
             row
         };
+
+        let rename_row = menu_item(
+            "tab-ctx-rename",
+            Icon::Edit,
+            language.text("Rename Tab…", "重命名标签…"),
+            !is_vault_tab,
+        )
+        .when(!is_vault_tab, |el| {
+            el.on_click(cx.listener(move |this, _, window, cx| {
+                this.close_tab_context_menu(cx);
+                this.open_rename_tab_modal(tab_id, window, cx);
+            }))
+        });
+
+        let pin_row = menu_item(
+            "tab-ctx-pin",
+            Icon::Check,
+            if is_pinned {
+                language.text("Unpin Tab", "取消固定标签")
+            } else {
+                language.text("Pin Tab", "固定标签")
+            },
+            true,
+        )
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.close_tab_context_menu(cx);
+            this.toggle_pin_tab(tab_id, cx);
+        }));
+
+        let reopen_row = menu_item(
+            "tab-ctx-reopen",
+            Icon::Refresh,
+            language.text("Reopen Closed Tab", "恢复已关闭标签"),
+            can_reopen,
+        )
+        .when(can_reopen, |el| {
+            el.on_click(cx.listener(|this, _, window, cx| {
+                this.close_tab_context_menu(cx);
+                this.reopen_closed_tab(window, cx);
+            }))
+        });
 
         let duplicate_row = menu_item(
             "tab-ctx-duplicate",
@@ -1471,16 +1647,18 @@ impl Workspace {
             }))
         });
 
-        let close_row = menu_item(
+        let mut close_row = menu_item(
             "tab-ctx-close",
             Icon::Close,
             language.text("Close Tab", "关闭标签"),
-            true,
-        )
-        .on_click(cx.listener(move |this, _, window, cx| {
-            this.close_tab_context_menu(cx);
-            this.close_tab_by_id(tab_id, window, cx);
-        }));
+            can_close,
+        );
+        if can_close {
+            close_row = close_row.on_click(cx.listener(move |this, _, window, cx| {
+                this.close_tab_context_menu(cx);
+                this.close_tab_by_id(tab_id, window, cx);
+            }));
+        }
 
         let mut close_others_row = menu_item(
             "tab-ctx-close-others",
@@ -1522,6 +1700,9 @@ impl Workspace {
             .gap(px(1.))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(rename_row)
+            .child(pin_row)
+            .child(reopen_row)
             .child(duplicate_row)
             .child(split_v_row)
             .child(split_h_row)

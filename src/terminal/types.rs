@@ -13,7 +13,7 @@ use crate::agent_bus::default_socket_path;
 use crate::protocols::{SerialTransport, TelnetTransport};
 use crate::settings::{
     BellMode, CursorStyle, HostProtocol, Language, LineHeightPreset, ScrollbackLimit, Settings,
-    ShellSettings,
+    ShellSettings, TriggerRule,
 };
 use crate::ssh::SshTransport;
 use crate::theme::Theme;
@@ -87,6 +87,10 @@ pub struct TerminalConfig {
     pub option_as_meta: bool,
     pub paste_protection: bool,
     pub shell_integration: bool,
+    pub command_notify_secs: u16,
+    pub osc52_clipboard: bool,
+    pub osc52_max_bytes: usize,
+    pub triggers: Vec<TriggerRule>,
     pub bell: BellMode,
     pub scrollback: ScrollbackLimit,
     pub keep_alive_secs: u16,
@@ -111,6 +115,10 @@ impl TerminalConfig {
             option_as_meta: settings.option_as_meta,
             paste_protection: settings.paste_protection,
             shell_integration: settings.shell_integration,
+            command_notify_secs: settings.command_notify_secs,
+            osc52_clipboard: settings.osc52_clipboard,
+            osc52_max_bytes: settings.osc52_max_bytes,
+            triggers: settings.triggers.clone(),
             bell: settings.bell,
             scrollback: settings.scrollback,
             keep_alive_secs: settings.keep_alive_secs,
@@ -269,6 +277,13 @@ pub(super) fn build_terminal_style(config: &TerminalConfig) -> TerminalStyle {
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .collect();
+    let triggers = gpui_terminal::TriggerSet::compile(
+        config
+            .triggers
+            .iter()
+            .filter(|r| r.enabled)
+            .map(|r| (r.id, r.pattern.clone(), r.notify, r.bell, r.color)),
+    );
     TerminalStyle::new(family, px(f32::from(config.font_size)))
         .line_height(config.line_height.factor())
         .palette(config.theme.palette_for_opacity(config.opacity))
@@ -280,6 +295,7 @@ pub(super) fn build_terminal_style(config: &TerminalConfig) -> TerminalStyle {
         .paste_protection(config.paste_protection)
         .ligatures(config.font_ligatures)
         .font_fallbacks(fallbacks)
+        .triggers(triggers)
 }
 
 pub(super) fn default_font_family() -> &'static str {

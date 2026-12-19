@@ -93,6 +93,8 @@ mod tests {
                 ],
                 active_pane: 1,
                 layout: None,
+                custom_title: None,
+                pinned: false,
             };
             4
         ];

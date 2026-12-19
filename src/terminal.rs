@@ -76,11 +76,17 @@ pub struct TerminalSession {
     search_case_sensitive: bool,
     search_regex: bool,
     search_error: Option<String>,
+    search_dirty: bool,
     search_seq: u64,
     _search_sub: Option<Subscription>,
     composition: Composition,
     bell_flash: bool,
     bell_seq: u64,
+    command_started_at: Option<std::time::Instant>,
+    trigger_enabled: Arc<AtomicBool>,
+    trigger_set: Arc<std::sync::Mutex<gpui_terminal::TriggerSet>>,
+    trigger_tx: async_channel::Sender<(u64, String, bool, bool)>,
+    _trigger_task: Option<gpui_kit::Task<()>>,
     context_menu: Option<Point<Pixels>>,
     mirror_input: bool,
     pending_paste: Option<String>,
@@ -115,11 +121,20 @@ impl TerminalSession {
             shell = shell.cwd(cwd);
         }
         let last_output_ms = Arc::new(AtomicU64::new(0));
+        let trigger_set = Arc::new(std::sync::Mutex::new(compile_config_triggers(&config)));
+        let trigger_enabled = Arc::new(AtomicBool::new(
+            trigger_set.lock().map_or(false, |t| !t.is_empty()),
+        ));
+        let (trigger_tx, trigger_rx) = async_channel::bounded::<(u64, String, bool, bool)>(16);
         let output_tracker = Arc::clone(&last_output_ms);
+        let out_trigger_enabled = Arc::clone(&trigger_enabled);
+        let out_trigger_set = Arc::clone(&trigger_set);
+        let out_trigger_tx = trigger_tx.clone();
         let result = TerminalBuilder::new()
             .scrollback(config.scrollback.lines())
-            .on_output(move |_| {
+            .on_output(move |chunk| {
                 output_tracker.store(now_epoch_ms(), Ordering::Relaxed);
+                scan_triggers(chunk, &out_trigger_enabled, &out_trigger_set, &out_trigger_tx);
             })
             .connect(|sink| PtyTransport::spawn(&shell, sink).map(SessionTransport::Local));
 
@@ -163,11 +178,17 @@ impl TerminalSession {
                     search_case_sensitive: false,
                     search_regex: false,
                     search_error: None,
+                    search_dirty: false,
                     search_seq: 0,
                     _search_sub: None,
                     composition: Composition::default(),
                     bell_flash: false,
                     bell_seq: 0,
+                    command_started_at: None,
+                    trigger_enabled,
+                    trigger_set,
+                    trigger_tx,
+                    _trigger_task: None,
                     context_menu: None,
                     mirror_input: false,
                     pending_paste: None,
@@ -189,6 +210,7 @@ impl TerminalSession {
             this.shutdown(cx);
             future::ready(())
         });
+        let trigger_task = Some(spawn_trigger_listener(trigger_rx, cx));
 
         Self {
             session_id,
@@ -225,11 +247,17 @@ impl TerminalSession {
             search_case_sensitive: false,
             search_regex: false,
             search_error: None,
+            search_dirty: false,
             search_seq: 0,
             _search_sub: None,
             composition: Composition::default(),
             bell_flash: false,
             bell_seq: 0,
+            command_started_at: None,
+            trigger_enabled,
+            trigger_set,
+            trigger_tx,
+            _trigger_task: trigger_task,
             context_menu: None,
             mirror_input: false,
             pending_paste: None,
@@ -271,6 +299,12 @@ impl TerminalSession {
                 }
             }
         });
+        let trigger_set = Arc::new(std::sync::Mutex::new(compile_config_triggers(&config)));
+        let trigger_enabled = Arc::new(AtomicBool::new(
+            trigger_set.lock().map_or(false, |t| !t.is_empty()),
+        ));
+        let (trigger_tx, trigger_rx) = async_channel::bounded::<(u64, String, bool, bool)>(16);
+        let trigger_task = Some(spawn_trigger_listener(trigger_rx, cx));
         let mut session = Self {
             session_id: alloc_session_id(),
             terminal: None,
@@ -307,11 +341,17 @@ impl TerminalSession {
             search_case_sensitive: false,
             search_regex: false,
             search_error: None,
+            search_dirty: false,
             search_seq: 0,
             _search_sub: None,
             composition: Composition::default(),
             bell_flash: false,
             bell_seq: 0,
+            command_started_at: None,
+            trigger_enabled,
+            trigger_set,
+            trigger_tx,
+            _trigger_task: trigger_task,
             context_menu: None,
             mirror_input: false,
             pending_paste: None,
@@ -349,10 +389,14 @@ impl TerminalSession {
         let clean_exit = Arc::new(AtomicBool::new(false));
         self.ssh_clean_exit = Arc::clone(&clean_exit);
         let output_tracker = Arc::clone(&self.last_output_ms);
+        let out_trigger_enabled = Arc::clone(&self.trigger_enabled);
+        let out_trigger_set = Arc::clone(&self.trigger_set);
+        let out_trigger_tx = self.trigger_tx.clone();
         let result = TerminalBuilder::new()
             .scrollback(self.config.scrollback.lines())
-            .on_output(move |_| {
+            .on_output(move |chunk| {
                 output_tracker.store(now_epoch_ms(), Ordering::Relaxed);
+                scan_triggers(chunk, &out_trigger_enabled, &out_trigger_set, &out_trigger_tx);
             })
             .connect(|sink| match protocol {
                 HostProtocol::Ssh => {
@@ -824,6 +868,12 @@ impl TerminalSession {
             self.cached_fg = config.theme.palette_for_opacity(config.opacity).foreground;
         }
         self.config = config;
+        let compiled = compile_config_triggers(&self.config);
+        let has_triggers = !compiled.is_empty();
+        if let Ok(mut guard) = self.trigger_set.lock() {
+            *guard = compiled;
+        }
+        self.trigger_enabled.store(has_triggers, Ordering::Relaxed);
         self.ssh_route.keep_alive_secs = self.config.keep_alive_secs;
         self.ssh_route.connect_timeout_secs = self.config.connect_timeout_secs;
         if let Some(view) = &self.terminal {
@@ -963,7 +1013,10 @@ fn subscribe_terminal_events(
                 cx.emit(TerminalSessionEvent::StateChanged);
             }
             TerminalEvent::ClipboardStore(text) => {
-                if !text.is_empty() {
+                if this.config.osc52_clipboard
+                    && !text.is_empty()
+                    && text.len() <= this.config.osc52_max_bytes
+                {
                     cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
                 }
                 return;
@@ -1009,6 +1062,7 @@ fn subscribe_terminal_events(
             }
             TerminalEvent::ShellMark(mark) => match mark {
                 ShellMark::CommandStart => {
+                    this.command_started_at = Some(std::time::Instant::now());
                     if this.agent_activity == AgentActivity::Running {
                         return;
                     }
@@ -1016,6 +1070,37 @@ fn subscribe_terminal_events(
                     cx.emit(TerminalSessionEvent::StateChanged);
                 }
                 ShellMark::CommandFinished(code) => {
+                    let threshold = this.config.command_notify_secs;
+                    if threshold > 0
+                        && let Some(started) = this.command_started_at.take()
+                        && started.elapsed().as_secs() >= u64::from(threshold)
+                        && !crate::platform::is_app_active()
+                    {
+                        let elapsed = started.elapsed().as_secs();
+                        let exit_code = code.unwrap_or(0);
+                        let body = match this.config.language {
+                            Language::ChineseSimplified => {
+                                if exit_code == 0 {
+                                    format!("命令已完成（耗时 {elapsed}s）")
+                                } else {
+                                    format!("命令失败（退出码 {exit_code}，耗时 {elapsed}s）")
+                                }
+                            }
+                            Language::English => {
+                                if exit_code == 0 {
+                                    format!("Command finished in {elapsed}s")
+                                } else {
+                                    format!("Command failed (exit {exit_code}) in {elapsed}s")
+                                }
+                            }
+                        };
+                        cx.emit(TerminalSessionEvent::Notification {
+                            title: Some(this.title.clone()),
+                            body,
+                        });
+                    } else {
+                        this.command_started_at = None;
+                    }
                     let next_activity = if code.is_some_and(|c| c != 0) {
                         AgentActivity::Error
                     } else if this.agent_activity == AgentActivity::Running {
@@ -1331,6 +1416,79 @@ impl Render for TerminalSession {
     }
 }
 
+fn compile_config_triggers(config: &TerminalConfig) -> gpui_terminal::TriggerSet {
+    gpui_terminal::TriggerSet::compile(
+        config
+            .triggers
+            .iter()
+            .filter(|r| r.enabled)
+            .map(|r| (r.id, r.pattern.clone(), r.notify, r.bell, r.color)),
+    )
+}
+
+fn scan_triggers(
+    chunk: &[u8],
+    enabled: &AtomicBool,
+    set: &std::sync::Mutex<gpui_terminal::TriggerSet>,
+    tx: &async_channel::Sender<(u64, String, bool, bool)>,
+) {
+    if !enabled.load(Ordering::Relaxed) || chunk.is_empty() {
+        return;
+    }
+    let text = String::from_utf8_lossy(chunk);
+    let Ok(guard) = set.try_lock() else {
+        return;
+    };
+    for rule in guard.matching_rules(&text) {
+        if rule.notify || rule.bell {
+            let _ = tx.try_send((rule.id, rule.pattern.clone(), rule.notify, rule.bell));
+        }
+    }
+}
+
+fn spawn_trigger_listener(
+    rx: async_channel::Receiver<(u64, String, bool, bool)>,
+    cx: &mut Context<TerminalSession>,
+) -> gpui_kit::Task<()> {
+    cx.spawn(async move |session, cx| {
+        let mut last_fired: std::collections::HashMap<u64, std::time::Instant> =
+            std::collections::HashMap::new();
+        while let Ok((id, pattern, notify, bell)) = rx.recv().await {
+            let now = std::time::Instant::now();
+            if last_fired
+                .get(&id)
+                .is_some_and(|prev| now.duration_since(*prev) < Duration::from_secs(3))
+            {
+                continue;
+            }
+            last_fired.insert(id, now);
+            if session
+                .update(cx, |this, cx| {
+                    if bell {
+                        match this.config.bell {
+                            BellMode::Off => {}
+                            BellMode::Visual => this.trigger_visual_bell(cx),
+                            BellMode::Sound => crate::platform::system_beep(),
+                        }
+                    }
+                    if notify {
+                        let body = match this.config.language {
+                            Language::ChineseSimplified => format!("触发器命中：{pattern}"),
+                            Language::English => format!("Trigger matched: {pattern}"),
+                        };
+                        cx.emit(TerminalSessionEvent::Notification {
+                            title: Some(this.title.clone()),
+                            body,
+                        });
+                    }
+                })
+                .is_err()
+            {
+                break;
+            }
+        }
+    })
+}
 
 #[cfg(all(test, unix))]
 mod tests;

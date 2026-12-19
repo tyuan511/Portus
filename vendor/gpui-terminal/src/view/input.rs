@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use gpui_kit::{
-    Bounds, ClipboardItem, Context, ExternalPaths, Keystroke, Modifiers,
+    Bounds, ClipboardItem, Context, ExternalPaths, KeyUpEvent, Keystroke, Modifiers,
     MouseButton as GpuiMouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
     ScrollDelta, ScrollWheelEvent, Window,
 };
@@ -13,8 +13,8 @@ use super::TerminalView;
 use super::entity::MouseDragMode;
 use super::render::column_and_side_for_x;
 use crate::{
-    KeyInput, LinkKind, MouseButton, MouseInput, MouseModifiers, SelectionSide, TerminalEvent,
-    Transport, key_to_bytes_with_modes, mouse_to_bytes, paste_payload,
+    KeyEventKind, KeyInput, LinkKind, MouseButton, MouseInput, MouseModifiers, SelectionSide,
+    TerminalEvent, Transport, key_event_to_bytes_with_modes, mouse_to_bytes, paste_payload,
 };
 
 const DRAG_THRESHOLD_PX: f32 = 3.0;
@@ -143,7 +143,14 @@ impl<T: Transport> TerminalView<T> {
             }
             return true;
         }
-        let bytes = if let Some(chord) = editing_chord(keystroke, cfg!(target_os = "macos")) {
+        let modes = self.terminal.with_grid(|grid| grid.key_modes());
+        if !modes.report_event_types && !self.held_keys.is_empty() {
+            self.held_keys.clear();
+        }
+        let allow_alt_editing_chord = !modes.kitty_active() || !self.style.option_as_meta;
+        let bytes = if let Some(chord) = editing_chord(keystroke, cfg!(target_os = "macos"))
+                       && (keystroke.modifiers.platform || allow_alt_editing_chord)
+        {
             chord.to_vec()
         } else {
             if keystroke.modifiers.platform {
@@ -155,8 +162,18 @@ impl<T: Transport> TerminalView<T> {
                                    alt:            keystroke.modifiers.alt,
                                    shift:          keystroke.modifiers.shift,
                                    option_as_meta: self.style.option_as_meta, };
-            let modes = self.terminal.with_grid(|grid| grid.key_modes());
-            let Some(bytes) = key_to_bytes_with_modes(input, modes)
+            let event_kind = if modes.report_event_types {
+                if self.held_keys.insert(keystroke.key.clone()) {
+                    KeyEventKind::Press
+                }
+                else {
+                    KeyEventKind::Repeat
+                }
+            }
+            else {
+                KeyEventKind::Press
+            };
+            let Some(bytes) = key_event_to_bytes_with_modes(input, event_kind, modes)
             else {
                 return false;
             };
@@ -170,6 +187,31 @@ impl<T: Transport> TerminalView<T> {
         }
         self.send_input(bytes);
         true
+    }
+
+    /// Emits Kitty Keyboard Protocol key-release events when `REPORT_EVENT_TYPES` is active.
+    pub(super) fn on_key_up(&mut self, event: &KeyUpEvent, _window: &mut Window,
+                            cx: &mut Context<Self>) {
+        self.held_keys.remove(&event.keystroke.key);
+        if self.exited() || event.keystroke.modifiers.platform {
+            return;
+        }
+        let modes = self.terminal.with_grid(|grid| grid.key_modes());
+        if !modes.report_event_types {
+            return;
+        }
+        let input = KeyInput { key:            &event.keystroke.key,
+                               key_char:       event.keystroke.key_char.as_deref(),
+                               control:        event.keystroke.modifiers.control,
+                               alt:            event.keystroke.modifiers.alt,
+                               shift:          event.keystroke.modifiers.shift,
+                               option_as_meta: self.style.option_as_meta, };
+        if let Some(bytes) = key_event_to_bytes_with_modes(input, KeyEventKind::Release, modes) {
+            if self.mirror_input {
+                cx.emit(TerminalEvent::UserInput(bytes.clone()));
+            }
+            self.send_input(bytes);
+        }
     }
 
     /// Scrolls back to the live screen before input goes to the program, as

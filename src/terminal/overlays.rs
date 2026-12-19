@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use gpui_kit::{
-    AppContext as _, Context, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement as _,
+    AppContext as _, ClipboardItem, Context, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement as _,
     Pixels, Point, StatefulInteractiveElement as _, Styled as _, Window, anchored,
     component::{
         Sizable as _,
@@ -175,6 +175,19 @@ impl TerminalSession {
             this.focus.focus(window, cx);
         }));
 
+        let copy_last_output_row = menu_item(
+            "term-ctx-copy-last-output",
+            Icon::Copy,
+            language.text("Copy Last Command Output", "复制上一条命令输出"),
+            Some("⇧⌘O"),
+            true,
+        )
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.close_context_menu(cx);
+            this.copy_last_command_output(window, cx);
+            this.focus.focus(window, cx);
+        }));
+
         let export_row = menu_item(
             "term-ctx-export",
             Icon::Upload,
@@ -208,6 +221,7 @@ impl TerminalSession {
             .child(div().my(px(4.)).h(px(1.)).bg(colors.hairline()))
             .child(find_row)
             .child(clear_row)
+            .child(copy_last_output_row)
             .child(export_row);
 
         if has_selection {
@@ -259,6 +273,7 @@ impl TerminalSession {
             self.close_search(window, cx);
             return;
         }
+        let selected = self.single_line_selection(cx);
         self.search_open = true;
         if self.search_input.is_none() {
             let placeholder = self
@@ -275,9 +290,69 @@ impl TerminalSession {
             self._search_sub = Some(sub);
         }
         if let Some(input) = &self.search_input {
-            input.update(cx, |s, cx| s.focus(window, cx));
+            if let Some(text) = selected {
+                input.update(cx, |s, cx| {
+                    s.set_value(text, window, cx);
+                    s.focus(window, cx);
+                });
+            } else {
+                input.update(cx, |s, cx| s.focus(window, cx));
+            }
         }
         self.refresh_search(cx);
+    }
+
+    pub fn use_selection_for_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = self.single_line_selection(cx) else {
+            return;
+        };
+        if !self.search_open {
+            self.toggle_search(window, cx);
+            return;
+        }
+        if let Some(input) = &self.search_input {
+            input.update(cx, |s, cx| {
+                s.set_value(text.clone(), window, cx);
+                s.focus(window, cx);
+            });
+        }
+        self.search_seq = self.search_seq.wrapping_add(1);
+        self.run_search_now(&text, cx);
+    }
+
+    fn single_line_selection(&self, cx: &Context<Self>) -> Option<String> {
+        let view = self.terminal.as_ref()?;
+        let raw = view.read(cx).terminal().with_grid(|g| g.selection_text())?;
+        let first_line = raw
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())?;
+        let truncated: String = first_line.chars().take(256).collect();
+        (!truncated.is_empty()).then_some(truncated)
+    }
+
+    pub fn copy_last_command_output(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let output = self
+            .terminal
+            .as_ref()
+            .and_then(|view| view.read(cx).terminal().with_grid(|g| g.last_command_output()));
+        match output {
+            Some(text) => {
+                let count = text.chars().count();
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                self.show_copy_feedback(count, cx);
+            }
+            None => {
+                crate::notify::info(
+                    self.config.language.text(
+                        "No completed command output found yet.",
+                        "暂未检测到已完成的命令输出（需 Shell Integration）。",
+                    ),
+                    window,
+                    cx,
+                );
+            }
+        }
     }
 
     pub fn is_search_open(&self) -> bool {
@@ -292,6 +367,7 @@ impl TerminalSession {
         self.search_open = false;
         self.search_position = None;
         self.search_error = None;
+        self.search_dirty = false;
         self.search_input = None;
         self._search_sub = None;
         if let Some(view) = &self.terminal {
@@ -324,9 +400,11 @@ impl TerminalSession {
         self.search_seq = self.search_seq.wrapping_add(1);
         let seq = self.search_seq;
         if query.is_empty() {
+            self.search_dirty = false;
             self.run_search_now(&query, cx);
             return;
         }
+        self.search_dirty = true;
         // Debounce search across deep scrollback so rapid typing never freezes
         // the UI thread on every keystroke.
         cx.spawn(async move |session, cx| {
@@ -344,6 +422,7 @@ impl TerminalSession {
     }
 
     fn run_search_now(&mut self, query: &str, cx: &mut Context<Self>) {
+        self.search_dirty = false;
         let options = SearchOptions {
             case_sensitive: self.search_case_sensitive,
             regex: self.search_regex,
@@ -389,6 +468,18 @@ impl TerminalSession {
     }
 
     fn step_search(&mut self, backwards: bool, cx: &mut Context<Self>) {
+        if self.search_dirty {
+            let query = self
+                .search_input
+                .as_ref()
+                .map(|input| input.read(cx).value().to_string())
+                .unwrap_or_default();
+            self.search_seq = self.search_seq.wrapping_add(1);
+            self.run_search_now(&query, cx);
+            if !backwards || self.search_position.is_none() {
+                return;
+            }
+        }
         if self.search_position.is_none() {
             return;
         }
@@ -443,6 +534,7 @@ impl TerminalSession {
         };
         Some(
             div()
+                .key_context("TerminalSearch")
                 .absolute()
                 .top(px(8.))
                 .right(px(10.))
@@ -461,9 +553,16 @@ impl TerminalSession {
                 .items_center()
                 .gap(px(5.))
                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                    if event.keystroke.key == "escape" {
-                        this.close_search(window, cx);
-                        cx.stop_propagation();
+                    match event.keystroke.key.as_str() {
+                        "escape" => {
+                            this.close_search(window, cx);
+                            cx.stop_propagation();
+                        }
+                        "f3" => {
+                            this.step_search(event.keystroke.modifiers.shift, cx);
+                            cx.stop_propagation();
+                        }
+                        _ => {}
                     }
                 }))
                 .child(Icon::Search.render(px(13.5), colors.muted))
@@ -499,6 +598,11 @@ impl TerminalSession {
                         .ghost()
                         .xsmall()
                         .icon(Icon::ArrowUp)
+                        .tooltip(
+                            self.config
+                                .language
+                                .text("Previous match (⇧⌘G / Shift+Enter)", "上一个匹配（⇧⌘G / Shift+Enter）"),
+                        )
                         .on_click(cx.listener(|this, _, _, cx| this.step_search(true, cx))),
                 )
                 .child(
@@ -506,6 +610,11 @@ impl TerminalSession {
                         .ghost()
                         .xsmall()
                         .icon(Icon::ArrowDown)
+                        .tooltip(
+                            self.config
+                                .language
+                                .text("Next match (⌘G / Enter)", "下一个匹配（⌘G / Enter）"),
+                        )
                         .on_click(cx.listener(|this, _, _, cx| this.step_search(false, cx))),
                 )
                 .child(
@@ -513,6 +622,7 @@ impl TerminalSession {
                         .ghost()
                         .xsmall()
                         .icon(Icon::Close)
+                        .tooltip(self.config.language.text("Close (Esc)", "关闭（Esc）"))
                         .on_click(cx.listener(|this, _, window, cx| this.close_search(window, cx))),
                 ),
         )

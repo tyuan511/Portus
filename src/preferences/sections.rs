@@ -680,7 +680,347 @@ impl Preferences {
                         colors,
                     ))
                     .child(div().w(px(140.)).child(Select::new(&self.scrollback_select).text_xs())),
+            )
+            .child(
+                inset_row(true, colors)
+                    .child(row_text(
+                        language.text("OSC 52 Remote Clipboard", "OSC 52 远程剪贴板"),
+                        language.text(
+                            "Allow SSH/TUI programs to write text to the local clipboard",
+                            "允许远端 SSH / TUI 程序将复制内容写入本地剪贴板",
+                        ),
+                        colors,
+                    ))
+                    .child(
+                        toggle_switch("pref-osc52-enabled", saved.osc52_clipboard, colors)
+                            .on_click(cx.listener(|this, checked: &bool, window, cx| {
+                                let v = *checked;
+                                this.save(|s| s.osc52_clipboard = v, window, cx);
+                            })),
+                    ),
+            )
+            .child(
+                inset_row(true, colors)
+                    .child(row_text(
+                        language.text("OSC 52 Size Limit (bytes)", "OSC 52 字节上限"),
+                        language.text(
+                            "Maximum clipboard payload accepted from OSC 52 (1 KB – 16 MB)",
+                            "单次 OSC 52 允许写入的最大字节数（1 KB – 16 MB）",
+                        ),
+                        colors,
+                    ))
+                    .child(
+                        div()
+                            .w(px(140.))
+                            .child(input_field(&self.osc52_max_bytes_input, None, colors)),
+                    ),
+            )
+            .child(
+                inset_row(true, colors)
+                    .child(row_text(
+                        language.text("Long Command Alert (sec)", "长命令完成通知（秒）"),
+                        language.text(
+                            "Notify when a background command finishes after this duration (0 = off)",
+                            "后台命令耗时达到阈值后弹出通知（0 表示关闭）",
+                        ),
+                        colors,
+                    ))
+                    .child(
+                        div()
+                            .w(px(140.))
+                            .child(input_field(&self.command_notify_input, None, colors)),
+                    ),
+            )
+            .child(
+                inset_row(true, colors)
+                    .child(row_text(
+                        language.text("Quake Global Hotkey", "下拉终端全局热键"),
+                        language.text(
+                            "System-wide shortcut on macOS (e.g. ⌥Space, ⌃`, ctrl-shift-space; blank = off)",
+                            "macOS 系统级全局呼出快捷键（如 ⌥Space、⌃`、ctrl-shift-space；留空关闭）",
+                        ),
+                        colors,
+                    ))
+                    .child(
+                        div()
+                            .w(px(180.))
+                            .child(input_field(&self.quake_hotkey_input, Some(Icon::Keyboard), colors)),
+                    ),
             );
+
+        let color_swatches: [(Option<u32>, &str); 5] = [
+            (None, "none"),
+            (Some(0xff5f56), "red"),
+            (Some(0xffbd2e), "amber"),
+            (Some(0x27c93f), "green"),
+            (Some(0x3b82f6), "blue"),
+        ];
+        let mut triggers_card = inset_card(colors).child(
+            inset_col_row(false, colors)
+                .child(row_text(
+                    language.text("Add Trigger Rule", "添加触发器规则"),
+                    language.text(
+                        "Match regex in terminal output for inline highlighting, notifications, or bell",
+                        "用正则匹配终端输出，支持行内着色高亮、系统通知或响铃",
+                    ),
+                    colors,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(input_field(&self.trigger_pattern_input, Some(Icon::Search), colors)),
+                        )
+                        .child(
+                            div().flex().items_center().gap(px(5.)).children(
+                                color_swatches.into_iter().enumerate().map(|(i, (hex, _))| {
+                                    let active = self.trigger_new_color == hex;
+                                    let fill = hex.unwrap_or(colors.muted);
+                                    div()
+                                        .id(("pref-trig-color", i))
+                                        .size(px(18.))
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .border_2()
+                                        .border_color(if active {
+                                            rgb(colors.foreground)
+                                        } else {
+                                            colors.hairline_strong().alpha(0.0)
+                                        })
+                                        .bg(rgb(fill).alpha(if hex.is_some() { 1.0 } else { 0.25 }))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.trigger_new_color = hex;
+                                            cx.notify();
+                                        }))
+                                }),
+                            ),
+                        )
+                        .child(
+                            div()
+                                .id("pref-trig-new-notify")
+                                .h(px(26.))
+                                .px(px(8.))
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .text_size(px(11.))
+                                .border_1()
+                                .border_color(if self.trigger_new_notify {
+                                    colors.accent_border()
+                                } else {
+                                    colors.hairline()
+                                })
+                                .bg(if self.trigger_new_notify {
+                                    colors.accent_soft()
+                                } else {
+                                    rgb(colors.surface)
+                                })
+                                .text_color(rgb(if self.trigger_new_notify {
+                                    colors.accent
+                                } else {
+                                    colors.muted
+                                }))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.trigger_new_notify = !this.trigger_new_notify;
+                                    cx.notify();
+                                }))
+                                .child(language.text("Notify", "通知")),
+                        )
+                        .child(
+                            div()
+                                .id("pref-trig-new-bell")
+                                .h(px(26.))
+                                .px(px(8.))
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .text_size(px(11.))
+                                .border_1()
+                                .border_color(if self.trigger_new_bell {
+                                    colors.accent_border()
+                                } else {
+                                    colors.hairline()
+                                })
+                                .bg(if self.trigger_new_bell {
+                                    colors.accent_soft()
+                                } else {
+                                    rgb(colors.surface)
+                                })
+                                .text_color(rgb(if self.trigger_new_bell {
+                                    colors.accent
+                                } else {
+                                    colors.muted
+                                }))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.trigger_new_bell = !this.trigger_new_bell;
+                                    cx.notify();
+                                }))
+                                .child(language.text("Bell", "响铃")),
+                        )
+                        .child(
+                            primary_button(
+                                "pref-trig-add",
+                                Some(Icon::Plus),
+                                language.text("Add", "添加"),
+                                colors,
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.add_trigger_rule(window, cx);
+                            })),
+                        ),
+                ),
+        );
+
+        for rule in &saved.triggers {
+            let rule_id = rule.id;
+            let rule_pattern = rule.pattern.clone();
+            let rule_enabled = rule.enabled;
+            let rule_notify = rule.notify;
+            let rule_bell = rule.bell;
+            let dot_hex = rule.color.unwrap_or(colors.muted);
+            triggers_card = triggers_card.child(
+                inset_row(true, colors)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .size(px(8.))
+                                    .rounded_full()
+                                    .bg(rgb(dot_hex).alpha(if rule.color.is_some() { 1.0 } else { 0.35 })),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(12.5))
+                                    .font_family(self.store.read(cx).current.font_family.clone())
+                                    .text_color(rgb(colors.foreground))
+                                    .child(rule_pattern),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .id(("pref-trig-notify", rule_id))
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded(px(5.))
+                                    .cursor_pointer()
+                                    .text_size(px(11.))
+                                    .border_1()
+                                    .border_color(if rule_notify {
+                                        colors.accent_border()
+                                    } else {
+                                        colors.hairline()
+                                    })
+                                    .text_color(rgb(if rule_notify {
+                                        colors.accent
+                                    } else {
+                                        colors.muted
+                                    }))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.save(
+                                            move |s| {
+                                                if let Some(r) =
+                                                    s.triggers.iter_mut().find(|r| r.id == rule_id)
+                                                {
+                                                    r.notify = !r.notify;
+                                                }
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                    .child(language.text("Notify", "通知")),
+                            )
+                            .child(
+                                div()
+                                    .id(("pref-trig-bell", rule_id))
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded(px(5.))
+                                    .cursor_pointer()
+                                    .text_size(px(11.))
+                                    .border_1()
+                                    .border_color(if rule_bell {
+                                        colors.accent_border()
+                                    } else {
+                                        colors.hairline()
+                                    })
+                                    .text_color(rgb(if rule_bell {
+                                        colors.accent
+                                    } else {
+                                        colors.muted
+                                    }))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.save(
+                                            move |s| {
+                                                if let Some(r) =
+                                                    s.triggers.iter_mut().find(|r| r.id == rule_id)
+                                                {
+                                                    r.bell = !r.bell;
+                                                }
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                    .child(language.text("Bell", "响铃")),
+                            )
+                            .child(
+                                toggle_switch(("pref-trig-enabled", rule_id), rule_enabled, colors)
+                                    .on_click(cx.listener(move |this, checked: &bool, window, cx| {
+                                        let v = *checked;
+                                        this.save(
+                                            move |s| {
+                                                if let Some(r) =
+                                                    s.triggers.iter_mut().find(|r| r.id == rule_id)
+                                                {
+                                                    r.enabled = v;
+                                                }
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id(("pref-trig-del", rule_id))
+                                    .p(px(4.))
+                                    .rounded(px(5.))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(colors.danger_soft()))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.save(
+                                            move |s| s.triggers.retain(|r| r.id != rule_id),
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                    .child(Icon::Trash.render(px(12.), colors.muted)),
+                            ),
+                    ),
+            );
+        }
 
         let shell_card = inset_card(colors)
             .child(
@@ -749,6 +1089,11 @@ impl Preferences {
                 colors,
             ))
             .child(shell_card)
+            .child(group_title(
+                language.text("Triggers & Highlights", "触发器与关键词高亮"),
+                colors,
+            ))
+            .child(triggers_card)
     }
 
     pub(super) fn render_connection(

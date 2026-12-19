@@ -312,6 +312,7 @@ impl<T: Transport> Render for TerminalView<T> {
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_down))
             .on_mouse_up(MouseButton::Right, cx.listener(Self::on_right_up))
             .on_scroll_wheel(cx.listener(Self::on_scroll))
+            .on_key_up(cx.listener(Self::on_key_up))
             .on_drop(cx.listener(Self::on_drop_paths))
             .child(grid_canvas)
     }
@@ -359,6 +360,7 @@ impl<T: Transport> TerminalView<T> {
             let mut to_shape = Vec::new();
             if !rows_to_check.is_empty() {
                 let selection = grid.selection_range();
+                let triggers = &self.style.triggers;
                 for row in rows_to_check {
                     let block_cursor_col = cursor.filter(|&(_, r)| solid_cursor && row == r)
                                                  .map(|(col, _)| col);
@@ -367,6 +369,11 @@ impl<T: Transport> TerminalView<T> {
                         .hovered_link
                         .as_ref()
                         .and_then(|(r, cols)| (*r == row).then_some(cols));
+                    let trigger_colors = if triggers.has_colors() {
+                        row_trigger_colors(grid, row, triggers)
+                    } else {
+                        Vec::new()
+                    };
                     let hash = hash_row(
                         grid,
                         row,
@@ -374,6 +381,7 @@ impl<T: Transport> TerminalView<T> {
                         &colors,
                         &selected_columns,
                         hovered_cols,
+                        &trigger_colors,
                     );
                     if cache.rows[row].hash == Some(hash) {
                         continue;
@@ -389,6 +397,7 @@ impl<T: Transport> TerminalView<T> {
                         &colors,
                         &selected_columns,
                         hovered_cols,
+                        &trigger_colors,
                     ) {
                         to_shape.push(UnshapedRow { row, hash, text, runs });
                     }
@@ -636,12 +645,32 @@ struct CellAppearance {
     underline_color: Option<u32>,
 }
 
+fn row_trigger_colors(
+    grid: &Grid,
+    row: usize,
+    triggers: &crate::TriggerSet,
+) -> Vec<Option<u32>> {
+    let cols = grid.size().columns;
+    let mut row_text = String::with_capacity(cols);
+    let mut col_starts = Vec::with_capacity(cols);
+    for cell in grid.row_cells(row) {
+        if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+            col_starts.push(usize::MAX);
+            continue;
+        }
+        col_starts.push(row_text.len());
+        row_text.push(if cell.c == '\0' { ' ' } else { cell.c });
+    }
+    triggers.row_highlight_colors(&row_text, &col_starts)
+}
+
 fn resolve_cell_appearance(
     cell: &alacritty_terminal::term::cell::Cell,
     is_solid_cursor: bool,
     selected: bool,
     hovered_link: bool,
     search_hl: SearchHighlight,
+    trigger_color: Option<u32>,
     colors: &TerminalPalette,
 ) -> CellAppearance {
     let inverse = cell.flags.contains(Flags::INVERSE);
@@ -654,6 +683,7 @@ fn resolve_cell_appearance(
         selected,
         colors,
     );
+    let mut trigger_bg = false;
     if !selected && !is_solid_cursor {
         match search_hl {
             SearchHighlight::Active => {
@@ -665,7 +695,11 @@ fn resolve_cell_appearance(
                 background = 0x5e4a18;
             }
             SearchHighlight::None => {
-                if cell.flags.contains(Flags::DIM) {
+                if let Some(color) = trigger_color {
+                    foreground = color;
+                    background = blend_rgb(background, color, 0.22);
+                    trigger_bg = true;
+                } else if cell.flags.contains(Flags::DIM) {
                     foreground = palette::dim_rgb(foreground, background);
                 }
             }
@@ -678,9 +712,13 @@ fn resolve_cell_appearance(
         || is_solid_cursor
         || selected
         || search_hl != SearchHighlight::None
+        || trigger_bg
         || cell.bg != Color::Named(NamedColor::Background);
     let background = draw_background.then_some(background);
     let mut style_bits = style_flags_bits(cell.flags);
+    if trigger_bg {
+        style_bits |= Flags::BOLD.bits();
+    }
     if has_hyperlink || hovered_link {
         style_bits |= Flags::UNDERLINE.bits();
     }
@@ -693,6 +731,20 @@ fn resolve_cell_appearance(
                      underline_color }
 }
 
+fn blend_rgb(base: u32, tint: u32, alpha: f32) -> u32 {
+    let inv = 1.0 - alpha;
+    let r = ((((base >> 16) & 0xff) as f32) * inv + (((tint >> 16) & 0xff) as f32) * alpha)
+        .round()
+        .clamp(0.0, 255.0) as u32;
+    let g = ((((base >> 8) & 0xff) as f32) * inv + (((tint >> 8) & 0xff) as f32) * alpha)
+        .round()
+        .clamp(0.0, 255.0) as u32;
+    let b = (((base & 0xff) as f32) * inv + ((tint & 0xff) as f32) * alpha)
+        .round()
+        .clamp(0.0, 255.0) as u32;
+    (r << 16) | (g << 8) | b
+}
+
 fn hash_row(
     grid: &Grid,
     row: usize,
@@ -700,6 +752,7 @@ fn hash_row(
     colors: &TerminalPalette,
     selected_columns: &Range<usize>,
     hovered_cols: Option<&Range<usize>>,
+    trigger_colors: &[Option<u32>],
 ) -> u64 {
     let mut hash: u64 = 0xcbf29ce484222325;
     let mut search = grid.search_highlights_for_row(row);
@@ -712,8 +765,16 @@ fn hash_row(
             || (cell.flags.contains(Flags::WIDE_CHAR) && selected_columns.contains(&(column + 1)));
         let hovered = hovered_cols.is_some_and(|cols| cols.contains(&column));
         let search_hl = search.advance_to(column);
-        let app =
-            resolve_cell_appearance(cell, is_solid_cursor, selected, hovered, search_hl, colors);
+        let trig_color = trigger_colors.get(column).copied().flatten();
+        let app = resolve_cell_appearance(
+            cell,
+            is_solid_cursor,
+            selected,
+            hovered,
+            search_hl,
+            trig_color,
+            colors,
+        );
         let bg_tag: u64 = match app.background {
             Some(bg) => 0x1_0000_0000 | u64::from(bg),
             None => 0,
@@ -744,6 +805,7 @@ fn extract_row_runs(
     colors: &TerminalPalette,
     selected_columns: &Range<usize>,
     hovered_cols: Option<&Range<usize>>,
+    trigger_colors: &[Option<u32>],
 ) -> Option<(String, Vec<(RunStyle, usize)>)> {
     let cols = grid.size().columns;
     let mut search = grid.search_highlights_for_row(row);
@@ -760,9 +822,17 @@ fn extract_row_runs(
             || (cell.flags.contains(Flags::WIDE_CHAR) && selected_columns.contains(&(column + 1)));
         let hovered = hovered_cols.is_some_and(|cols| cols.contains(&column));
         let search_hl = search.advance_to(column);
+        let trig_color = trigger_colors.get(column).copied().flatten();
         let has_hyperlink = cell.has_hyperlink();
-        let app =
-            resolve_cell_appearance(cell, is_solid_cursor, selected, hovered, search_hl, colors);
+        let app = resolve_cell_appearance(
+            cell,
+            is_solid_cursor,
+            selected,
+            hovered,
+            search_hl,
+            trig_color,
+            colors,
+        );
         let style = RunStyle { foreground:      app.foreground,
                                background:      app.background,
                                style_bits:      app.style_bits,

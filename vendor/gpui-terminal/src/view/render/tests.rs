@@ -69,6 +69,7 @@ fn cached_frames_follow_cursor_grid_and_style_changes(cx: &mut gpui_kit::TestApp
                                    &view.style.palette,
                                    &selected,
                                    None,
+                                   &[],
                                )),
                                "stale render cache on row {row}");
                 }
@@ -110,7 +111,7 @@ fn dim_hidden_undercurl_and_underline_color_extract_cleanly() {
                                     ..TerminalPalette::default() };
     let mut grid = Grid::new(GridSize { columns: 20, rows: 2 });
     grid.feed(b"\x1b[2mA\x1b[0m\x1b[8mB\x1b[0m\x1b[4:3;58:2::255:0:0mC\x1b[0m");
-    let (_, runs) = extract_row_runs(&grid, 0, None, &palette, &(0..0), None).expect("row has text");
+    let (_, runs) = extract_row_runs(&grid, 0, None, &palette, &(0..0), None, &[]).expect("row has text");
     assert_eq!(runs.len(), 3);
     assert_eq!(runs[0].0.foreground, crate::view::palette::dim_rgb(0xffffff, 0x000000));
     assert!(Flags::from_bits_truncate(runs[0].0.style_bits).contains(Flags::DIM));

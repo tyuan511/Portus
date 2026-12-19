@@ -158,6 +158,7 @@ pub fn default_shortcuts() -> Vec<ShortcutBinding> {
     [
         ("cmdk", "⌘K"),
         ("new_tab", "⌘T"),
+        ("reopen_tab", "⇧⌘T"),
         ("new_window", "⌘N"),
         ("split_v", "⌘D"),
         ("split_h", "⇧⌘D"),
@@ -911,6 +912,14 @@ pub struct Settings {
     pub option_as_meta: bool,
     pub paste_protection: bool,
     pub shell_integration: bool,
+    pub command_notify_secs: u16,
+    pub osc52_clipboard: bool,
+    pub osc52_max_bytes: usize,
+    pub quake_hotkey: String,
+    pub triggers: Vec<TriggerRule>,
+    pub next_trigger_id: u64,
+    pub presets: Vec<WorkspacePreset>,
+    pub next_preset_id: u64,
     pub bell: BellMode,
     pub scrollback: ScrollbackLimit,
     pub keep_alive_secs: u16,
@@ -959,6 +968,14 @@ impl Default for Settings {
             option_as_meta: true,
             paste_protection: true,
             shell_integration: true,
+            command_notify_secs: 10,
+            osc52_clipboard: true,
+            osc52_max_bytes: 1_048_576,
+            quake_hotkey: String::new(),
+            triggers: Vec::new(),
+            next_trigger_id: 1,
+            presets: Vec::new(),
+            next_preset_id: 1,
             bell: BellMode::default(),
             scrollback: ScrollbackLimit::default(),
             keep_alive_secs: 30,
@@ -1318,10 +1335,35 @@ pub enum SavedTab {
         active_pane: usize,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         layout: Option<SavedPaneNode>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        custom_title: Option<String>,
+        #[serde(default)]
+        pinned: bool,
     },
     // Only used to recognize obsolete standalone file-transfer tabs on load.
     #[serde(rename = "sftp", skip_serializing)]
     LegacySftp,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TriggerRule {
+    pub id: u64,
+    pub pattern: String,
+    pub enabled: bool,
+    pub notify: bool,
+    pub bell: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkspacePreset {
+    pub id: u64,
+    pub name: String,
+    pub tabs: Vec<SavedTab>,
+    pub active: usize,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1675,6 +1717,8 @@ mod tests {
                             },
                         }),
                     }),
+                    custom_title: Some("api-log".into()),
+                    pinned: true,
                 },
                 SavedTab::Terminal {
                     panes: vec![SavedPane::Host {
@@ -1682,6 +1726,8 @@ mod tests {
                     }],
                     active_pane: 0,
                     layout: None,
+                    custom_title: None,
+                    pinned: false,
                 },
             ],
             active: 1,
@@ -1694,11 +1740,16 @@ mod tests {
         assert_eq!(loaded.active, 1);
         assert!(!loaded.in_vault);
         let SavedTab::Terminal {
-            panes: first_panes, ..
+            panes: first_panes,
+            custom_title,
+            pinned,
+            ..
         } = &loaded.tabs[0]
         else {
             panic!("expected terminal tab");
         };
+        assert_eq!(custom_title.as_deref(), Some("api-log"));
+        assert!(*pinned);
         assert_eq!(
             first_panes[0],
             SavedPane::Local {

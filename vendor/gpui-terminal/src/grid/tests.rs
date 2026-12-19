@@ -627,3 +627,14 @@ fn grid_feeds_kitty_and_sixel_graphics_emits_replies_and_clears() {
     grid.clear_buffer();
     assert!(grid.visible_images().is_empty());
 }
+
+#[test]
+fn last_command_output_extracts_text_between_osc133_prompts() {
+    let mut grid = Grid::new(GridSize { columns: 40, rows: 10 });
+    grid.feed(b"\x1b]133;A\x07");
+    grid.feed(b"$ ls\r\n");
+    grid.feed(b"alpha\r\nbeta\r\n");
+    grid.feed(b"\x1b]133;A\x07");
+    grid.feed(b"$ ");
+    assert_eq!(grid.last_command_output().as_deref(), Some("alpha\nbeta"));
+}

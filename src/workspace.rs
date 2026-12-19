@@ -21,8 +21,8 @@ use gpui_kit::{
     component::{
         Sizable as _,
         button::{Button, ButtonVariants as _},
-        input::InputState,
-    }, div, point, px, rgb, size,
+        input::{Input, InputEvent, InputState},
+    }, div, point, px, rgb, rgba, size,
 };
 
 use crate::agent_bus::{AgentBus, AgentControlCommand, AgentSessionSnapshot};
@@ -43,20 +43,21 @@ use crate::quick_connect::{QuickConnectEvent, QuickConnectPalette};
 use crate::settings::{
     HostProfile, HostProtocol, Language, MAX_FONT_SIZE, MIN_FONT_SIZE, SavedPane,
     SavedPaneNode, SavedSession, SavedTab, SessionWriter, SettingsStore, Snippet,
+    WorkspacePreset,
 };
 use crate::ssh::{SshRoute, supports_sftp};
 use crate::sync::{SyncManager, SyncUiEvent, apply_remote_settings, compute_snapshot_hash};
 use crate::terminal::{TerminalConfig, TerminalSession, TerminalSessionEvent};
-use crate::theme::Theme;
+use crate::theme::{Colors, Theme};
 use crate::updater::{CURRENT_VERSION, UpdateManager, UpdateStatus, UpdateUiEvent};
 use crate::{
-    CheckForUpdates, ClearBuffer, CloseTab, CloseWindow, EqualizePanes, ExportSessionLog,
-    FindInTerminal, FindNext, FocusNextPane, FocusPaneDown, FocusPaneLeft, FocusPaneRight,
-    FocusPaneUp, FocusPrevPane, JumpNextAttention, JumpNextPrompt, JumpPrevPrompt,
-    MinimizeWindow, NewGitWorktree, NewTab, NextTab, PreviousTab, ResetZoom, SelectTab, ShowHosts,
-    ShowSettings, ShowSnippets, ShowTunnels, ShowVault, SplitHorizontal, SplitVertical,
-    ToggleBroadcastInput, ToggleFilesDrawer, ToggleFullscreen, ToggleQuickConnect,
-    ToggleSnippetsDrawer, ToggleZoomPane, ZoomIn, ZoomOut,
+    CheckForUpdates, ClearBuffer, CloseTab, CloseWindow, CopyLastCommandOutput, EqualizePanes,
+    ExportSessionLog, FindInTerminal, FindNext, FindPrevious, FocusNextPane, FocusPaneDown,
+    FocusPaneLeft, FocusPaneRight, FocusPaneUp, FocusPrevPane, JumpNextAttention, JumpNextPrompt,
+    JumpPrevPrompt, MinimizeWindow, NewGitWorktree, NewTab, NextTab, PreviousTab, ReopenClosedTab,
+    ResetZoom, SelectTab, ShowHosts, ShowSettings, ShowSnippets, ShowTunnels, ShowVault,
+    SplitHorizontal, SplitVertical, ToggleBroadcastInput, ToggleFilesDrawer, ToggleFullscreen,
+    ToggleQuickConnect, ToggleSnippetsDrawer, ToggleZoomPane, UseSelectionForFind, ZoomIn, ZoomOut,
 };
 
 
@@ -84,6 +85,10 @@ pub struct Workspace {
     dragging_tab_id: Option<u64>,
     tab_drop_target: Option<TabDropTarget>,
     tab_context_menu: Option<(u64, Point<Pixels>)>,
+    closed_tabs: Vec<SavedTab>,
+    renaming_tab: Option<(u64, Entity<InputState>, Subscription)>,
+    preset_modal_open: bool,
+    preset_name_input: Option<(Entity<InputState>, Subscription)>,
     settings: Entity<SettingsStore>,
     session_writer: Option<SessionWriter>,
     hosts: Option<Entity<HostsPage>>,
@@ -673,6 +678,10 @@ impl Workspace {
             dragging_tab_id: None,
             tab_drop_target: None,
             tab_context_menu: None,
+            closed_tabs: Vec::new(),
+            renaming_tab: None,
+            preset_modal_open: false,
+            preset_name_input: None,
             settings,
             session_writer,
             hosts: None,
@@ -746,27 +755,13 @@ impl Workspace {
         let mut active_terminal_idx = 0usize;
         let mut tabs = Vec::new();
         for (idx, tab) in self.tabs.iter().enumerate() {
-            if tab.is_vault {
+            let Some(saved) = snapshot_tab(tab, cx) else {
                 continue;
-            }
+            };
             if idx == self.active {
                 active_terminal_idx = tabs.len();
             }
-            let Some(root) = &tab.root else {
-                continue;
-            };
-            let leaves = root.leaves();
-            let panes = leaves
-                .iter()
-                .map(|(_, pane)| snapshot_pane(pane, cx))
-                .collect();
-            let active_pane = root.leaf_index(tab.active_pane_id).unwrap_or(0);
-            let layout = Some(snapshot_pane_node(root, cx));
-            tabs.push(SavedTab::Terminal {
-                panes,
-                active_pane,
-                layout,
-            });
+            tabs.push(saved);
         }
         SavedSession {
             tabs,
@@ -813,6 +808,8 @@ impl Workspace {
                 panes,
                 active_pane,
                 layout,
+                custom_title,
+                pinned,
             } = tab
             else {
                 continue;
@@ -834,6 +831,8 @@ impl Workspace {
                     active_pane_id,
                     zoomed_pane_id: None,
                     broadcast_input: false,
+                    custom_title,
+                    pinned,
                 });
             }
         }
@@ -982,7 +981,7 @@ impl Workspace {
         }
     }
 
-    fn active_terminal(&self) -> Option<Entity<TerminalSession>> {
+    pub(crate) fn active_terminal(&self) -> Option<Entity<TerminalSession>> {
         self.tabs
             .get(self.active)
             .and_then(Tab::active_pane)
@@ -2125,8 +2124,426 @@ impl Workspace {
         cx.notify();
     }
 
+    fn push_closed_tab(&mut self, tab: &Tab, cx: &Context<Self>) {
+        if let Some(saved) = snapshot_tab(tab, cx) {
+            self.closed_tabs.push(saved);
+            if self.closed_tabs.len() > 20 {
+                let drop = self.closed_tabs.len() - 20;
+                self.closed_tabs.drain(0..drop);
+            }
+        }
+    }
+
+    fn restore_saved_tab_item(
+        &mut self,
+        tab: SavedTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Tab> {
+        let SavedTab::Terminal {
+            panes,
+            active_pane,
+            layout,
+            custom_title,
+            pinned,
+        } = tab
+        else {
+            return None;
+        };
+        let terminal_config = self.terminal_config.clone();
+        let root = if let Some(saved_node) = layout {
+            self.restore_saved_pane_node(&saved_node, &terminal_config, window, cx)
+        } else {
+            self.restore_flat_panes(&panes, &terminal_config, window, cx)
+        }?;
+        let id = self.alloc_tab_id();
+        let active_pane_id = root
+            .leaf_id_at(active_pane)
+            .unwrap_or_else(|| root.first_leaf_id());
+        Some(Tab {
+            id,
+            is_vault: false,
+            root: Some(root),
+            active_pane_id,
+            zoomed_pane_id: None,
+            broadcast_input: false,
+            custom_title,
+            pinned,
+        })
+    }
+
+    fn reopen_closed_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        while let Some(saved) = self.closed_tabs.pop() {
+            if let Some(tab) = self.restore_saved_tab_item(saved, window, cx) {
+                self.tabs.push(tab);
+                self.active = self.tabs.len() - 1;
+                self.telemetry_open = false;
+                self.restore_active_focus(window, cx);
+                self.sync_last_local_cwd(cx);
+                self.sync_file_drawer(window, cx);
+                self.sync_agent_bus(cx);
+                self.save_session(cx);
+                self.scroll_active_tab_into_view();
+                cx.notify();
+                return;
+            }
+        }
+        crate::notify::info(
+            self.language
+                .text("No recently closed tabs to reopen.", "没有可恢复的已关闭标签页。"),
+            window,
+            cx,
+        );
+    }
+
+    fn toggle_pin_tab(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+            tab.pinned = !tab.pinned;
+            self.save_session(cx);
+            cx.notify();
+        }
+    }
+
+    fn open_rename_tab_modal(
+        &mut self,
+        tab_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
+            return;
+        };
+        let initial = tab.custom_title.clone().unwrap_or_default();
+        let placeholder = self
+            .language
+            .text("Custom tab title (leave empty to reset)", "自定义标签名称（留空恢复默认）");
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+        input.update(cx, |state, cx| {
+            state.set_value(initial, window, cx);
+            state.focus(window, cx);
+        });
+        let sub = cx.subscribe_in(&input, window, |this, _, event, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.commit_rename_tab(window, cx);
+            }
+        });
+        self.renaming_tab = Some((tab_id, input, sub));
+        cx.notify();
+    }
+
+    fn commit_rename_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((tab_id, input, _)) = self.renaming_tab.take() else {
+            return;
+        };
+        let title = input.read(cx).value().trim().to_owned();
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+            tab.custom_title = (!title.is_empty()).then_some(title);
+            self.save_session(cx);
+        }
+        self.restore_active_focus(window, cx);
+        cx.notify();
+    }
+
+    fn cancel_rename_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.renaming_tab.take().is_some() {
+            self.restore_active_focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn render_rename_tab_modal(
+        &self,
+        colors: Colors,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
+        let (_, input, _) = self.renaming_tab.as_ref()?;
+        let lang = self.language;
+        Some(
+            div()
+                .id("rename-tab-backdrop")
+                .occlude()
+                .absolute()
+                .inset_0()
+                .bg(rgba(0x00000066))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        this.cancel_rename_tab(window, cx);
+                    }),
+                )
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape" {
+                        this.cancel_rename_tab(window, cx);
+                        cx.stop_propagation();
+                    }
+                }))
+                .child(
+                    div()
+                        .id("rename-tab-card")
+                        .w(px(360.))
+                        .p(px(16.))
+                        .rounded(px(14.))
+                        .bg(rgb(colors.panel))
+                        .border_1()
+                        .border_color(colors.hairline_strong())
+                        .shadow_2xl()
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(colors.foreground))
+                                .child(lang.text("Rename Tab", "重命名标签页")),
+                        )
+                        .child(Input::new(input).small())
+                        .child(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .gap(px(8.))
+                                .child(
+                                    Button::new("rename-tab-cancel")
+                                        .ghost()
+                                        .small()
+                                        .label(lang.text("Cancel", "取消"))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.cancel_rename_tab(window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("rename-tab-save")
+                                        .primary()
+                                        .small()
+                                        .label(lang.text("Save", "保存"))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.commit_rename_tab(window, cx);
+                                        })),
+                                ),
+                        ),
+                ),
+        )
+    }
+
+    fn open_save_preset_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let placeholder = self
+            .language
+            .text("Preset name (e.g. Prod Debug)", "预设名称（例如 线上排查）");
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+        input.update(cx, |s, cx| s.focus(window, cx));
+        let sub = cx.subscribe_in(&input, window, |this, _, event, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.commit_save_preset(window, cx);
+            }
+        });
+        self.preset_modal_open = true;
+        self.preset_name_input = Some((input, sub));
+        cx.notify();
+    }
+
+    fn commit_save_preset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((input, _)) = self.preset_name_input.take() else {
+            self.preset_modal_open = false;
+            return;
+        };
+        self.preset_modal_open = false;
+        let name = input.read(cx).value().trim().to_owned();
+        if name.is_empty() {
+            self.restore_active_focus(window, cx);
+            cx.notify();
+            return;
+        }
+        let session = self.snapshot_session(cx);
+        if session.tabs.is_empty() {
+            self.restore_active_focus(window, cx);
+            cx.notify();
+            return;
+        }
+        let saved = self.settings.update(cx, |store, cx| {
+            let res = store.update(|s| {
+                let id = s.next_preset_id;
+                s.next_preset_id = s.next_preset_id.saturating_add(1);
+                s.presets.push(WorkspacePreset {
+                    id,
+                    name: name.clone(),
+                    tabs: session.tabs,
+                    active: session.active,
+                });
+            });
+            if res.is_ok() {
+                cx.notify();
+            }
+            res
+        });
+        if saved.is_ok() {
+            crate::notify::info(
+                match self.language {
+                    Language::ChineseSimplified => format!("已保存工作区预设「{name}」"),
+                    Language::English => format!("Saved workspace preset \"{name}\""),
+                },
+                window,
+                cx,
+            );
+        }
+        self.restore_active_focus(window, cx);
+        cx.notify();
+    }
+
+    fn cancel_save_preset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.preset_modal_open || self.preset_name_input.is_some() {
+            self.preset_modal_open = false;
+            self.preset_name_input = None;
+            self.restore_active_focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn apply_workspace_preset(
+        &mut self,
+        preset_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(preset) = self
+            .settings
+            .read(cx)
+            .current
+            .presets
+            .iter()
+            .find(|p| p.id == preset_id)
+            .cloned()
+        else {
+            return;
+        };
+        let start_idx = self.tabs.len();
+        let mut restored_count = 0usize;
+        for saved in preset.tabs {
+            if let Some(tab) = self.restore_saved_tab_item(saved, window, cx) {
+                self.tabs.push(tab);
+                restored_count += 1;
+            }
+        }
+        if restored_count > 0 {
+            self.active = (start_idx + preset.active).min(self.tabs.len() - 1);
+            self.telemetry_open = false;
+            self.restore_active_focus(window, cx);
+            self.sync_last_local_cwd(cx);
+            self.sync_file_drawer(window, cx);
+            self.sync_agent_bus(cx);
+            self.save_session(cx);
+            self.scroll_active_tab_into_view();
+            cx.notify();
+        }
+    }
+
+    fn delete_workspace_preset(&mut self, preset_id: u64, cx: &mut Context<Self>) {
+        self.settings.update(cx, |store, cx| {
+            let _ = store.update(|s| {
+                s.presets.retain(|p| p.id != preset_id);
+            });
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    fn render_preset_modal(
+        &self,
+        colors: Colors,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
+        if !self.preset_modal_open {
+            return None;
+        }
+        let (input, _) = self.preset_name_input.as_ref()?;
+        let lang = self.language;
+        Some(
+            div()
+                .id("save-preset-backdrop")
+                .occlude()
+                .absolute()
+                .inset_0()
+                .bg(rgba(0x00000066))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        this.cancel_save_preset(window, cx);
+                    }),
+                )
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape" {
+                        this.cancel_save_preset(window, cx);
+                        cx.stop_propagation();
+                    }
+                }))
+                .child(
+                    div()
+                        .id("save-preset-card")
+                        .w(px(360.))
+                        .p(px(16.))
+                        .rounded(px(14.))
+                        .bg(rgb(colors.panel))
+                        .border_1()
+                        .border_color(colors.hairline_strong())
+                        .shadow_2xl()
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(colors.foreground))
+                                .child(lang.text("Save Workspace Preset", "保存工作区预设")),
+                        )
+                        .child(Input::new(input).small())
+                        .child(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .gap(px(8.))
+                                .child(
+                                    Button::new("save-preset-cancel")
+                                        .ghost()
+                                        .small()
+                                        .label(lang.text("Cancel", "取消"))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.cancel_save_preset(window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("save-preset-save")
+                                        .primary()
+                                        .small()
+                                        .label(lang.text("Save", "保存"))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.commit_save_preset(window, cx);
+                                        })),
+                                ),
+                        ),
+                ),
+        )
+    }
+
     fn close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if index >= self.tabs.len() {
+            return;
+        }
+        if self.tabs[index].pinned {
+            crate::notify::info(
+                self.language
+                    .text("Tab is pinned. Unpin it to close.", "该标签已固定，取消固定后才能关闭。"),
+                window,
+                cx,
+            );
             return;
         }
         self.dragging_tab_id = None;
@@ -2136,6 +2553,7 @@ impl Workspace {
             self.telemetry_open = false;
         }
         let removed = self.tabs.remove(index);
+        self.push_closed_tab(&removed, cx);
         if removed.is_vault {
             self.release_vault_pages();
         }
@@ -2316,14 +2734,20 @@ impl Workspace {
         if self.active != keep_idx {
             self.telemetry_open = false;
         }
-        let mut kept = None;
+        let mut kept_tabs = Vec::with_capacity(self.tabs.len());
+        let mut active_id = self.tabs.get(self.active).map(|t| t.id);
         let mut released_vault = false;
-        for (idx, tab) in self.tabs.drain(..).enumerate() {
-            if idx == keep_idx {
-                kept = Some(tab);
+        let drained: Vec<Tab> = self.tabs.drain(..).collect();
+        for tab in drained {
+            if tab.id == keep_id || tab.pinned {
+                kept_tabs.push(tab);
             } else {
+                self.push_closed_tab(&tab, cx);
                 if tab.is_vault {
                     released_vault = true;
+                }
+                if active_id == Some(tab.id) {
+                    active_id = None;
                 }
                 if let Some(root) = tab.root {
                     for pane in root.into_leaves() {
@@ -2335,9 +2759,12 @@ impl Workspace {
         if released_vault {
             self.release_vault_pages();
         }
-        if let Some(tab) = kept {
-            self.tabs.push(tab);
-            self.active = 0;
+        self.tabs = kept_tabs;
+        if !self.tabs.is_empty() {
+            self.active = active_id
+                .and_then(|id| self.tabs.iter().position(|t| t.id == id))
+                .or_else(|| self.tabs.iter().position(|t| t.id == keep_id))
+                .unwrap_or(0);
             self.restore_active_focus(window, cx);
         } else {
             self.active = 0;
@@ -2364,8 +2791,15 @@ impl Workspace {
         if self.active > idx {
             self.telemetry_open = false;
         }
-        let removed: Vec<Tab> = self.tabs.drain(idx + 1..).collect();
-        for tab in removed {
+        let active_id = self.tabs.get(self.active).map(|t| t.id);
+        let mut kept = self.tabs.drain(..=idx).collect::<Vec<_>>();
+        let right: Vec<Tab> = self.tabs.drain(..).collect();
+        for tab in right {
+            if tab.pinned {
+                kept.push(tab);
+                continue;
+            }
+            self.push_closed_tab(&tab, cx);
             if tab.is_vault {
                 self.release_vault_pages();
             }
@@ -2375,7 +2809,10 @@ impl Workspace {
                 }
             }
         }
-        self.active = active_after_close_right(self.active, idx);
+        self.tabs = kept;
+        self.active = active_id
+            .and_then(|id| self.tabs.iter().position(|t| t.id == id))
+            .unwrap_or_else(|| active_after_close_right(self.active, idx).min(self.tabs.len().saturating_sub(1)));
         self.restore_active_focus(window, cx);
         self.sync_last_local_cwd(cx);
         self.sync_file_drawer(window, cx);
@@ -2769,6 +3206,9 @@ impl Render for Workspace {
                 }
             }))
             .on_action(cx.listener(|this, _: &NewTab, window, cx| this.new_tab(window, cx)))
+            .on_action(cx.listener(|this, _: &ReopenClosedTab, window, cx| {
+                this.reopen_closed_tab(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &NewGitWorktree, window, cx| {
                 if let Some(terminal) = this.active_terminal()
                     && terminal.read(cx).is_search_open()
@@ -2899,6 +3339,30 @@ impl Render for Workspace {
                     cx.stop_propagation();
                 }
             }))
+            .on_action(cx.listener(|this, _: &FindPrevious, _, cx| {
+                if let Some(terminal) = this.active_terminal()
+                    && terminal.read(cx).is_search_open()
+                {
+                    terminal.update(cx, |terminal, cx| terminal.step_search_public(true, cx));
+                    cx.stop_propagation();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &UseSelectionForFind, window, cx| {
+                if let Some(terminal) = this.active_terminal() {
+                    terminal.update(cx, |terminal, cx| {
+                        terminal.use_selection_for_find(window, cx);
+                    });
+                    cx.stop_propagation();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &CopyLastCommandOutput, window, cx| {
+                if let Some(terminal) = this.active_terminal() {
+                    terminal.update(cx, |terminal, cx| {
+                        terminal.copy_last_command_output(window, cx);
+                    });
+                    cx.stop_propagation();
+                }
+            }))
             .on_action(cx.listener(|this, _: &ClearBuffer, _, cx| {
                 if let Some(terminal) = this.active_terminal() {
                     terminal.update(cx, |terminal, cx| terminal.clear_buffer(cx));
@@ -2965,6 +3429,12 @@ impl Render for Workspace {
         }
         if let Some(wt_modal) = self.render_worktree_modal(colors, cx) {
             root = root.child(wt_modal);
+        }
+        if let Some(rename_modal) = self.render_rename_tab_modal(colors, cx) {
+            root = root.child(rename_modal);
+        }
+        if let Some(preset_modal) = self.render_preset_modal(colors, cx) {
+            root = root.child(preset_modal);
         }
         if let Some(logs_modal) = self.render_docker_logs_modal(colors, cx) {
             root = root.child(logs_modal);
