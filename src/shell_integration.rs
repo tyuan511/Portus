@@ -7,7 +7,7 @@ use gpui_terminal::PtyCommand;
 
 use crate::settings::ShellSettings;
 
-const INTEGRATION_VERSION: &str = "1";
+const INTEGRATION_VERSION: &str = "2";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShellKind {
@@ -198,8 +198,9 @@ if [[ -o interactive ]] && [ -z "${PORTUS_SHELL_INTEGRATION_LOADED:-}" ]; then
         fi
         printf '\e]7;file://%s%s\a' "${HOST:-localhost}" "$(_portus_urlencode "$PWD")"
         printf '\e]133;A\a'
-        if [[ "$PS1" != *$'\e]133;B'* ]]; then
-            PS1="${PS1}%{\e]133;B\a%}"
+        local _portus_b=$'\e]133;B\a'
+        if [[ "$PS1" != *"$_portus_b"* ]]; then
+            PS1="${PS1}%{${_portus_b}%}"
         fi
     }
 
@@ -273,8 +274,9 @@ if [ -z "${PORTUS_SHELL_INTEGRATION_LOADED:-}" ]; then
         fi
         printf '\e]7;file://%s%s\a' "${HOSTNAME:-localhost}" "$(_portus_urlencode "$PWD")"
         printf '\e]133;A\a'
-        if [[ "$PS1" != *$'\e]133;B'* ]]; then
-            PS1="${PS1}\[\e]133;B\a\]"
+        local _portus_b=$'\e]133;B\a'
+        if [[ "$PS1" != *"$_portus_b"* ]]; then
+            PS1="${PS1}\[${_portus_b}\]"
         fi
         _portus_at_prompt=1
     }
@@ -377,6 +379,63 @@ mod tests {
                 .unwrap();
             assert!(status.success(), "bash -n failed for portus.bash");
         }
+    }
+
+    #[test]
+    fn osc133_b_marker_uses_real_escape_bytes_and_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        ensure_scripts_in(dir.path()).unwrap();
+
+        if Path::new("/bin/zsh").exists() {
+            let out = Command::new("/bin/zsh")
+                .args([
+                    "-fc",
+                    r#"
+                    PS1="%~ > "
+                    _portus_b=$'\e]133;B\a'
+                    if [[ "$PS1" != *"$_portus_b"* ]]; then PS1="${PS1}%{${_portus_b}%}"; fi
+                    if [[ "$PS1" != *"$_portus_b"* ]]; then PS1="${PS1}%{${_portus_b}%}"; fi
+                    printf '%s' "$PS1"
+                    "#,
+                ])
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            let ps1 = String::from_utf8(out.stdout).unwrap();
+            assert!(!ps1.contains(r"\e"), "unexpected literal \\e in zsh PS1: {ps1:?}");
+            assert!(!ps1.contains(r"\a"), "unexpected literal \\a in zsh PS1: {ps1:?}");
+            assert_eq!(ps1.matches("\x1b]133;B\x07").count(), 1, "PS1={ps1:?}");
+        }
+
+        if Path::new("/bin/bash").exists() {
+            let out = Command::new("/bin/bash")
+                .args([
+                    "-c",
+                    r#"
+                    PS1="$ "
+                    _portus_b=$'\e]133;B\a'
+                    if [[ "$PS1" != *"$_portus_b"* ]]; then PS1="${PS1}\[${_portus_b}\]"; fi
+                    if [[ "$PS1" != *"$_portus_b"* ]]; then PS1="${PS1}\[${_portus_b}\]"; fi
+                    printf '%s' "$PS1"
+                    "#,
+                ])
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            let ps1 = String::from_utf8(out.stdout).unwrap();
+            assert!(!ps1.contains(r"\e"), "unexpected literal \\e in bash PS1: {ps1:?}");
+            assert!(!ps1.contains(r"\a"), "unexpected literal \\a in bash PS1: {ps1:?}");
+            assert_eq!(ps1.matches("\x1b]133;B\x07").count(), 1, "PS1={ps1:?}");
+        }
+
+        // Also assert the materialized scripts themselves don't contain literal `\e]133;B\a`
+        // inside PS1 assignments.
+        let zsh_rc = std::fs::read_to_string(dir.path().join("zsh/.zshrc")).unwrap();
+        let bash_rc = std::fs::read_to_string(dir.path().join("bash/portus.bash")).unwrap();
+        assert!(!zsh_rc.contains(r"%{\e]133;B\a%}"));
+        assert!(!bash_rc.contains(r"\[\e]133;B\a\]"));
+        assert!(zsh_rc.contains(r#"local _portus_b=$'\e]133;B\a'"#));
+        assert!(bash_rc.contains(r#"local _portus_b=$'\e]133;B\a'"#));
     }
 
     #[test]
