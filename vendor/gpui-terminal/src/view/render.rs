@@ -9,14 +9,16 @@ use std::sync::Arc;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::vte::ansi::{Color, NamedColor};
 use gpui_kit::{
-    BorderStyle, Bounds, Context, CursorStyle, DispatchPhase, FontStyle, FontWeight, Hsla,
-    InteractiveElement, IntoElement, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement,
-    Pixels, Render, ShapedLine, SharedString, StrikethroughStyle, Styled, TextAlign, TextRun,
-    UnderlineStyle, Window, canvas, div, fill, font, outline, point, px, rgb, rgba, size,
+    BorderStyle, Bounds, Corners, Context, CursorStyle, DispatchPhase, FontStyle, FontWeight,
+    Hsla, InteractiveElement, IntoElement, MouseButton, MouseMoveEvent, MouseUpEvent,
+    ParentElement, Pixels, Render, ShapedLine, SharedString, StrikethroughStyle, Styled, TextAlign,
+    TextRun, UnderlineStyle, Window, canvas, div, fill, outline, point, px, quad, rgb, rgba, size,
+    transparent_black,
 };
 
-use super::metrics::CellMetrics;
+use super::metrics::{CellMetrics, terminal_font};
 use super::{TerminalCursorStyle, TerminalPalette, TerminalView, palette};
+use crate::graphics::VisibleImage;
 use crate::grid::SearchHighlight;
 use crate::{Grid, SelectionSide, Transport};
 
@@ -53,6 +55,7 @@ struct CachedRow {
 pub(super) struct RowRenderCache {
     revision:     Option<u64>,
     solid_cursor: bool,
+    hovered_link: Option<(usize, Range<usize>)>,
     rows:         Vec<CachedRow>,
     pool:         HashMap<u64, (u64, Option<Arc<ShapedLine>>)>,
     pool_tick:    u64,
@@ -122,10 +125,20 @@ struct CursorOverlayPaint {
     width: Pixels,
 }
 
+struct ScrollbarPaint {
+    history_size:   usize,
+    display_offset: usize,
+    rows:           usize,
+    color:          u32,
+}
+
 struct PreparedGrid {
     lines:       Vec<Option<Arc<ShapedLine>>>,
+    images:      Vec<VisibleImage>,
+    cell_width:  f32,
     line_height: Pixels,
     cursor:      Option<CursorOverlayPaint>,
+    scrollbar:   Option<ScrollbarPaint>,
 }
 
 impl<T: Transport> Render for TerminalView<T> {
@@ -208,6 +221,26 @@ impl<T: Transport> Render for TerminalView<T> {
                         cx,
                     );
                 }
+                for img in &prepared.images {
+                    let image_bounds = Bounds::new(
+                        point(
+                            origin.x + px(img.col as f32 * prepared.cell_width),
+                            origin.y + line_height * img.row_offset,
+                        ),
+                        size(
+                            px(img.cols as f32 * prepared.cell_width),
+                            line_height * img.rows as f32,
+                        ),
+                    );
+                    let _ = window.paint_image(
+                        bounds,
+                        image_bounds,
+                        Corners::default(),
+                        img.image.clone(),
+                        0,
+                        false,
+                    );
+                }
                 if let Some(cursor) = prepared.cursor {
                     let y = origin.y + line_height * cursor.row as f32;
                     let x = origin.x + cursor.x;
@@ -231,11 +264,30 @@ impl<T: Transport> Render for TerminalView<T> {
                     };
                     window.paint_quad(quad);
                 }
+                if let Some(sb) = prepared.scrollbar
+                    && sb.history_size > 0
+                    && sb.display_offset > 0
+                    && let Some((thumb_y, thumb_h)) =
+                        scrollbar_thumb_metrics(bounds, sb.history_size, sb.display_offset, sb.rows)
+                {
+                    let thumb_bounds = Bounds::new(
+                        point(bounds.right() - px(6.), px(thumb_y)),
+                        size(px(4.), px(thumb_h)),
+                    );
+                    window.paint_quad(quad(
+                        thumb_bounds,
+                        px(2.),
+                        rgba((sb.color << 8) | 0x58),
+                        px(0.),
+                        transparent_black(),
+                        BorderStyle::default(),
+                    ));
+                }
             },
         )
         .size_full();
 
-        let cursor_style = if self.hover_url {
+        let cursor_style = if self.hovered_link.is_some() {
             CursorStyle::PointingHand
         }
         else if self.mouse_reporting() {
@@ -255,6 +307,8 @@ impl<T: Transport> Render for TerminalView<T> {
                 (colors.background << 8) | (self.style.background_alpha * 255.).round() as u32,
             ))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_left_down))
+            .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_middle_down))
+            .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_middle_up))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_down))
             .on_mouse_up(MouseButton::Right, cx.listener(Self::on_right_up))
             .on_scroll_wheel(cx.listener(Self::on_scroll))
@@ -270,7 +324,7 @@ impl<T: Transport> TerminalView<T> {
         cursor_render: CursorRender,
         window: &mut Window,
     ) -> PreparedGrid {
-        let base_font = font(self.style.font_family.clone());
+        let base_font = terminal_font(&self.style);
         let font_size = self.style.font_size;
         let line_height = px(metrics.height);
         let cell_width = metrics.width;
@@ -280,13 +334,16 @@ impl<T: Transport> TerminalView<T> {
         // Hold the grid lock ONLY to hash visible rows and extract unshaped text
         // runs for cache misses; CoreText `shape_line` runs after releasing the lock
         // so UI text shaping never blocks PTY/SSH reader threads.
-        let (to_shape, cursor_snapshot) = self.terminal.with_grid(|grid| {
+        let (to_shape, cursor_snapshot, images, scrollbar_info) = self.terminal.with_grid(|grid| {
             let row_count = grid.size().rows;
+            let history_size = grid.history_size();
+            let display_offset = grid.display_offset();
             let cursor = grid.cursor_in_view();
             let solid_cursor = cursor_render == CursorRender::SolidBlock;
+            let hovered_changed = cache.hovered_link != self.hovered_link;
             // Only a solid block is baked into the shaped text. When the grid
             // is unchanged, blinking can affect at most the current cursor row.
-            let rows_to_check = if cache.revision != Some(grid.revision()) {
+            let rows_to_check = if cache.revision != Some(grid.revision()) || hovered_changed {
                 0..row_count
             }
             else if cache.solid_cursor != solid_cursor
@@ -306,7 +363,18 @@ impl<T: Transport> TerminalView<T> {
                     let block_cursor_col = cursor.filter(|&(_, r)| solid_cursor && row == r)
                                                  .map(|(col, _)| col);
                     let selected_columns = grid.selected_columns(row, selection);
-                    let hash = hash_row(grid, row, block_cursor_col, &colors, &selected_columns);
+                    let hovered_cols = self
+                        .hovered_link
+                        .as_ref()
+                        .and_then(|(r, cols)| (*r == row).then_some(cols));
+                    let hash = hash_row(
+                        grid,
+                        row,
+                        block_cursor_col,
+                        &colors,
+                        &selected_columns,
+                        hovered_cols,
+                    );
                     if cache.rows[row].hash == Some(hash) {
                         continue;
                     }
@@ -320,6 +388,7 @@ impl<T: Transport> TerminalView<T> {
                         block_cursor_col,
                         &colors,
                         &selected_columns,
+                        hovered_cols,
                     ) {
                         to_shape.push(UnshapedRow { row, hash, text, runs });
                     }
@@ -359,9 +428,11 @@ impl<T: Transport> TerminalView<T> {
                                       byte_idx,
                                       width })
             });
+            let images = grid.visible_images();
             cache.revision = Some(grid.revision());
             cache.solid_cursor = solid_cursor;
-            (to_shape, cursor_snapshot)
+            cache.hovered_link = self.hovered_link.clone();
+            (to_shape, cursor_snapshot, images, (history_size, display_offset, row_count))
         });
 
         // Shape cache-missed rows outside the grid mutex.
@@ -381,10 +452,18 @@ impl<T: Transport> TerminalView<T> {
                     }
                     let fg: Hsla = rgb(style.foreground).into();
                     let underline = flags
-                        .intersects(Flags::UNDERLINE | Flags::DOUBLE_UNDERLINE)
-                        .then(|| UnderlineStyle { thickness: px(1.),
-                                                  color:     Some(fg),
-                                                  wavy:      false });
+                        .intersects(Flags::ALL_UNDERLINES)
+                        .then(|| UnderlineStyle {
+                            thickness: if flags.contains(Flags::DOUBLE_UNDERLINE) {
+                                px(2.)
+                            } else {
+                                px(1.)
+                            },
+                            color: Some(rgb(style.underline_color.unwrap_or(style.foreground)).into()),
+                            wavy: flags.intersects(
+                                Flags::UNDERCURL | Flags::DOTTED_UNDERLINE | Flags::DASHED_UNDERLINE,
+                            ),
+                        });
                     let strikethrough =
                         flags.contains(Flags::STRIKEOUT).then(|| StrikethroughStyle {
                             thickness: px(1.),
@@ -425,9 +504,19 @@ impl<T: Transport> TerminalView<T> {
         });
 
         let lines = cache.rows.iter().map(|cached| cached.line.clone()).collect();
+        let (history_size, display_offset, rows) = scrollbar_info;
+        let scrollbar = (history_size > 0 && display_offset > 0).then_some(ScrollbarPaint {
+            history_size,
+            display_offset,
+            rows,
+            color: colors.foreground,
+        });
         PreparedGrid { lines,
+                       images,
+                       cell_width,
                        line_height,
-                       cursor: cursor_paint }
+                       cursor: cursor_paint,
+                       scrollbar }
     }
 }
 
@@ -533,10 +622,75 @@ fn style_flags_bits(flags: Flags) -> u16 {
     (flags
         & (Flags::BOLD
             | Flags::ITALIC
-            | Flags::UNDERLINE
-            | Flags::DOUBLE_UNDERLINE
+            | Flags::DIM
+            | Flags::HIDDEN
+            | Flags::ALL_UNDERLINES
             | Flags::STRIKEOUT))
         .bits()
+}
+
+struct CellAppearance {
+    foreground:      u32,
+    background:      Option<u32>,
+    style_bits:      u16,
+    underline_color: Option<u32>,
+}
+
+fn resolve_cell_appearance(
+    cell: &alacritty_terminal::term::cell::Cell,
+    is_solid_cursor: bool,
+    selected: bool,
+    hovered_link: bool,
+    search_hl: SearchHighlight,
+    colors: &TerminalPalette,
+) -> CellAppearance {
+    let inverse = cell.flags.contains(Flags::INVERSE);
+    let has_hyperlink = cell.has_hyperlink();
+    let (mut foreground, mut background) = cell_colors(
+        palette::resolve(cell.fg, true, colors),
+        palette::resolve(cell.bg, false, colors),
+        inverse,
+        is_solid_cursor,
+        selected,
+        colors,
+    );
+    if !selected && !is_solid_cursor {
+        match search_hl {
+            SearchHighlight::Active => {
+                foreground = 0x111111;
+                background = 0xffd60a;
+            }
+            SearchHighlight::Match => {
+                foreground = 0xffffff;
+                background = 0x5e4a18;
+            }
+            SearchHighlight::None => {
+                if cell.flags.contains(Flags::DIM) {
+                    foreground = palette::dim_rgb(foreground, background);
+                }
+            }
+        }
+    }
+    if cell.flags.contains(Flags::HIDDEN) && !selected && !is_solid_cursor {
+        foreground = background;
+    }
+    let draw_background = inverse
+        || is_solid_cursor
+        || selected
+        || search_hl != SearchHighlight::None
+        || cell.bg != Color::Named(NamedColor::Background);
+    let background = draw_background.then_some(background);
+    let mut style_bits = style_flags_bits(cell.flags);
+    if has_hyperlink || hovered_link {
+        style_bits |= Flags::UNDERLINE.bits();
+    }
+    let underline_color = cell
+        .underline_color()
+        .map(|color| palette::resolve(color, true, colors));
+    CellAppearance { foreground,
+                     background,
+                     style_bits,
+                     underline_color }
 }
 
 fn hash_row(
@@ -545,6 +699,7 @@ fn hash_row(
     block_cursor_col: Option<usize>,
     colors: &TerminalPalette,
     selected_columns: &Range<usize>,
+    hovered_cols: Option<&Range<usize>>,
 ) -> u64 {
     let mut hash: u64 = 0xcbf29ce484222325;
     let mut search = grid.search_highlights_for_row(row);
@@ -552,59 +707,34 @@ fn hash_row(
         if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
             continue;
         }
-        let inverse = cell.flags.contains(Flags::INVERSE);
         let is_solid_cursor = block_cursor_col == Some(column);
         let selected = selected_columns.contains(&column)
             || (cell.flags.contains(Flags::WIDE_CHAR) && selected_columns.contains(&(column + 1)));
+        let hovered = hovered_cols.is_some_and(|cols| cols.contains(&column));
         let search_hl = search.advance_to(column);
-        let has_hyperlink = cell.has_hyperlink();
-        let (mut foreground, mut background) = cell_colors(
-            palette::resolve(cell.fg, true, colors),
-            palette::resolve(cell.bg, false, colors),
-            inverse,
-            is_solid_cursor,
-            selected,
-            colors,
-        );
-        if !selected && !is_solid_cursor {
-            match search_hl {
-                SearchHighlight::Active => {
-                    foreground = 0x111111;
-                    background = 0xffd60a;
-                }
-                SearchHighlight::Match => {
-                    foreground = 0xffffff;
-                    background = 0x5e4a18;
-                }
-                SearchHighlight::None => {}
-            }
-        }
-        let draw_background = inverse
-            || is_solid_cursor
-            || selected
-            || search_hl != SearchHighlight::None
-            || cell.bg != Color::Named(NamedColor::Background);
-        let bg_tag: u64 = if draw_background {
-            0x1_0000_0000 | u64::from(background)
-        }
-        else {
-            0
+        let app =
+            resolve_cell_appearance(cell, is_solid_cursor, selected, hovered, search_hl, colors);
+        let bg_tag: u64 = match app.background {
+            Some(bg) => 0x1_0000_0000 | u64::from(bg),
+            None => 0,
         };
-        let mut style_bits = u64::from(style_flags_bits(cell.flags));
-        if has_hyperlink {
-            style_bits |= u64::from(Flags::UNDERLINE.bits());
-        }
-        hash = fnv_mix(hash, u64::from(cell.c as u32) | (style_bits << 32));
-        hash = fnv_mix(hash, u64::from(foreground) | (bg_tag << 24));
+        let ul_tag: u64 = match app.underline_color {
+            Some(ul) => 0x1_0000_0000 | u64::from(ul),
+            None => 0,
+        };
+        hash = fnv_mix(hash, u64::from(cell.c as u32) | (u64::from(app.style_bits) << 32));
+        hash = fnv_mix(hash, u64::from(app.foreground) | (bg_tag << 24));
+        hash = fnv_mix(hash, ul_tag);
     }
     hash
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct RunStyle {
-    foreground: u32,
-    background: Option<u32>,
-    style_bits: u16,
+    foreground:      u32,
+    background:      Option<u32>,
+    style_bits:      u16,
+    underline_color: Option<u32>,
 }
 
 fn extract_row_runs(
@@ -613,6 +743,7 @@ fn extract_row_runs(
     block_cursor_col: Option<usize>,
     colors: &TerminalPalette,
     selected_columns: &Range<usize>,
+    hovered_cols: Option<&Range<usize>>,
 ) -> Option<(String, Vec<(RunStyle, usize)>)> {
     let cols = grid.size().columns;
     let mut search = grid.search_highlights_for_row(row);
@@ -624,56 +755,28 @@ fn extract_row_runs(
         if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
             continue;
         }
-        let inverse = cell.flags.contains(Flags::INVERSE);
         let is_solid_cursor = block_cursor_col == Some(column);
         let selected = selected_columns.contains(&column)
             || (cell.flags.contains(Flags::WIDE_CHAR) && selected_columns.contains(&(column + 1)));
+        let hovered = hovered_cols.is_some_and(|cols| cols.contains(&column));
         let search_hl = search.advance_to(column);
         let has_hyperlink = cell.has_hyperlink();
-        let (mut foreground, mut background) = cell_colors(
-            palette::resolve(cell.fg, true, colors),
-            palette::resolve(cell.bg, false, colors),
-            inverse,
-            is_solid_cursor,
-            selected,
-            colors,
-        );
-        if !selected && !is_solid_cursor {
-            match search_hl {
-                SearchHighlight::Active => {
-                    foreground = 0x111111;
-                    background = 0xffd60a;
-                }
-                SearchHighlight::Match => {
-                    foreground = 0xffffff;
-                    background = 0x5e4a18;
-                }
-                SearchHighlight::None => {}
-            }
-        }
-        let draw_background = inverse
-            || is_solid_cursor
-            || selected
-            || search_hl != SearchHighlight::None
-            || cell.bg != Color::Named(NamedColor::Background);
-        let background = draw_background.then_some(background);
-        let mut style_bits = style_flags_bits(cell.flags);
-        if has_hyperlink {
-            style_bits |= Flags::UNDERLINE.bits();
-        }
-        let style = RunStyle { foreground,
-                               background,
-                               style_bits };
+        let app =
+            resolve_cell_appearance(cell, is_solid_cursor, selected, hovered, search_hl, colors);
+        let style = RunStyle { foreground:      app.foreground,
+                               background:      app.background,
+                               style_bits:      app.style_bits,
+                               underline_color: app.underline_color, };
 
         let ch = if cell.c == '\0' { ' ' } else { cell.c };
         let ch_len = ch.len_utf8();
         text.push(ch);
 
         let is_blank_cell = ch == ' '
-            && background.is_none()
-            && !cell
-                .flags
-                .intersects(Flags::UNDERLINE | Flags::DOUBLE_UNDERLINE | Flags::STRIKEOUT);
+            && app.background.is_none()
+            && !cell.flags.intersects(Flags::ALL_UNDERLINES | Flags::STRIKEOUT)
+            && !has_hyperlink
+            && !hovered;
         if !is_blank_cell {
             last_visible_byte = text.len();
         }
@@ -737,6 +840,27 @@ pub(super) fn cell_colors(
     mark(selected, colors.selection);
     mark(cursor, colors.cursor);
     (foreground, background)
+}
+
+pub(super) fn scrollbar_thumb_metrics(
+    bounds: Bounds<Pixels>,
+    history_size: usize,
+    display_offset: usize,
+    rows: usize,
+) -> Option<(f32, f32)> {
+    if history_size == 0 || rows == 0 {
+        return None;
+    }
+    let pad = 4.0f32;
+    let total_h = f32::from(bounds.size.height);
+    let track_h = (total_h - pad * 2.0).max(1.0);
+    let total_lines = (rows + history_size) as f32;
+    let thumb_h = ((rows as f32 / total_lines) * track_h).clamp(24.0, track_h);
+    let scrollable = (track_h - thumb_h).max(0.0);
+    let frac = ((history_size.saturating_sub(display_offset)) as f32 / history_size as f32)
+        .clamp(0.0, 1.0);
+    let thumb_y = f32::from(bounds.origin.y) + pad + frac * scrollable;
+    Some((thumb_y, thumb_h))
 }
 
 #[cfg(test)]

@@ -18,10 +18,41 @@ pub(crate) fn resolve(color: Color, is_foreground: bool, palette: &TerminalPalet
     };
     match color {
         Color::Spec(Rgb { r, g, b }) => rgb(r, g, b),
-        Color::Named(NamedColor::Foreground) => palette.foreground,
+        Color::Named(NamedColor::Foreground | NamedColor::BrightForeground) => palette.foreground,
         Color::Named(NamedColor::Background) => palette.background,
+        Color::Named(NamedColor::Cursor) => palette.cursor.unwrap_or(palette.foreground),
+        Color::Named(NamedColor::DimForeground) => dim_rgb(palette.foreground, palette.background),
+        Color::Named(dim) if dim_ansi_index(dim).is_some() => {
+            let idx = dim_ansi_index(dim).expect("checked");
+            dim_rgb(palette.ansi[idx], palette.background)
+        }
         Color::Named(named) => ansi_index(named).map_or(fallback, |index| palette.ansi[index]),
         Color::Indexed(index) => indexed(index, palette),
+    }
+}
+
+/// Blends `fg` 55% toward `bg` 45% per channel so SGR DIM (faint) text stays
+/// legible on both dark and light themes.
+pub(crate) fn dim_rgb(fg: u32, bg: u32) -> u32 {
+    let blend = |shift: u32| -> u32 {
+        let f = (fg >> shift) & 0xff;
+        let b = (bg >> shift) & 0xff;
+        ((f * 55 + b * 45 + 50) / 100) & 0xff
+    };
+    (blend(16) << 16) | (blend(8) << 8) | blend(0)
+}
+
+fn dim_ansi_index(color: NamedColor) -> Option<usize> {
+    match color {
+        NamedColor::DimBlack => Some(0),
+        NamedColor::DimRed => Some(1),
+        NamedColor::DimGreen => Some(2),
+        NamedColor::DimYellow => Some(3),
+        NamedColor::DimBlue => Some(4),
+        NamedColor::DimMagenta => Some(5),
+        NamedColor::DimCyan => Some(6),
+        NamedColor::DimWhite => Some(7),
+        _ => None,
     }
 }
 

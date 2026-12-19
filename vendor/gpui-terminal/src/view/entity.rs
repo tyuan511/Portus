@@ -1,5 +1,6 @@
 //! The view entity: its state, its pump, and what a host can ask of it.
 
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -11,7 +12,7 @@ use gpui_kit::{
 use super::TerminalStyle;
 use super::metrics::CellMetrics;
 use super::render::RowRenderCache;
-use crate::{GridSize, Result, SelectionSide, Terminal, TerminalEvent, Transport};
+use crate::{GridSize, MouseButton, Result, SelectionSide, Terminal, TerminalEvent, Transport};
 
 const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(530);
 const SYNC_UPDATE_SAFETY_TIMER: Duration = Duration::from_millis(64);
@@ -25,6 +26,7 @@ pub(super) enum MouseDragMode {
     None,
     Selecting,
     Reporting,
+    Scrollbar,
 }
 
 enum TransportInput {
@@ -46,11 +48,14 @@ pub struct TerminalView<T> {
     pub(super) drag_mode:         MouseDragMode,
     pub(super) drag_anchor_pos:   Option<Point<Pixels>>,
     pub(super) drag_pointer_pos:  Option<Point<Pixels>>,
-    pub(super) last_drag_cell:    Option<(usize, usize, SelectionSide)>,
-    pub(super) last_hover_cell:   Option<(usize, usize)>,
-    pub(super) selection_dragged: bool,
-    pub(super) hover_url:         bool,
-    pub(super) focused:           bool,
+    pub(super) last_drag_cell:     Option<(usize, usize, SelectionSide)>,
+    pub(super) last_hover_cell:    Option<(usize, usize)>,
+    pub(super) last_reported_cell: Option<(usize, usize)>,
+    pub(super) reporting_button:   Option<MouseButton>,
+    pub(super) selection_dragged:  bool,
+    pub(super) mirror_input:       bool,
+    pub(super) hovered_link:       Option<(usize, Range<usize>)>,
+    pub(super) focused:            bool,
     pub(super) cursor_blink_on:   bool,
     pub(super) row_cache:         RowRenderCache,
     blink_epoch:                  u64,
@@ -115,8 +120,11 @@ impl<T: Transport> TerminalView<T> {
                drag_pointer_pos: None,
                last_drag_cell: None,
                last_hover_cell: None,
+               last_reported_cell: None,
+               reporting_button: None,
                selection_dragged: false,
-               hover_url: false,
+               mirror_input: false,
+               hovered_link: None,
                focused: false,
                cursor_blink_on: true,
                row_cache: RowRenderCache::default(),
@@ -149,6 +157,11 @@ impl<T: Transport> TerminalView<T> {
         &self.terminal
     }
 
+    /// Enables or disables mirroring user keyboard/paste input via [`TerminalEvent::UserInput`].
+    pub fn set_mirror_input(&mut self, enabled: bool) {
+        self.mirror_input = enabled;
+    }
+
     /// Enqueues bytes in the same order as keyboard, mouse and paste input.
     pub fn send_input(&self, bytes: Vec<u8>) {
         if !bytes.is_empty() && self.terminal.exit_report().is_none() {
@@ -179,7 +192,9 @@ impl<T: Transport> TerminalView<T> {
         if self.style != style {
             let metrics_changed = self.style.font_family != style.font_family
                                   || self.style.font_size != style.font_size
-                                  || self.style.line_height != style.line_height;
+                                  || self.style.line_height != style.line_height
+                                  || self.style.ligatures != style.ligatures
+                                  || self.style.font_fallbacks != style.font_fallbacks;
             let blink_changed = self.style.cursor_blink != style.cursor_blink
                                 || self.style.cursor_style != style.cursor_style;
             self.terminal.set_palette(style.palette);

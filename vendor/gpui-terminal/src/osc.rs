@@ -8,10 +8,11 @@
 
 use std::collections::HashMap;
 
-use memchr::memchr3;
+use memchr::{memchr, memchr3};
 
 const MAX_OSC_BYTES: usize = 64 * 1024;
 const MAX_DCS_BYTES: usize = 64 * 1024;
+const MAX_GRAPHICS_BYTES: usize = 16 * 1024 * 1024;
 const MAX_KITTY_PENDING: usize = 16;
 
 /// Progress bar state reported via `OSC 9;4;state;progress`.
@@ -56,6 +57,34 @@ pub enum OscEvent {
     ShellMark(ShellMark),
 }
 
+/// Graphics escape payload extracted during terminal stream scanning, tagged
+/// with the byte offset in the current `feed` slice where the escape closed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GraphicsEscape {
+    Kitty {
+        payload:    Vec<u8>,
+        end_offset: usize,
+    },
+    Sixel {
+        data:       Vec<u8>,
+        end_offset: usize,
+    },
+}
+
+impl GraphicsEscape {
+    pub(crate) fn end_offset(&self) -> usize {
+        match self {
+            Self::Kitty { end_offset, .. } | Self::Sixel { end_offset, .. } => *end_offset,
+        }
+    }
+
+    fn set_end_offset(&mut self, offset: usize) {
+        match self {
+            Self::Kitty { end_offset, .. } | Self::Sixel { end_offset, .. } => *end_offset = offset,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScanState {
     Ground,
@@ -64,6 +93,8 @@ enum ScanState {
     OscEscape,
     Dcs,
     DcsEscape,
+    Apc,
+    ApcEscape,
 }
 
 #[derive(Debug, Default)]
@@ -72,12 +103,13 @@ struct KittyNotifAcc {
     body:  String,
 }
 
-/// Stateful, chunk-boundary-safe OSC scanner.
+/// Stateful, chunk-boundary-safe OSC / APC / DCS scanner.
 #[derive(Debug)]
 pub struct OscScanner {
     state:         ScanState,
     osc_buf:       Vec<u8>,
     dcs_buf:       Vec<u8>,
+    apc_buf:       Vec<u8>,
     kitty_pending: HashMap<String, KittyNotifAcc>,
 }
 
@@ -86,24 +118,42 @@ impl Default for OscScanner {
         Self { state:         ScanState::Ground,
                osc_buf:       Vec::new(),
                dcs_buf:       Vec::new(),
+               apc_buf:       Vec::new(),
                kitty_pending: HashMap::new(), }
     }
 }
 
 impl OscScanner {
     pub fn advance(&mut self, bytes: &[u8], out: &mut Vec<OscEvent>) {
-        self.advance_inner(bytes, out, true);
+        self.advance_inner(bytes, out, None, true);
     }
 
-    fn advance_inner(&mut self, bytes: &[u8], out: &mut Vec<OscEvent>, allow_dcs: bool) {
+    pub fn advance_with_graphics(
+        &mut self,
+        bytes: &[u8],
+        out: &mut Vec<OscEvent>,
+        graphics: &mut Vec<GraphicsEscape>,
+    ) {
+        self.advance_inner(bytes, out, Some(graphics), true);
+    }
+
+    fn advance_inner(
+        &mut self,
+        bytes: &[u8],
+        out: &mut Vec<OscEvent>,
+        mut graphics: Option<&mut Vec<GraphicsEscape>>,
+        allow_dcs: bool,
+    ) {
         let mut i = 0;
         while i < bytes.len() {
             if self.state == ScanState::Ground {
                 let remaining = &bytes[i..];
                 if remaining.len() >= 16 {
-                    let Some(offset) = memchr3(0x1b, 0x9d, 0x90, remaining) else {
+                    let offset = memchr3(0x1b, 0x9d, 0x90, remaining).unwrap_or(remaining.len());
+                    let offset = memchr(0x9f, &remaining[..offset]).unwrap_or(offset);
+                    if offset == remaining.len() {
                         return;
-                    };
+                    }
                     i += offset;
                 }
             }
@@ -122,6 +172,10 @@ impl OscScanner {
                         self.dcs_buf.clear();
                         self.state = ScanState::Dcs;
                     }
+                    else if byte == 0x9f {
+                        self.apc_buf.clear();
+                        self.state = ScanState::Apc;
+                    }
                 }
                 ScanState::Escape => {
                     if byte == b']' {
@@ -131,6 +185,10 @@ impl OscScanner {
                     else if allow_dcs && byte == b'P' {
                         self.dcs_buf.clear();
                         self.state = ScanState::Dcs;
+                    }
+                    else if byte == b'_' {
+                        self.apc_buf.clear();
+                        self.state = ScanState::Apc;
                     }
                     else if byte == 0x1b {
                         self.state = ScanState::Escape;
@@ -170,20 +228,30 @@ impl OscScanner {
                     }
                 }
                 ScanState::Dcs => {
+                    let max_dcs = if self
+                        .dcs_buf
+                        .first()
+                        .is_some_and(|b| b.is_ascii_digit() || *b == b';' || *b == b'q')
+                    {
+                        MAX_GRAPHICS_BYTES
+                    }
+                    else {
+                        MAX_DCS_BYTES
+                    };
                     if byte == 0x9c {
-                        self.dispatch_dcs(out);
+                        self.dispatch_dcs(i, out, graphics.as_deref_mut());
                         self.state = ScanState::Ground;
                     }
                     else if byte == 0x1b {
                         self.state = ScanState::DcsEscape;
                     }
-                    else if self.dcs_buf.len() < MAX_DCS_BYTES {
+                    else if self.dcs_buf.len() < max_dcs {
                         self.dcs_buf.push(byte);
                     }
                 }
                 ScanState::DcsEscape => {
                     if byte == b'\\' {
-                        self.dispatch_dcs(out);
+                        self.dispatch_dcs(i, out, graphics.as_deref_mut());
                         self.state = ScanState::Ground;
                     }
                     else if byte == 0x1b {
@@ -202,20 +270,54 @@ impl OscScanner {
                         self.state = ScanState::Dcs;
                     }
                 }
+                ScanState::Apc => {
+                    if byte == 0x9c {
+                        self.dispatch_apc(i, graphics.as_deref_mut());
+                        self.state = ScanState::Ground;
+                    }
+                    else if byte == 0x1b {
+                        self.state = ScanState::ApcEscape;
+                    }
+                    else if self.apc_buf.len() < MAX_GRAPHICS_BYTES {
+                        self.apc_buf.push(byte);
+                    }
+                }
+                ScanState::ApcEscape => {
+                    if byte == b'\\' {
+                        self.dispatch_apc(i, graphics.as_deref_mut());
+                        self.state = ScanState::Ground;
+                    }
+                    else if byte == 0x1b {
+                        self.state = ScanState::ApcEscape;
+                    }
+                    else {
+                        self.apc_buf.clear();
+                        self.apc_buf.shrink_to(0);
+                        self.state = ScanState::Ground;
+                    }
+                }
             }
         }
     }
 
-    fn dispatch_dcs(&mut self, out: &mut Vec<OscEvent>) {
-        let unwrapped = {
-            let Some(rest) = self.dcs_buf.strip_prefix(b"tmux;")
-            else {
-                self.dcs_buf.clear();
-                if self.dcs_buf.capacity() > 4096 {
-                    self.dcs_buf.shrink_to(1024);
-                }
-                return;
-            };
+    fn dispatch_apc(&mut self, end_offset: usize, graphics: Option<&mut Vec<GraphicsEscape>>) {
+        let raw = std::mem::take(&mut self.apc_buf);
+        self.apc_buf.shrink_to(0);
+        if let Some(out) = graphics
+            && let Some(payload) = raw.strip_prefix(b"G")
+        {
+            out.push(GraphicsEscape::Kitty { payload: payload.to_vec(),
+                                             end_offset });
+        }
+    }
+
+    fn dispatch_dcs(
+        &mut self,
+        end_offset: usize,
+        out: &mut Vec<OscEvent>,
+        mut graphics: Option<&mut Vec<GraphicsEscape>>,
+    ) {
+        if let Some(rest) = self.dcs_buf.strip_prefix(b"tmux;") {
             // Unescape doubled ESC inside tmux passthrough.
             let mut unwrapped = Vec::with_capacity(rest.len());
             let mut i = 0;
@@ -229,18 +331,32 @@ impl OscScanner {
                     i += 1;
                 }
             }
-            unwrapped
-        };
-        self.dcs_buf.clear();
-        if self.dcs_buf.capacity() > 4096 {
-            self.dcs_buf.shrink_to(1024);
+            self.dcs_buf.clear();
+            self.dcs_buf.shrink_to(0);
+            let before_len = graphics.as_ref().map_or(0, |g| g.len());
+            let mut inner = OscScanner { state:         ScanState::Ground,
+                                         osc_buf:       Vec::new(),
+                                         dcs_buf:       Vec::new(),
+                                         apc_buf:       Vec::new(),
+                                         kitty_pending: std::mem::take(&mut self.kitty_pending), };
+            inner.advance_inner(&unwrapped, out, graphics.as_deref_mut(), false);
+            self.kitty_pending = inner.kitty_pending;
+            if let Some(g_list) = graphics {
+                for item in &mut g_list[before_len..] {
+                    item.set_end_offset(end_offset);
+                }
+            }
+            return;
         }
-        let mut inner = OscScanner { state:         ScanState::Ground,
-                                     osc_buf:       Vec::new(),
-                                     dcs_buf:       Vec::new(),
-                                     kitty_pending: std::mem::take(&mut self.kitty_pending), };
-        inner.advance_inner(&unwrapped, out, false);
-        self.kitty_pending = inner.kitty_pending;
+
+        let raw = std::mem::take(&mut self.dcs_buf);
+        self.dcs_buf.shrink_to(0);
+        if let Some(gfx) = graphics
+            && is_sixel_dcs(&raw)
+        {
+            gfx.push(GraphicsEscape::Sixel { data: raw,
+                                             end_offset });
+        }
     }
 
     fn dispatch_osc(&mut self, out: &mut Vec<OscEvent>) {
@@ -474,6 +590,17 @@ fn decode_base64_utf8(input: &str) -> Option<String> {
         }
     }
     String::from_utf8(out).ok()
+}
+
+fn is_sixel_dcs(raw: &[u8]) -> bool {
+    let Some(q_pos) = raw.iter().position(|&b| b == b'q')
+    else {
+        return false;
+    };
+    q_pos <= 32
+        && raw[..q_pos]
+            .iter()
+            .all(|b| b.is_ascii_digit() || *b == b';')
 }
 
 #[cfg(test)]

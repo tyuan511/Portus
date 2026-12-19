@@ -20,8 +20,18 @@ pub enum QuickConnectEvent {
     ConnectHost(HostProfile),
     RunSnippet(Snippet),
     NewLocalTab,
+    NewWindow,
     NewGitWorktree,
-    ToggleSplitPane,
+    SplitHorizontal,
+    SplitVertical,
+    ToggleZoomPane,
+    EqualizePanes,
+    ToggleBroadcastInput,
+    ClearBuffer,
+    ExportSessionLog,
+    ZoomIn,
+    ZoomOut,
+    ResetZoom,
     ToggleFilesDrawer,
     ToggleSnippetsDrawer,
     ToggleDockerDrawer,
@@ -43,8 +53,18 @@ enum PaletteItem {
     SavedHost(HostProfile),
     Snippet(Snippet),
     NewLocalTab,
+    NewWindow,
     NewGitWorktree,
-    ToggleSplitPane,
+    SplitHorizontal,
+    SplitVertical,
+    ToggleZoomPane,
+    EqualizePanes,
+    ToggleBroadcastInput,
+    ClearBuffer,
+    ExportSessionLog,
+    ZoomIn,
+    ZoomOut,
+    ResetZoom,
     ToggleFilesDrawer,
     ToggleSnippetsDrawer,
     ToggleDockerDrawer,
@@ -156,10 +176,20 @@ impl PaletteSearch {
             needle.is_empty() || terms.iter().all(|&t| keywords.contains(t))
         };
 
-        let actions: [(&str, PaletteItem); 15] = [
+        let actions = [
             ("new local terminal shell tab 新建 本地 终端 标签", PaletteItem::NewLocalTab),
+            ("new window workspace 新建 窗口", PaletteItem::NewWindow),
             ("new git worktree branch 新建 分支", PaletteItem::NewGitWorktree),
-            ("split pane divide horizontal vertical 分屏 左右", PaletteItem::ToggleSplitPane),
+            ("split pane right horizontal divide 左右 分屏 水平", PaletteItem::SplitHorizontal),
+            ("split pane down vertical divide 上下 分屏 垂直", PaletteItem::SplitVertical),
+            ("zoom maximize restore pane 放大 最大化 还原 窗格", PaletteItem::ToggleZoomPane),
+            ("equalize reset split panes sizes 均分 窗格", PaletteItem::EqualizePanes),
+            ("broadcast sync input multiple panes 同步 广播 输入", PaletteItem::ToggleBroadcastInput),
+            ("clear buffer scrollback 清空 缓冲区 历史", PaletteItem::ClearBuffer),
+            ("export save terminal scrollback log 导出 会话 日志", PaletteItem::ExportSessionLog),
+            ("zoom in larger font size 放大 字体 字号", PaletteItem::ZoomIn),
+            ("zoom out smaller font size 缩小 字体 字号", PaletteItem::ZoomOut),
+            ("reset zoom default font size 重置 字体 字号", PaletteItem::ResetZoom),
             ("files sftp explorer git changes drawer 文件 浏览 抽屉", PaletteItem::ToggleFilesDrawer),
             ("snippets commands drawer 命令 片段 抽屉", PaletteItem::ToggleSnippetsDrawer),
             ("docker containers logs drawer 容器 日志 抽屉", PaletteItem::ToggleDockerDrawer),
@@ -270,8 +300,20 @@ impl QuickConnectPalette {
             }
             PaletteItem::Snippet(snippet) => cx.emit(QuickConnectEvent::RunSnippet(snippet)),
             PaletteItem::NewLocalTab => cx.emit(QuickConnectEvent::NewLocalTab),
+            PaletteItem::NewWindow => cx.emit(QuickConnectEvent::NewWindow),
             PaletteItem::NewGitWorktree => cx.emit(QuickConnectEvent::NewGitWorktree),
-            PaletteItem::ToggleSplitPane => cx.emit(QuickConnectEvent::ToggleSplitPane),
+            PaletteItem::SplitHorizontal => cx.emit(QuickConnectEvent::SplitHorizontal),
+            PaletteItem::SplitVertical => cx.emit(QuickConnectEvent::SplitVertical),
+            PaletteItem::ToggleZoomPane => cx.emit(QuickConnectEvent::ToggleZoomPane),
+            PaletteItem::EqualizePanes => cx.emit(QuickConnectEvent::EqualizePanes),
+            PaletteItem::ToggleBroadcastInput => {
+                cx.emit(QuickConnectEvent::ToggleBroadcastInput)
+            }
+            PaletteItem::ClearBuffer => cx.emit(QuickConnectEvent::ClearBuffer),
+            PaletteItem::ExportSessionLog => cx.emit(QuickConnectEvent::ExportSessionLog),
+            PaletteItem::ZoomIn => cx.emit(QuickConnectEvent::ZoomIn),
+            PaletteItem::ZoomOut => cx.emit(QuickConnectEvent::ZoomOut),
+            PaletteItem::ResetZoom => cx.emit(QuickConnectEvent::ResetZoom),
             PaletteItem::ToggleFilesDrawer => cx.emit(QuickConnectEvent::ToggleFilesDrawer),
             PaletteItem::ToggleSnippetsDrawer => cx.emit(QuickConnectEvent::ToggleSnippetsDrawer),
             PaletteItem::ToggleDockerDrawer => cx.emit(QuickConnectEvent::ToggleDockerDrawer),
@@ -344,8 +386,18 @@ impl Render for QuickConnectPalette {
                 }
                 PaletteItem::Snippet(_) => language.text("SNIPPETS", "命令片段"),
                 PaletteItem::NewLocalTab
+                | PaletteItem::NewWindow
                 | PaletteItem::NewGitWorktree
-                | PaletteItem::ToggleSplitPane
+                | PaletteItem::SplitHorizontal
+                | PaletteItem::SplitVertical
+                | PaletteItem::ToggleZoomPane
+                | PaletteItem::EqualizePanes
+                | PaletteItem::ToggleBroadcastInput
+                | PaletteItem::ClearBuffer
+                | PaletteItem::ExportSessionLog
+                | PaletteItem::ZoomIn
+                | PaletteItem::ZoomOut
+                | PaletteItem::ResetZoom
                 | PaletteItem::ToggleFilesDrawer
                 | PaletteItem::ToggleSnippetsDrawer
                 | PaletteItem::ToggleDockerDrawer
@@ -409,6 +461,14 @@ impl Render for QuickConnectPalette {
                         .to_owned(),
                     Some("⌘T".to_owned()),
                 ),
+                PaletteItem::NewWindow => (
+                    Icon::Monitor,
+                    language.text("New Window", "新建窗口").to_owned(),
+                    language
+                        .text("Open a new independent Portus window", "打开一个独立的新工作区窗口")
+                        .to_owned(),
+                    Some("⌘N".to_owned()),
+                ),
                 PaletteItem::NewGitWorktree => (
                     Icon::Split,
                     language.text("New Git Worktree Tab…", "新建 Git Worktree 标签…").to_owned(),
@@ -417,13 +477,85 @@ impl Render for QuickConnectPalette {
                         .to_owned(),
                     Some("⇧⌘G".to_owned()),
                 ),
-                PaletteItem::ToggleSplitPane => (
+                PaletteItem::SplitHorizontal => (
                     Icon::Split,
-                    language.text("Toggle Split Pane", "切换左右分屏").to_owned(),
+                    language.text("Split Pane Right", "向右分屏").to_owned(),
                     language
-                        .text("Split or close side-by-side terminal pane", "开启或关闭左右双栏终端")
+                        .text("Split the active pane horizontally", "将当前终端窗格水平一分为二")
                         .to_owned(),
                     Some("⌘D".to_owned()),
+                ),
+                PaletteItem::SplitVertical => (
+                    Icon::Split,
+                    language.text("Split Pane Down", "向下分屏").to_owned(),
+                    language
+                        .text("Split the active pane vertically", "将当前终端窗格垂直一分为二")
+                        .to_owned(),
+                    Some("⇧⌘D".to_owned()),
+                ),
+                PaletteItem::ToggleZoomPane => (
+                    Icon::Monitor,
+                    language.text("Toggle Split Zoom", "切换分屏最大化").to_owned(),
+                    language
+                        .text("Maximize active pane or restore layout", "最大化当前窗格或恢复分屏布局")
+                        .to_owned(),
+                    Some("⇧⌘↩".to_owned()),
+                ),
+                PaletteItem::EqualizePanes => (
+                    Icon::LayoutGrid,
+                    language.text("Equalize Splits", "均分所有窗格").to_owned(),
+                    language
+                        .text("Reset all split pane dividers in this tab to 50%", "将当前标签页所有分屏比例重置为均等")
+                        .to_owned(),
+                    Some("⌃⌘=".to_owned()),
+                ),
+                PaletteItem::ToggleBroadcastInput => (
+                    Icon::Keyboard,
+                    language.text("Toggle Broadcast Input", "开关同步广播输入").to_owned(),
+                    language
+                        .text("Mirror keyboard input to all panes in active tab", "将键入内容同步广播到当前标签的所有窗格")
+                        .to_owned(),
+                    Some("⌥⇧⌘I".to_owned()),
+                ),
+                PaletteItem::ClearBuffer => (
+                    Icon::Trash,
+                    language.text("Clear Buffer", "清空缓冲区").to_owned(),
+                    language
+                        .text("Clear terminal scrollback and reset screen above cursor", "清除回滚历史与光标准备区内容")
+                        .to_owned(),
+                    Some("⇧⌘K".to_owned()),
+                ),
+                PaletteItem::ExportSessionLog => (
+                    Icon::Upload,
+                    language.text("Export Session Log…", "导出会话日志…").to_owned(),
+                    language
+                        .text("Save terminal scrollback and output to a text file", "将当前终端历史与输出保存为纯文本日志")
+                        .to_owned(),
+                    None,
+                ),
+                PaletteItem::ZoomIn => (
+                    Icon::Plus,
+                    language.text("Zoom In Font", "增大终端字号").to_owned(),
+                    language
+                        .text("Temporarily increase terminal font size", "临时放大当前窗口终端字号")
+                        .to_owned(),
+                    Some("⌘=".to_owned()),
+                ),
+                PaletteItem::ZoomOut => (
+                    Icon::Terminal,
+                    language.text("Zoom Out Font", "减小终端字号").to_owned(),
+                    language
+                        .text("Temporarily decrease terminal font size", "临时缩小当前窗口终端字号")
+                        .to_owned(),
+                    Some("⌘-".to_owned()),
+                ),
+                PaletteItem::ResetZoom => (
+                    Icon::Refresh,
+                    language.text("Reset Font Zoom", "重置终端字号").to_owned(),
+                    language
+                        .text("Restore terminal font size to configured preference", "将当前窗口字号恢复为偏好设置值")
+                        .to_owned(),
+                    Some("⌥⌘0".to_owned()),
                 ),
                 PaletteItem::ToggleFilesDrawer => (
                     Icon::Folder,

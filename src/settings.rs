@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
+use crate::pane_tree::SplitAxis;
 use crate::theme::Theme;
 
 pub const MIN_OPACITY: u8 = 50;
@@ -157,12 +158,18 @@ pub fn default_shortcuts() -> Vec<ShortcutBinding> {
     [
         ("cmdk", "⌘K"),
         ("new_tab", "⌘T"),
+        ("new_window", "⌘N"),
         ("split_v", "⌘D"),
         ("split_h", "⇧⌘D"),
+        ("zoom_pane", "⇧⌘↩"),
         ("close_tab", "⌘W"),
-        ("drawer_sftp", "⌘E"),
+        ("clear_buffer", "⇧⌘K"),
+        ("drawer_sftp", "⇧⌘E"),
         ("drawer_snippets", "⇧⌘S"),
         ("settings", "⌘,"),
+        ("zoom_in", "⌘="),
+        ("zoom_out", "⌘-"),
+        ("zoom_reset", "⌥⌘0"),
     ]
     .into_iter()
     .map(|(id, keys)| ShortcutBinding {
@@ -170,6 +177,121 @@ pub fn default_shortcuts() -> Vec<ShortcutBinding> {
         keys: keys.to_owned(),
     })
     .collect()
+}
+
+/// Converts a display shortcut string (such as `"⇧⌘D"`, `"⌘="`, `"⌥⌘0"`,
+/// `"⌃⌘Space"`) into one or more GPUI keystroke specs, including macOS
+/// shifted-punctuation aliases (`secondary-shift-[` -> `secondary-{`, etc.).
+pub fn display_shortcut_to_gpui(keys: &str) -> Vec<String> {
+    let mut rest = keys.trim();
+    if rest.is_empty() {
+        return Vec::new();
+    }
+
+    let mut secondary = false;
+    let mut ctrl = false;
+    let mut alt = false;
+    let mut shift = false;
+
+    loop {
+        if let Some(next) = rest.strip_prefix('⌃') {
+            ctrl = true;
+            rest = next;
+        } else if let Some(next) = rest.strip_prefix('⌥') {
+            alt = true;
+            rest = next;
+        } else if let Some(next) = rest.strip_prefix('⇧') {
+            shift = true;
+            rest = next;
+        } else if let Some(next) = rest.strip_prefix('⌘') {
+            secondary = true;
+            rest = next;
+        } else {
+            break;
+        }
+    }
+
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return Vec::new();
+    }
+
+    let key = match rest {
+        "Space" => "space".to_owned(),
+        "Esc" | "Escape" => "escape".to_owned(),
+        "↩" | "Enter" => "enter".to_owned(),
+        "⌫" | "Backspace" => "backspace".to_owned(),
+        "⌦" | "Delete" => "delete".to_owned(),
+        "⇥" | "Tab" => "tab".to_owned(),
+        "←" => "left".to_owned(),
+        "→" => "right".to_owned(),
+        "↑" => "up".to_owned(),
+        "↓" => "down".to_owned(),
+        "Home" => "home".to_owned(),
+        "End" => "end".to_owned(),
+        "PgUp" => "pageup".to_owned(),
+        "PgDn" => "pagedown".to_owned(),
+        "+" => "=".to_owned(),
+        other if other.chars().count() == 1 => {
+            let ch = other.chars().next().expect("count is 1");
+            ch.to_ascii_lowercase().to_string()
+        }
+        other => other.to_ascii_lowercase(),
+    };
+
+    let build = |use_shift: bool, key_part: &str| -> String {
+        let mut out = String::new();
+        if secondary {
+            out.push_str("secondary-");
+        }
+        if ctrl {
+            out.push_str("ctrl-");
+        }
+        if alt {
+            out.push_str("alt-");
+        }
+        if use_shift {
+            out.push_str("shift-");
+        }
+        out.push_str(key_part);
+        out
+    };
+
+    let mut specs = Vec::new();
+    let mut push_valid = |spec: String| {
+        if !spec.split_whitespace().nth(1).is_some()
+            && gpui_kit::Keystroke::parse(&spec).is_ok()
+            && !specs.contains(&spec)
+        {
+            specs.push(spec);
+        }
+    };
+
+    push_valid(build(shift, &key));
+
+    // `gpui-pre-macos` emits shifted punctuation without `shift` set.
+    if shift {
+        let shifted = match key.as_str() {
+            "[" => Some("{"),
+            "]" => Some("}"),
+            "=" => Some("+"),
+            ";" => Some(":"),
+            "'" => Some("\""),
+            "," => Some("<"),
+            "." => Some(">"),
+            "/" => Some("?"),
+            "\\" => Some("|"),
+            "`" => Some("~"),
+            _ => None,
+        };
+        if let Some(alt_key) = shifted {
+            push_valid(build(false, alt_key));
+        }
+    } else if key == "=" {
+        push_valid(build(false, "+"));
+    }
+
+    specs
 }
 
 pub fn clamp_sidebar_width(width: f32) -> f32 {
@@ -779,12 +901,16 @@ pub struct Settings {
     pub theme: Theme,
     pub opacity: u8,
     pub font_family: String,
+    pub font_fallback: String,
     pub font_size: u8,
+    pub font_ligatures: bool,
     pub line_height: LineHeightPreset,
     pub cursor_style: CursorStyle,
     pub cursor_blink: bool,
     pub copy_on_select: bool,
     pub option_as_meta: bool,
+    pub paste_protection: bool,
+    pub shell_integration: bool,
     pub bell: BellMode,
     pub scrollback: ScrollbackLimit,
     pub keep_alive_secs: u16,
@@ -823,12 +949,16 @@ impl Default for Settings {
             theme: Theme::default(),
             opacity: DEFAULT_OPACITY,
             font_family: String::new(),
+            font_fallback: String::new(),
             font_size: DEFAULT_FONT_SIZE,
+            font_ligatures: true,
             line_height: LineHeightPreset::default(),
             cursor_style: CursorStyle::default(),
             cursor_blink: true,
             copy_on_select: true,
             option_as_meta: true,
+            paste_protection: true,
+            shell_integration: true,
             bell: BellMode::default(),
             scrollback: ScrollbackLimit::default(),
             keep_alive_secs: 30,
@@ -868,6 +998,15 @@ impl Settings {
         self.opacity = self.opacity.clamp(MIN_OPACITY, 100);
         self.font_size = self.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
         self.sidebar_width = clamp_sidebar_width(self.sidebar_width);
+        if self.shortcuts.is_empty() {
+            self.shortcuts = default_shortcuts();
+        } else {
+            for def in default_shortcuts() {
+                if !self.shortcuts.iter().any(|b| b.id == def.id) {
+                    self.shortcuts.push(def);
+                }
+            }
+        }
     }
     pub fn resolve_host_auth(&self, host: &HostProfile) -> HostProfile {
         let mut resolved = host.clone();
@@ -1152,12 +1291,33 @@ pub enum SavedPane {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "node", rename_all = "snake_case")]
+pub enum SavedPaneNode {
+    Leaf {
+        pane: SavedPane,
+    },
+    Split {
+        axis: SplitAxis,
+        #[serde(default = "default_ratio_milli")]
+        ratio_milli: u16,
+        first: Box<SavedPaneNode>,
+        second: Box<SavedPaneNode>,
+    },
+}
+
+fn default_ratio_milli() -> u16 {
+    500
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SavedTab {
     Terminal {
         panes: Vec<SavedPane>,
         #[serde(default)]
         active_pane: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        layout: Option<SavedPaneNode>,
     },
     // Only used to recognize obsolete standalone file-transfer tabs on load.
     #[serde(rename = "sftp", skip_serializing)]
@@ -1501,12 +1661,27 @@ mod tests {
                         },
                     ],
                     active_pane: 1,
+                    layout: Some(SavedPaneNode::Split {
+                        axis: SplitAxis::Horizontal,
+                        ratio_milli: 420,
+                        first: Box::new(SavedPaneNode::Leaf {
+                            pane: SavedPane::Local {
+                                cwd: Some("/tmp/portus-project".into()),
+                            },
+                        }),
+                        second: Box::new(SavedPaneNode::Leaf {
+                            pane: SavedPane::Host {
+                                host: SavedHostRef::from_host(&saved_host),
+                            },
+                        }),
+                    }),
                 },
                 SavedTab::Terminal {
                     panes: vec![SavedPane::Host {
                         host: SavedHostRef::from_host(&adhoc_host),
                     }],
                     active_pane: 0,
+                    layout: None,
                 },
             ],
             active: 1,
@@ -1567,5 +1742,43 @@ mod tests {
 
         let reopened = SettingsStore::load(path).unwrap();
         assert!(!reopened.current.mcp.notify_on_approval);
+    }
+
+    #[test]
+    fn display_shortcut_to_gpui_handles_modifiers_and_shifted_punctuation() {
+        assert_eq!(display_shortcut_to_gpui("⌘K"), vec!["secondary-k"]);
+        assert_eq!(display_shortcut_to_gpui("⇧⌘D"), vec!["secondary-shift-d"]);
+        assert_eq!(
+            display_shortcut_to_gpui("⇧⌘["),
+            vec!["secondary-shift-[", "secondary-{"]
+        );
+        assert_eq!(display_shortcut_to_gpui("⌘="), vec!["secondary-=", "secondary-+"]);
+        assert_eq!(display_shortcut_to_gpui("⌥⌘0"), vec!["secondary-alt-0"]);
+        assert_eq!(display_shortcut_to_gpui("⇧⌘↩"), vec!["secondary-shift-enter"]);
+        assert!(display_shortcut_to_gpui("").is_empty());
+    }
+
+    #[test]
+    fn settings_normalize_backfills_missing_default_shortcuts() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        fs::write(
+            &path,
+            r#"{"shortcuts":[{"id":"cmdk","keys":"⌘P"}]}"#,
+        )
+        .unwrap();
+
+        let store = SettingsStore::load(path).unwrap();
+        assert_eq!(
+            store
+                .current
+                .shortcuts
+                .iter()
+                .find(|s| s.id == "cmdk")
+                .map(|s| s.keys.as_str()),
+            Some("⌘P")
+        );
+        assert!(store.current.shortcuts.iter().any(|s| s.id == "zoom_in"));
+        assert!(store.current.shortcuts.iter().any(|s| s.id == "clear_buffer"));
     }
 }

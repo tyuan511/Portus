@@ -11,8 +11,8 @@ use crate::consts::DEFAULT_GRID_SIZE;
 use crate::osc::OscEvent;
 use crate::sink::{ExitHook, OutputHook};
 use crate::{
-    ExitReport, Grid, GridSize, Result, SearchMatch, TerminalEvent, TerminalPalette, TerminalSink,
-    Transport,
+    ExitReport, Grid, GridSize, Result, SearchMatch, SearchOptions, TerminalEvent,
+    TerminalPalette, TerminalSink, Transport,
 };
 
 /// Configures a [`Terminal`] before its transport starts producing output.
@@ -149,6 +149,19 @@ impl<T: Transport> Terminal<T> {
         self.sink.grid().lock().start_search(query)
     }
 
+    /// Highlights a query using `options` and returns the one-based position
+    /// and total, or `Err` when a regex pattern is invalid.
+    pub fn start_search_with_options(
+        &self,
+        query: &str,
+        options: SearchOptions,
+    ) -> std::result::Result<Option<(usize, usize)>, String> {
+        self.sink
+            .grid()
+            .lock()
+            .start_search_with_options(query, options)
+    }
+
     /// Selects a neighboring match without rebuilding the search results.
     pub fn step_search_match(&self, backwards: bool) -> Option<(usize, usize)> {
         self.sink.grid().lock().step_search_match(backwards)
@@ -157,6 +170,22 @@ impl<T: Transport> Terminal<T> {
     /// Clears active search highlights on the grid.
     pub fn clear_search_highlights(&self) {
         self.sink.grid().lock().clear_search_highlights();
+    }
+
+    /// Exports all retained scrollback + active buffer text as UTF-8 plain text.
+    pub fn export_text(&self) -> String {
+        self.sink.grid().lock().export_text()
+    }
+
+    /// Scrolls the viewport to the oldest line in scrollback.
+    pub fn scroll_to_top(&self) -> bool {
+        self.sink.grid().lock().scroll_to_top()
+    }
+
+    /// Clears scrollback history and non-alt-screen viewport above/below the
+    /// active cursor row.
+    pub fn clear_buffer(&self) {
+        self.sink.grid().lock().clear_buffer();
     }
 
     /// Scrolls the viewport to bring `line` into view.

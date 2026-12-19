@@ -62,7 +62,14 @@ fn cached_frames_follow_cursor_grid_and_style_changes(cx: &mut gpui_kit::TestApp
                     let block = cursor.filter(|&(_, r)| r == row).map(|(col, _)| col);
                     let selected = grid.selected_columns(row, grid.selection_range());
                     assert_eq!(cached.hash,
-                               Some(hash_row(grid, row, block, &view.style.palette, &selected)),
+                               Some(hash_row(
+                                   grid,
+                                   row,
+                                   block,
+                                   &view.style.palette,
+                                   &selected,
+                                   None,
+                               )),
                                "stale render cache on row {row}");
                 }
             });
@@ -90,4 +97,25 @@ fn cached_frames_follow_cursor_grid_and_style_changes(cx: &mut gpui_kit::TestApp
         view.set_style(view.style.clone().palette(palette), cx);
         check(view, CursorRender::Hidden);
     }));
+}
+
+#[test]
+fn dim_hidden_undercurl_and_underline_color_extract_cleanly() {
+    use alacritty_terminal::term::cell::Flags;
+    use super::extract_row_runs;
+    use crate::{Grid, GridSize};
+
+    let palette = TerminalPalette { foreground: 0xffffff,
+                                    background: 0x000000,
+                                    ..TerminalPalette::default() };
+    let mut grid = Grid::new(GridSize { columns: 20, rows: 2 });
+    grid.feed(b"\x1b[2mA\x1b[0m\x1b[8mB\x1b[0m\x1b[4:3;58:2::255:0:0mC\x1b[0m");
+    let (_, runs) = extract_row_runs(&grid, 0, None, &palette, &(0..0), None).expect("row has text");
+    assert_eq!(runs.len(), 3);
+    assert_eq!(runs[0].0.foreground, crate::view::palette::dim_rgb(0xffffff, 0x000000));
+    assert!(Flags::from_bits_truncate(runs[0].0.style_bits).contains(Flags::DIM));
+    assert_eq!(runs[1].0.foreground, 0x000000);
+    assert!(Flags::from_bits_truncate(runs[1].0.style_bits).contains(Flags::HIDDEN));
+    assert!(Flags::from_bits_truncate(runs[2].0.style_bits).contains(Flags::UNDERCURL));
+    assert_eq!(runs[2].0.underline_color, Some(0xff0000));
 }

@@ -381,10 +381,10 @@ fn scrollback_search_keeps_case_folding_and_repeated_match_columns() {
     assert_eq!(grid.search_all("İ"),
                [SearchMatch { line:      -1,
                               col_start: 1,
-                              col_end:   2, },
+                              col_end:   1, },
                 SearchMatch { line:      -1,
-                              col_start: 5,
-                              col_end:   6, }]);
+                              col_start: 4,
+                              col_end:   4, }]);
     assert_eq!(grid.search_all("error"),
                [SearchMatch { line:      0,
                               col_start: 0,
@@ -395,7 +395,10 @@ fn scrollback_search_keeps_case_folding_and_repeated_match_columns() {
     assert_eq!(grid.search_all("ΟΣ"),
                [SearchMatch { line:      1,
                               col_start: 0,
-                              col_end:   1, }]);
+                              col_end:   1, },
+                SearchMatch { line:      1,
+                              col_start: 3,
+                              col_end:   4, }]);
 }
 
 #[test]
@@ -449,4 +452,178 @@ fn wide_char_selection_handles_both_directions() {
     grid.start_selection_at(3, 0, SelectionSide::Right);
     grid.update_selection_at(0, 0, SelectionSide::Left);
     assert_eq!(grid.selection_text().as_deref(), Some("你好"));
+}
+
+#[test]
+fn scroll_to_top_and_clear_buffer_preserve_active_row() {
+    let mut grid = Grid::with_scrollback(GridSize { columns: 20, rows: 3 }, 50);
+    grid.feed(b"one\r\ntwo\r\nthree\r\nfour\r\nprompt> ");
+    assert!(grid.history_size() >= 2);
+
+    assert!(grid.scroll_to_top());
+    assert_eq!(grid.display_offset(), grid.history_size());
+    assert!(!grid.scroll_to_top(), "already at top");
+
+    grid.clear_buffer();
+    assert_eq!(grid.history_size(), 0);
+    assert_eq!(grid.display_offset(), 0);
+    assert_eq!(grid.row_text(0), "prompt>");
+    assert_eq!(grid.row_text(1), "");
+    assert_eq!(grid.cursor().1, 0);
+}
+
+#[test]
+fn search_supports_case_sensitivity_regex_wide_chars_and_wrapped_lines() {
+    use crate::SearchOptions;
+
+    let mut grid = grid(10, 4);
+    grid.feed(b"Foo foo\r\n1234567890abcd\r\n");
+    grid.feed("你好token".as_bytes());
+
+    // Case-sensitive skips "foo".
+    let cs = SearchOptions { case_sensitive: true,
+                             regex:          false, };
+    assert_eq!(grid.search_all_with_options("Foo", cs).unwrap(),
+               [SearchMatch { line:      0,
+                              col_start: 0,
+                              col_end:   2, }]);
+
+    // Wrapped line match across WRAPLINE (cols 8..=9 on line 0 + cols 0..=1 on line 1: "90ab").
+    let pos = grid.start_search_with_options(r"\d{2}ab",
+                                             SearchOptions { case_sensitive: false,
+                                                             regex:          true, })
+                  .unwrap();
+    assert_eq!(pos, Some((1, 1)));
+
+    // Wide CJK match columns cover both spacer and base cell.
+    let cjk = grid.search_all("你好").into_iter().next().unwrap();
+    assert_eq!((cjk.col_start, cjk.col_end), (0, 3));
+
+    // Invalid regex reports clean error instead of panicking.
+    assert!(grid.start_search_with_options("[unclosed",
+                                           SearchOptions { case_sensitive: false,
+                                                           regex:          true, })
+                .is_err());
+}
+
+#[test]
+fn link_at_detects_urls_osc8_and_file_paths_with_cjk_alignment() {
+    use crate::{LinkKind, LinkMatch};
+
+    let mut grid = grid(80, 6);
+    grid.feed(b"\x1b]8;;https://example.com\x07ClickMe\x1b]8;;\x07\r\n");
+    grid.feed("文件 https://portus.dev/docs?a=1 结束\r\n".as_bytes());
+    grid.feed(b"error at src/main.rs:42:10 in handler\r\n");
+    grid.feed(b"see /etc/hosts and ./Cargo.toml or foo.rs(12,4)\r\n");
+    grid.feed(b"version v0.4.1 ratio 1/2 ip 127.0.0.1 plainword\r\n");
+
+    // Row 0: OSC 8 span cols 0..7
+    assert_eq!(
+        grid.link_at(3, 0),
+        Some(LinkMatch {
+            kind: LinkKind::Url("https://example.com".to_owned()),
+            columns: 0..7,
+        })
+    );
+
+    // Row 1: "文件 " takes columns 0..5 (2 + 2 + 1), URL starts at col 5
+    assert_eq!(
+        grid.link_at(6, 1),
+        Some(LinkMatch {
+            kind: LinkKind::Url("https://portus.dev/docs?a=1".to_owned()),
+            columns: 5..32,
+        })
+    );
+    assert!(grid.link_at(0, 1).is_none());
+
+    // Row 2: relative path + :line:col
+    assert_eq!(
+        grid.link_at(12, 2),
+        Some(LinkMatch {
+            kind: LinkKind::FilePath {
+                path: "src/main.rs".to_owned(),
+                line: Some(42),
+                column: Some(10),
+            },
+            columns: 9..26,
+        })
+    );
+
+    // Row 3: absolute, dot-relative, and (line,col)
+    assert_eq!(
+        grid.link_at(5, 3).map(|m| m.kind),
+        Some(LinkKind::FilePath {
+            path: "/etc/hosts".to_owned(),
+            line: None,
+            column: None,
+        })
+    );
+    assert_eq!(
+        grid.link_at(20, 3).map(|m| m.kind),
+        Some(LinkKind::FilePath {
+            path: "./Cargo.toml".to_owned(),
+            line: None,
+            column: None,
+        })
+    );
+    assert_eq!(
+        grid.link_at(36, 3).map(|m| m.kind),
+        Some(LinkKind::FilePath {
+            path: "foo.rs".to_owned(),
+            line: Some(12),
+            column: Some(4),
+        })
+    );
+
+    // Row 4: non-paths must not falsely match
+    for col in [9, 22, 30, 40] {
+        assert!(grid.link_at(col, 4).is_none(), "unexpected match at col {col}");
+    }
+}
+
+#[test]
+fn export_text_joins_wrapped_lines_and_handles_wide_chars() {
+    let mut grid = Grid::with_scrollback(GridSize { columns: 10, rows: 3 }, 50);
+    grid.feed(b"first line\r\n1234567890abc\r\n");
+    grid.feed("你好世界".as_bytes());
+    let exported = grid.export_text();
+    assert_eq!(exported, "first line\n1234567890abc\n你好世界");
+}
+
+#[test]
+fn grid_feeds_kitty_and_sixel_graphics_emits_replies_and_clears() {
+    let mut grid = Grid::new(GridSize { columns: 20, rows: 6 });
+    grid.set_cell_size_px(10, 20);
+    // 10x40 RGBA solid red -> 1 col x 2 rows
+    let raw = vec![0xffu8, 0x00, 0x00, 0xff].repeat(10 * 40);
+    let b64 = {
+        let mut s = String::new();
+        const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        for chunk in raw.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+            let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+            let triple = (b0 << 16) | (b1 << 8) | b2;
+            s.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+            s.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+            s.push(if chunk.len() > 1 { TABLE[((triple >> 6) & 0x3f) as usize] as char } else { '=' });
+            s.push(if chunk.len() > 2 { TABLE[(triple & 0x3f) as usize] as char } else { '=' });
+        }
+        s
+    };
+    grid.feed(format!("\x1b_Ga=T,f=32,s=10,v=40,i=5;{b64}\x1b\\next").as_bytes());
+    assert_eq!(grid.visible_images().len(), 1);
+    assert!(grid.cursor().1 >= 1, "cursor advances below 2-row image");
+    let replies: Vec<_> = grid
+        .drain_events()
+        .into_iter()
+        .filter_map(|e| match e {
+            alacritty_terminal::event::Event::PtyWrite(r) => Some(r),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(replies, ["\x1b_Gi=5;OK\x1b\\"]);
+
+    grid.clear_buffer();
+    assert!(grid.visible_images().is_empty());
 }

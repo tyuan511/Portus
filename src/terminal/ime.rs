@@ -121,9 +121,14 @@ impl EntityInputHandler for TerminalSession {
         self.unmark_text(window, cx);
         if !committed.is_empty()
             && let Some(view) = &self.terminal
-            && let Err(error) = view.read(cx).terminal().write(committed.as_bytes())
         {
-            self.status = Some(TerminalStatus::IoError(error.to_string()));
+            if let Err(error) = view.read(cx).terminal().write(committed.as_bytes()) {
+                self.status = Some(TerminalStatus::IoError(error.to_string()));
+            } else if self.mirror_input {
+                cx.emit(super::TerminalSessionEvent::UserInput(
+                    committed.into_bytes(),
+                ));
+            }
         }
     }
 

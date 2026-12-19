@@ -34,9 +34,9 @@ fn scheme_defaults_depend_on_the_side_only_when_unnamed() {
     assert_eq!(resolve(Color::Named(NamedColor::Background), true, &PALETTE),
                DEFAULT_BACKGROUND);
     assert_eq!(resolve(Color::Named(NamedColor::DimRed), true, &PALETTE),
-               DEFAULT_FOREGROUND);
-    assert_eq!(resolve(Color::Named(NamedColor::DimRed), false, &PALETTE),
-               DEFAULT_BACKGROUND);
+               dim_rgb(PALETTE.ansi[1], DEFAULT_BACKGROUND));
+    assert_eq!(resolve(Color::Named(NamedColor::DimForeground), true, &PALETTE),
+               dim_rgb(DEFAULT_FOREGROUND, DEFAULT_BACKGROUND));
 }
 
 #[test]
@@ -66,7 +66,15 @@ fn a_host_palette_replaces_the_sixteen_and_the_defaults() {
     assert_eq!(resolve(Color::Named(NamedColor::Background), true, &host),
                0xFAFAFA);
     assert_eq!(resolve(Color::Named(NamedColor::DimRed), false, &host),
-               0xFAFAFA);
+               dim_rgb(host.ansi[1], host.background));
     // Beyond the sixteen, the 256-colour palette is fixed.
     assert_eq!(resolve(Color::Indexed(196), true, &host), 0xFF0000);
+}
+
+#[test]
+fn dim_rgb_blends_toward_background_for_dark_and_light_palettes() {
+    let dark_dim = dim_rgb(0xffffff, 0x000000);
+    assert!(dark_dim < 0xffffff && dark_dim > 0x000000);
+    let light_dim = dim_rgb(0x000000, 0xffffff);
+    assert!(light_dim > 0x000000 && light_dim < 0xffffff);
 }

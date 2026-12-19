@@ -34,6 +34,9 @@ pub struct TerminalStyle {
     pub cursor_blink:     bool,
     pub copy_on_select:   bool,
     pub option_as_meta:   bool,
+    pub paste_protection: bool,
+    pub ligatures:        bool,
+    pub font_fallbacks:   Vec<String>,
 }
 
 impl TerminalStyle {
@@ -48,7 +51,10 @@ impl TerminalStyle {
                cursor_style: TerminalCursorStyle::Block,
                cursor_blink: false,
                copy_on_select: false,
-               option_as_meta: true }
+               option_as_meta: true,
+               paste_protection: true,
+               ligatures: true,
+               font_fallbacks: Vec::new() }
     }
 
     /// Line height multiplier relative to `font_size` (e.g. `1.4`, `1.6`, `1.8`).
@@ -90,6 +96,24 @@ impl TerminalStyle {
     /// Treat Option/Alt as Meta (ESC prefix) instead of platform character composition.
     pub fn option_as_meta(mut self, option_as_meta: bool) -> Self {
         self.option_as_meta = option_as_meta;
+        self
+    }
+
+    /// Ask the host for confirmation before pasting multi-line text.
+    pub fn paste_protection(mut self, paste_protection: bool) -> Self {
+        self.paste_protection = paste_protection;
+        self
+    }
+
+    /// Enable or disable OpenType contextual ligatures (`calt`).
+    pub fn ligatures(mut self, ligatures: bool) -> Self {
+        self.ligatures = ligatures;
+        self
+    }
+
+    /// Ordered fallback font families for CJK, symbol, and emoji glyphs.
+    pub fn font_fallbacks(mut self, font_fallbacks: Vec<String>) -> Self {
+        self.font_fallbacks = font_fallbacks;
         self
     }
 }

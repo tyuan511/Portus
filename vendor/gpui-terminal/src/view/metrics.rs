@@ -1,6 +1,6 @@
 //! The size of one cell, and the arithmetic between pixels and cells.
 
-use gpui_kit::{App, Pixels, Point, Size, font};
+use gpui_kit::{App, Font, FontFallbacks, FontFeatures, Pixels, Point, Size, font};
 
 use super::TerminalStyle;
 use crate::consts::FALLBACK_CELL_WIDTH;
@@ -17,10 +17,21 @@ pub(crate) struct CellMetrics {
     pub(crate) height: f32,
 }
 
+pub(crate) fn terminal_font(style: &TerminalStyle) -> Font {
+    let mut base = font(style.font_family.clone());
+    if !style.ligatures {
+        base.features = FontFeatures::disable_ligatures();
+    }
+    if !style.font_fallbacks.is_empty() {
+        base.fallbacks = Some(FontFallbacks::from_fonts(style.font_fallbacks.clone()));
+    }
+    base
+}
+
 impl CellMetrics {
     pub(crate) fn measure(style: &TerminalStyle, cx: &App) -> Self {
         let text_system = cx.text_system();
-        let font_id = text_system.resolve_font(&font(style.font_family.clone()));
+        let font_id = text_system.resolve_font(&terminal_font(style));
         let width = text_system.em_advance(font_id, style.font_size)
                                .map_or(FALLBACK_CELL_WIDTH, f32::from);
         let base_height = line_height(f32::from(text_system.ascent(font_id, style.font_size)),

@@ -3,6 +3,7 @@
 mod consts;
 mod error;
 mod event;
+mod graphics;
 mod grid;
 mod keys;
 mod mouse;
@@ -18,9 +19,9 @@ mod view;
 pub use consts::DEFAULT_GRID_SIZE;
 pub use error::{Error, Result};
 pub use event::TerminalEvent;
-pub use grid::{Grid, GridSize, SearchMatch, SelectionSide};
+pub use grid::{Grid, GridSize, LinkKind, LinkMatch, SearchMatch, SearchOptions, SelectionSide};
 pub use keys::{KeyInput, KeyModes, key_to_bytes, key_to_bytes_with_modes};
-pub use mouse::{MouseButton, MouseInput, mouse_to_bytes};
+pub use mouse::{MouseButton, MouseInput, MouseModifiers, mouse_to_bytes};
 pub use osc::{OscEvent, OscScanner, ShellMark, TerminalProgress};
 pub use paste::paste_payload;
 #[cfg(feature = "pty")]

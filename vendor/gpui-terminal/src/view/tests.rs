@@ -562,3 +562,96 @@ fn right_click_requests_context_menu_and_cmd_a_selects_all(cx: &mut TestAppConte
     assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
                Some("first line\nsecond line"));
 }
+
+#[cfg(target_os = "macos")]
+#[gpui_kit::test]
+fn macos_word_and_line_editing_shortcuts_send_expected_sequences(cx: &mut TestAppContext) {
+    let (harness, mut cx) = harness(cx);
+    cx.update(|window, cx| harness.view.focus_handle(cx).focus(window, cx));
+    cx.run_until_parked();
+
+    // Even with Kitty keyboard protocol active and option_as_meta toggled off,
+    // macOS Option+Arrow/Backspace/Delete and Cmd+Arrow/Backspace/Delete work.
+    harness.sink.output(b"\x1b[>1u");
+    harness.view.update(&mut cx, |view, cx| {
+                    let style = view.style().clone().option_as_meta(false);
+                    view.set_style(style, cx);
+                });
+    cx.run_until_parked();
+
+    cx.simulate_keystrokes("alt-left alt-right alt-backspace alt-delete cmd-left cmd-right cmd-backspace cmd-delete");
+
+    assert_eq!(harness.log.lock().written,
+               b"\x1bb\x1bf\x1b\x7f\x1bd\x01\x05\x15\x0b");
+}
+
+#[gpui_kit::test]
+fn sgr_mouse_drag_mode_reports_deduplicated_motion_and_release(cx: &mut TestAppContext) {
+    use gpui_kit::{Modifiers, MouseButton, point};
+    let (harness, mut cx) = harness(cx);
+    harness.sink.output(b"\x1b[?1002h\x1b[?1006h");
+    cx.run_until_parked();
+
+    let cell = harness.view
+                      .read_with(&cx, |view, _| view.metrics.expect("measured"));
+    let start = point(px(cell.width * 0.5), px(cell.height * 0.5));
+    let same_cell = point(px(cell.width * 0.8), px(cell.height * 0.5));
+    let next_cell = point(px(cell.width * 2.5), px(cell.height * 1.5));
+
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(same_cell, Some(MouseButton::Left), Modifiers::none());
+    cx.simulate_mouse_move(next_cell, Some(MouseButton::Left), Modifiers::none());
+    cx.simulate_mouse_up(next_cell, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+
+    assert_eq!(String::from_utf8_lossy(&harness.log.lock().written),
+               "\x1b[<0;1;1M\x1b[<32;3;2M\x1b[<0;3;2m");
+}
+
+#[gpui_kit::test]
+fn keyboard_scrollback_chords_scroll_non_alt_screen(cx: &mut TestAppContext) {
+    let (harness, mut cx) = harness(cx);
+    cx.update(|window, cx| harness.view.focus_handle(cx).focus(window, cx));
+    for i in 0..200 {
+        harness.sink.output(format!("line {i}\r\n").as_bytes());
+    }
+    cx.run_until_parked();
+
+    assert_eq!(harness.view.read_with(&cx, |v, _| v.terminal.with_grid(|g| g.display_offset())), 0);
+    cx.simulate_keystrokes("shift-pageup");
+    cx.run_until_parked();
+    assert!(harness.view.read_with(&cx, |v, _| v.terminal.with_grid(|g| g.display_offset())) > 0);
+
+    cx.simulate_keystrokes("shift-pagedown");
+    cx.run_until_parked();
+    assert_eq!(harness.view.read_with(&cx, |v, _| v.terminal.with_grid(|g| g.display_offset())), 0);
+}
+
+#[gpui_kit::test]
+fn multiline_paste_requests_confirmation_when_enabled(cx: &mut TestAppContext) {
+    let (harness, mut cx) = harness(cx);
+    let (events, _subscription) = record_events(&harness.view, &mut cx);
+    cx.update(|_, cx| {
+          cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("echo one\necho two".into()));
+      });
+
+    harness.view
+           .update(&mut cx, |view, cx| view.paste_clipboard(cx));
+    cx.run_until_parked();
+
+    assert!(harness.log.lock().written.is_empty(), "multiline paste should wait for confirmation");
+    let confirmed_text = events.lock()
+                               .iter()
+                               .find_map(|ev| match ev {
+                                   TerminalEvent::PasteConfirmationRequested(text) => Some(text.clone()),
+                                   _ => None,
+                               })
+                               .expect("PasteConfirmationRequested event");
+    assert_eq!(confirmed_text, "echo one\necho two");
+
+    harness.view
+           .update(&mut cx, |view, cx| view.paste_text_confirmed(&confirmed_text, cx));
+    cx.run_until_parked();
+    assert_eq!(String::from_utf8_lossy(&harness.log.lock().written),
+               "echo one\recho two");
+}

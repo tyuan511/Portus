@@ -3276,11 +3276,15 @@ version = "0.2.2"
 dependencies = [
  "alacritty_terminal",
  "async-channel",
+ "base64",
+ "flate2",
  "gpui-kit",
+ "image",
  "libc",
  "memchr",
  "parking_lot",
  "portable-pty",
+ "regex",
  "thiserror 2.0.21",
 ]
 

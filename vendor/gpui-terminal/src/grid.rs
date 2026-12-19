@@ -11,16 +11,21 @@ use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionRange, SelectionType};
-use alacritty_terminal::term::cell::{Cell, LineLength};
+use alacritty_terminal::term::cell::{Cell, Flags, LineLength};
 use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Processor, Rgb};
 
+use crate::graphics::{GraphicsState, VisibleImage};
 use crate::keys::KeyModes;
-use crate::osc::{OscEvent, OscScanner, ShellMark};
+use crate::osc::{GraphicsEscape, OscEvent, OscScanner, ShellMark};
 use crate::view::TerminalPalette;
 
+mod links;
+pub use links::{LinkKind, LinkMatch};
+use links::find_link_at_column;
+
 mod search;
-pub use search::SearchMatch;
+pub use search::{SearchMatch, SearchOptions};
 pub(crate) use search::SearchHighlight;
 use search::SearchHighlights;
 
@@ -89,6 +94,8 @@ pub struct Grid {
     /// Recorded OSC 133;A prompt start lines (adjusted as scrollback grows).
     prompt_marks:      Vec<i32>,
     search_highlights: SearchHighlights,
+    graphics:          GraphicsState,
+    pty_replies:       Vec<String>,
     /// Current theme palette used to answer OSC 10/11/12/4 color queries.
     palette:           TerminalPalette,
     /// Measured cell size in pixels for XTWINOPS text-area size queries.
@@ -124,6 +131,8 @@ impl Grid {
                osc_events: Vec::new(),
                prompt_marks: Vec::new(),
                search_highlights: SearchHighlights::default(),
+               graphics: GraphicsState::default(),
+               pty_replies: Vec::new(),
                palette: TerminalPalette::default(),
                cell_size_px: (8, 16),
                sync_started: None,
@@ -161,23 +170,51 @@ impl Grid {
 
     /// Parses `bytes` - raw program output - into the grid.
     pub fn feed(&mut self, bytes: &[u8]) {
-        let prev_history = self.term.grid().history_size() as i32;
         let prev_sync = self.term.mode().contains(TermMode::SYNC_UPDATE);
 
         let mut new_osc = Vec::new();
-        self.osc_scanner.advance(bytes, &mut new_osc);
+        let mut new_graphics = Vec::new();
+        self.osc_scanner
+            .advance_with_graphics(bytes, &mut new_osc, &mut new_graphics);
 
-        self.parser.advance(&mut self.term, bytes);
-
-        let next_history = self.term.grid().history_size() as i32;
-        let hist_delta = next_history - prev_history;
-        if hist_delta > 0 {
-            let min_line = -next_history;
-            for mark in &mut self.prompt_marks {
-                *mark -= hist_delta;
+        if new_graphics.is_empty() {
+            self.advance_parser_slice(bytes);
+        }
+        else {
+            let mut pos = 0usize;
+            for escape in new_graphics {
+                let end = escape.end_offset().min(bytes.len());
+                if end > pos {
+                    self.advance_parser_slice(&bytes[pos..end]);
+                    pos = end;
+                }
+                let cursor_point = self.term.grid().cursor.point;
+                let cursor = (cursor_point.line.0, cursor_point.column.0);
+                let screen_cols = self.term.columns();
+                let cell_px = self.cell_size_px;
+                let advance_rows = match escape {
+                    GraphicsEscape::Kitty { payload, .. } => self.graphics.handle_kitty(
+                        &payload,
+                        cursor,
+                        cell_px,
+                        screen_cols,
+                        &mut self.pty_replies,
+                    ),
+                    GraphicsEscape::Sixel { data, .. } => {
+                        self.graphics
+                            .handle_sixel(&data, cursor, cell_px, screen_cols)
+                    }
+                };
+                if let Some(rows) = advance_rows
+                    && rows > 1
+                {
+                    let newlines = b"\r\n".repeat(rows - 1);
+                    self.advance_parser_slice(&newlines);
+                }
             }
-            self.prompt_marks.retain(|&m| m >= min_line);
-            self.search_highlights.shift_lines(hist_delta, min_line);
+            if pos < bytes.len() {
+                self.advance_parser_slice(&bytes[pos..]);
+            }
         }
 
         for ev in new_osc {
@@ -203,6 +240,30 @@ impl Grid {
         }
 
         self.mark_dirty();
+    }
+
+    fn advance_parser_slice(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let prev_history = self.term.grid().history_size() as i32;
+        self.parser.advance(&mut self.term, bytes);
+        let next_history = self.term.grid().history_size() as i32;
+        let hist_delta = next_history - prev_history;
+        if hist_delta > 0 {
+            let min_line = -next_history;
+            for mark in &mut self.prompt_marks {
+                *mark -= hist_delta;
+            }
+            self.prompt_marks.retain(|&m| m >= min_line);
+            self.search_highlights.shift_lines(hist_delta, min_line);
+            self.graphics.shift_lines(hist_delta, min_line);
+        }
+    }
+
+    pub(crate) fn visible_images(&self) -> Vec<VisibleImage> {
+        self.graphics
+            .visible_images(self.display_offset(), self.size().rows)
     }
 
     /// Whether DEC Mode 2026 synchronized output is currently buffering a frame
@@ -247,6 +308,19 @@ impl Grid {
         self.term.mode().contains(TermMode::ALTERNATE_SCROLL)
     }
 
+    /// Whether button-event drag reporting (`1002`) or any-event motion (`1003`)
+    /// is enabled by the running program.
+    pub fn mouse_drag_mode(&self) -> bool {
+        self.term
+            .mode()
+            .intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION)
+    }
+
+    /// Whether any-event pointer motion reporting (`1003`) is enabled.
+    pub fn mouse_motion_mode(&self) -> bool {
+        self.term.mode().contains(TermMode::MOUSE_MOTION)
+    }
+
     /// The cursor's column and row within the screen, 0-indexed - where the
     /// program put it, wherever the view is scrolled.
     pub fn cursor(&self) -> (usize, usize) {
@@ -287,6 +361,47 @@ impl Grid {
             self.mark_dirty();
         }
         moved
+    }
+
+    /// Scrolls the viewport to the oldest line in scrollback. Whether it moved.
+    pub fn scroll_to_top(&mut self) -> bool {
+        let history = self.history_size();
+        if history == 0 {
+            return false;
+        }
+        let target = history as i32 - self.display_offset() as i32;
+        if target <= 0 {
+            return false;
+        }
+        self.scroll_display(target)
+    }
+
+    /// Clears scrollback history and (outside the alternate screen) clears the
+    /// viewport while keeping the active cursor row at the top of the screen.
+    pub fn clear_buffer(&mut self) {
+        let rows = self.size().rows;
+        if rows == 0 {
+            return;
+        }
+        if !self.alt_screen() {
+            let cursor_row = (self.term.grid().cursor.point.line.0.max(0) as usize).min(rows - 1);
+            if cursor_row > 0 {
+                let region = Line(0)..Line(rows as i32);
+                self.term.grid_mut().scroll_up(&region, cursor_row);
+            }
+            if rows > 1 {
+                self.term.grid_mut().reset_region(Line(1)..);
+            }
+            self.term.grid_mut().cursor.point.line = Line(0);
+        }
+        if self.history_size() > 0 {
+            self.term.grid_mut().clear_history();
+        }
+        self.prompt_marks.clear();
+        self.search_highlights.clear();
+        self.graphics.clear();
+        self.clear_selection();
+        self.mark_dirty();
     }
 
     /// Scrolls the viewport so `line` (negative for scrollback, `0..rows` for live
@@ -366,22 +481,82 @@ impl Grid {
             return None;
         }
         let point = self.point_at(column, row);
-        self.term.grid()[point.line][point.column]
-            .hyperlink()
-            .map(|h| h.uri().to_owned())
+        let row_grid = &self.term.grid()[point.line];
+        let mut cell = &row_grid[point.column];
+        if cell.flags.contains(Flags::WIDE_CHAR_SPACER) && column > 0 {
+            cell = &row_grid[Column(column - 1)];
+        }
+        cell.hyperlink().map(|h| h.uri().to_owned())
+    }
+
+    /// Returns either an OSC 8 hyperlink, a detected `http(s)://` URL, or a
+    /// local file path reference under visible cell `(column, row)`.
+    pub fn link_at(&self, column: usize, row: usize) -> Option<LinkMatch> {
+        let size = self.size();
+        if row >= size.rows || column >= size.columns || size.columns == 0 {
+            return None;
+        }
+
+        if let Some(uri) = self.hyperlink_at(column, row) {
+            let line = self.point_at(column, row).line;
+            let row_grid = &self.term.grid()[line];
+            let matches_uri = |col: usize| -> bool {
+                let c = &row_grid[Column(col)];
+                if c.flags.contains(Flags::WIDE_CHAR_SPACER) && col > 0 {
+                    row_grid[Column(col - 1)]
+                        .hyperlink()
+                        .is_some_and(|h| h.uri() == uri)
+                }
+                else {
+                    c.hyperlink().is_some_and(|h| h.uri() == uri)
+                }
+            };
+            let mut start = column;
+            while start > 0 && matches_uri(start - 1) {
+                start -= 1;
+            }
+            let mut end = column + 1;
+            while end < size.columns && matches_uri(end) {
+                end += 1;
+            }
+            return Some(LinkMatch { kind:    LinkKind::Url(uri),
+                                    columns: start..end, });
+        }
+
+        let mut text = String::with_capacity(size.columns);
+        let mut char_spans: Vec<(usize, usize, usize)> = Vec::with_capacity(size.columns);
+        for (col, cell) in self.row_cells(row).enumerate() {
+            if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                continue;
+            }
+            let col_end = if cell.flags.contains(Flags::WIDE_CHAR) && col + 1 < size.columns {
+                col + 2
+            }
+            else {
+                col + 1
+            };
+            let ch = if cell.c == '\0' { ' ' } else { cell.c };
+            char_spans.push((text.len(), col, col_end));
+            text.push(ch);
+        }
+        let trimmed_len = text.trim_end_matches(' ').len();
+        text.truncate(trimmed_len);
+        while char_spans.last().is_some_and(|&(b, _, _)| b >= trimmed_len) {
+            char_spans.pop();
+        }
+        if text.is_empty() {
+            return None;
+        }
+
+        find_link_at_column(&text, &char_spans, column)
     }
 
     /// Returns either an OSC 8 hyperlink or a detected `http(s)://` URL under `(column, row)`.
     pub fn url_at(&self, column: usize, row: usize) -> Option<String> {
-        if let Some(uri) = self.hyperlink_at(column, row) {
-            return Some(uri);
+        match self.link_at(column, row)?.kind {
+            LinkKind::Url(url) => Some(url),
+            LinkKind::FilePath { .. } => None,
         }
-        let size = self.size();
-        if row >= size.rows || column >= size.columns {
-            return None;
-        }
-        let text = self.row_text(row);
-        find_url_at_column(&text, column)
     }
 
     /// Starts a plain text selection at this visible cell, replacing any
@@ -543,6 +718,43 @@ impl Grid {
         text
     }
 
+    /// Exports all text across scrollback history and the active screen,
+    /// preserving soft-wrapped lines (`WRAPLINE`) and trimming trailing blank lines.
+    pub fn export_text(&self) -> String {
+        let grid = self.term.grid();
+        let top = grid.topmost_line().0;
+        let bottom = grid.bottommost_line().0;
+        let cols = self.term.columns();
+        if cols == 0 {
+            return String::new();
+        }
+        let mut out = String::new();
+        let mut line_buf = String::with_capacity(cols);
+        for idx in top..=bottom {
+            let row = &grid[Line(idx)];
+            let wraps = row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
+            line_buf.clear();
+            for cell in row.into_iter() {
+                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    continue;
+                }
+                line_buf.push(if cell.c == '\0' { ' ' } else { cell.c });
+            }
+            if !wraps {
+                let trimmed_len = line_buf.trim_end_matches(' ').len();
+                out.push_str(&line_buf[..trimmed_len]);
+                out.push('\n');
+            }
+            else {
+                out.push_str(&line_buf);
+            }
+        }
+        while out.ends_with('\n') {
+            out.pop();
+        }
+        out
+    }
+
     /// A visible row's cells, left to right. Panics like [`Self::row_text`].
     pub(crate) fn row_cells(&self, row: usize) -> impl Iterator<Item = &Cell> {
         self.term.grid()[self.point_at(0, row).line].into_iter()
@@ -563,7 +775,9 @@ impl Grid {
 
     /// Every alacritty event raised since the last call.
     pub(crate) fn drain_events(&mut self) -> Vec<Event> {
-        self.events.try_iter().collect()
+        let mut events: Vec<Event> = self.events.try_iter().collect();
+        events.extend(self.pty_replies.drain(..).map(Event::PtyWrite));
+        events
     }
 
     /// Every sideband OSC event raised since the last call.
@@ -579,30 +793,6 @@ impl Grid {
         Point::new(Line(row as i32 - self.display_offset() as i32),
                    Column(column))
     }
-}
-
-fn find_url_at_column(line: &str, target_col: usize) -> Option<String> {
-    for scheme in ["https://", "http://"] {
-        let mut search_start = 0;
-        while let Some(pos) = line[search_start..].find(scheme) {
-            let byte_start = search_start + pos;
-            let rest = &line[byte_start..];
-            let byte_len = rest
-                .find(|c: char| {
-                    c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '`' | ')' | ']' | '}')
-                })
-                .unwrap_or(rest.len());
-            let raw = &rest[..byte_len];
-            let trimmed = raw.trim_end_matches(['.', ',', ';', ':']);
-            let col_start = line[..byte_start].chars().count();
-            let col_end = col_start + trimmed.chars().count();
-            if target_col >= col_start && target_col < col_end && trimmed.len() > scheme.len() {
-                return Some(trimmed.to_owned());
-            }
-            search_start = byte_start + byte_len.max(1);
-        }
-    }
-    None
 }
 
 #[cfg(test)]

@@ -37,6 +37,12 @@ pub fn paste_payload(text: &str, bracketed: bool) -> Option<String> {
     Some(body)
 }
 
+/// Returns `true` when pasting `text` crosses multiple lines (ignoring
+/// empty/whitespace-only payloads) so the host can ask for confirmation.
+pub fn requires_confirmation(text: &str) -> bool {
+    !text.trim().is_empty() && (text.contains('\n') || text.contains('\r'))
+}
+
 /// Normalizes line endings and removes anything that would end the bracket.
 fn sanitize(text: &str) -> String {
     text.replace("\r\n", "\r")
@@ -112,5 +118,16 @@ mod tests {
     fn whitespace_is_not_mistaken_for_nothing() {
         assert_eq!(paste_payload("  ", false), Some("  ".to_owned()));
         assert_eq!(paste_payload("\n", false), Some("\r".to_owned()));
+    }
+
+    #[test]
+    fn requires_confirmation_flags_only_non_empty_multiline_text() {
+        use super::requires_confirmation;
+        assert!(!requires_confirmation(""));
+        assert!(!requires_confirmation("echo hello"));
+        assert!(!requires_confirmation("   \n  \r\n "));
+        assert!(requires_confirmation("echo a\necho b"));
+        assert!(requires_confirmation("rm -rf /\n"));
+        assert!(requires_confirmation("first\rsecond"));
     }
 }

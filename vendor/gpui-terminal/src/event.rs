@@ -34,9 +34,20 @@ pub enum TerminalEvent {
     ShellMark(ShellMark),
     /// The user Cmd+clicked a hyperlink (OSC 8) or detected URL.
     OpenUrl(String),
+    /// The user Cmd+clicked a detected file path reference.
+    OpenFilePath {
+        path:   String,
+        line:   Option<u32>,
+        column: Option<u32>,
+    },
     /// The user triggered Paste while the clipboard contained no plain text
     /// (typically a screenshot or image).
     ImagePasteRequested,
+    /// Multi-line paste intercepted when `TerminalStyle::paste_protection` is enabled.
+    PasteConfirmationRequested(String),
+    /// User-originated input bytes (typing or pasting) emitted while
+    /// [`crate::TerminalView::set_mirror_input`] is enabled for broadcast panes.
+    UserInput(Vec<u8>),
     /// One or more files were dragged and dropped onto the terminal.
     FilesDropped(Vec<PathBuf>),
     /// Non-empty selected text was copied to the system clipboard (character count).

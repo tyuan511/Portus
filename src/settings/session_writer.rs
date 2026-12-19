@@ -92,6 +92,7 @@ mod tests {
                     SavedPane::Local { cwd: None },
                 ],
                 active_pane: 1,
+                layout: None,
             };
             4
         ];

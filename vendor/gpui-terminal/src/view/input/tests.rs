@@ -2,10 +2,14 @@
 
 use gpui_kit::{Bounds, Keystroke, point, px, size};
 
-use super::{Clipboard, auto_scroll_delta, clipboard_chord};
+use super::{Clipboard, auto_scroll_delta, clipboard_chord, editing_chord};
 
 fn chord(keys: &str, macos: bool) -> Option<Clipboard> {
     clipboard_chord(&Keystroke::parse(keys).expect("a valid keystroke"), macos)
+}
+
+fn edit(keys: &str, macos: bool) -> Option<&'static [u8]> {
+    editing_chord(&Keystroke::parse(keys).expect("a valid keystroke"), macos)
 }
 
 #[test]
@@ -51,4 +55,25 @@ fn auto_scroll_delta_accelerates_outside_viewport_and_stops_inside() {
     assert_eq!(auto_scroll_delta(px(225.), bounds, 16.), -1);
     assert_eq!(auto_scroll_delta(px(260.), bounds, 16.), -3);
     assert_eq!(auto_scroll_delta(px(500.), bounds, 16.), -5);
+}
+
+#[test]
+fn macos_editing_chords_map_word_and_line_navigation_and_deletion() {
+    assert_eq!(edit("alt-left", true), Some(&b"\x1bb"[..]));
+    assert_eq!(edit("alt-right", true), Some(&b"\x1bf"[..]));
+    assert_eq!(edit("alt-backspace", true), Some(&b"\x1b\x7f"[..]));
+    assert_eq!(edit("alt-delete", true), Some(&b"\x1bd"[..]));
+    assert_eq!(edit("cmd-left", true), Some(&b"\x01"[..]));
+    assert_eq!(edit("cmd-right", true), Some(&b"\x05"[..]));
+    assert_eq!(edit("cmd-backspace", true), Some(&b"\x15"[..]));
+    assert_eq!(edit("cmd-delete", true), Some(&b"\x0b"[..]));
+
+    assert_eq!(edit("alt-shift-left", true), None);
+    assert_eq!(edit("ctrl-alt-left", true), None);
+    assert_eq!(edit("cmd-alt-left", true), None);
+    assert_eq!(edit("cmd-k", true), None);
+    assert_eq!(edit("left", true), None);
+
+    assert_eq!(edit("alt-left", false), None);
+    assert_eq!(edit("cmd-left", false), None);
 }

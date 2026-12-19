@@ -1,4 +1,7 @@
 mod ime;
+mod io;
+mod overlays;
+mod types;
 
 use std::{
     future,
@@ -7,222 +10,36 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 use gpui_kit::{
-    App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable as _,
-    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Pixels,
-    Point, Render, StatefulInteractiveElement as _, Styled as _, Subscription, Window, anchored,
-    component::{
-        Sizable as _,
-        button::{Button, ButtonVariants as _},
-        input::{Input, InputEvent, InputState},
-    },
-    deferred, div, px, rgb,
+    App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, Focusable as _,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Pixels, Point, Render,
+    Styled as _, Subscription, Window,
+    component::{Sizable as _, button::{Button, ButtonVariants as _}, input::InputState},
+    div, px, rgb,
 };
 use gpui_terminal::{
-    GridSize, PtyCommand, PtyTransport, ShellMark, TerminalBuilder, TerminalEvent, TerminalProgress,
-    TerminalStyle, TerminalView, Transport,
+    PtyTransport, ShellMark, TerminalBuilder, TerminalEvent, TerminalProgress, TerminalView,
 };
 use ime::Composition;
 
-use crate::agent_bus::{AgentSessionSnapshot, default_socket_path};
+use crate::agent_bus::AgentSessionSnapshot;
 use crate::icons::Icon;
 use crate::protocols::{SerialTransport, TelnetTransport, spawn_mosh_pty};
-use crate::settings::{
-    BellMode, CursorStyle, HostProfile, HostProtocol, Language, LineHeightPreset, ScrollbackLimit,
-    Settings, ShellSettings,
-};
+use crate::settings::{BellMode, HostProfile, HostProtocol, Language, ShellSettings};
 use crate::ssh::{ServerTelemetry, SshControl, SshRoute, SshTransport, SshUiEvent};
-use crate::theme::{Colors, Theme};
+use crate::theme::Colors;
 
-static NEXT_SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
+pub use types::{
+    AgentActivity, SessionTransport, TerminalConfig, TerminalSessionEvent, TerminalStatus,
+};
+use types::{
+    alloc_session_id, build_terminal_style, directory_title, now_epoch_ms, reconnect_backoff_secs,
+    shell_command, should_auto_reconnect, should_close_protocol_on_exit,
+};
 
-fn alloc_session_id() -> String {
-    let seq = NEXT_SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
-    format!("sess-{}-{seq}", std::process::id())
-}
-
-fn now_epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum AgentActivity {
-    #[default]
-    Idle,
-    Running,
-    NeedsAttention,
-    Error,
-}
-
-impl AgentActivity {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Idle => "idle",
-            Self::Running => "running",
-            Self::NeedsAttention => "waiting",
-            Self::Error => "error",
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub enum TerminalSessionEvent {
-    Notification {
-        title: Option<String>,
-        body: String,
-    },
-    CwdChanged,
-    SshConnected,
-    StateChanged,
-    Exited,
-    OpenPath(String),
-    ToastInfo(String),
-    ToastError(String),
-}
-
-impl EventEmitter<TerminalSessionEvent> for TerminalSession {}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TerminalConfig {
-    pub theme: Theme,
-    pub opacity: u8,
-    pub font_family: String,
-    pub font_size: u8,
-    pub line_height: LineHeightPreset,
-    pub cursor_style: CursorStyle,
-    pub cursor_blink: bool,
-    pub copy_on_select: bool,
-    pub option_as_meta: bool,
-    pub bell: BellMode,
-    pub scrollback: ScrollbackLimit,
-    pub language: Language,
-}
-
-impl TerminalConfig {
-    pub fn from_settings(settings: &Settings) -> Self {
-        Self {
-            theme: settings.theme,
-            opacity: settings.opacity,
-            font_family: settings.font_family.clone(),
-            font_size: settings.font_size,
-            line_height: settings.line_height,
-            cursor_style: settings.cursor_style,
-            cursor_blink: settings.cursor_blink,
-            copy_on_select: settings.copy_on_select,
-            option_as_meta: settings.option_as_meta,
-            bell: settings.bell,
-            scrollback: settings.scrollback,
-            language: settings.language,
-        }
-    }
-}
-
-pub enum SessionTransport {
-    Local(PtyTransport),
-    Ssh(SshTransport),
-    Telnet(TelnetTransport),
-    Serial(SerialTransport),
-}
-
-impl Transport for SessionTransport {
-    fn write(&mut self, bytes: &[u8]) -> gpui_terminal::Result<()> {
-        match self {
-            Self::Local(inner) => inner.write(bytes),
-            Self::Ssh(inner) => inner.write(bytes),
-            Self::Telnet(inner) => inner.write(bytes),
-            Self::Serial(inner) => inner.write(bytes),
-        }
-    }
-
-    fn resize(&mut self, size: GridSize) -> gpui_terminal::Result<()> {
-        match self {
-            Self::Local(inner) => inner.resize(size),
-            Self::Ssh(inner) => inner.resize(size),
-            Self::Telnet(inner) => inner.resize(size),
-            Self::Serial(inner) => inner.resize(size),
-        }
-    }
-
-    fn terminate(&mut self) -> gpui_terminal::Result<()> {
-        match self {
-            Self::Local(inner) => inner.terminate(),
-            Self::Ssh(inner) => inner.terminate(),
-            Self::Telnet(inner) => inner.terminate(),
-            Self::Serial(inner) => inner.terminate(),
-        }
-    }
-
-    fn process_id(&self) -> Option<u32> {
-        match self {
-            Self::Local(inner) => inner.process_id(),
-            Self::Ssh(inner) => inner.process_id(),
-            Self::Telnet(inner) => inner.process_id(),
-            Self::Serial(inner) => inner.process_id(),
-        }
-    }
-}
-
-pub enum TerminalStatus {
-    Connecting(String),
-    StartFailed(String),
-    Exited(Option<i32>),
-    IoError(String),
-    SshError(String),
-}
-
-impl TerminalStatus {
-    fn message(&self, language: Language, is_ssh: bool) -> String {
-        match self {
-            Self::Connecting(target) => format!(
-                "{} {target}…",
-                language.text("Connecting to", "正在连接")
-            ),
-            Self::StartFailed(error) => format!(
-                "{} {error}",
-                language.text("Could not start session.", "无法启动会话。")
-            ),
-            Self::Exited(Some(0)) => {
-                if is_ssh {
-                    language.text("SSH session closed.", "SSH 会话已关闭。").into()
-                } else {
-                    language.text("Shell exited.", "Shell 已退出。").into()
-                }
-            }
-            Self::Exited(Some(code)) => match (language, is_ssh) {
-                (Language::English, true) => format!("SSH session exited with status {code}."),
-                (Language::ChineseSimplified, true) => {
-                    format!("SSH 会话已退出，状态码为 {code}。")
-                }
-                (Language::English, false) => format!("Shell exited with status {code}."),
-                (Language::ChineseSimplified, false) => {
-                    format!("Shell 已退出，状态码为 {code}。")
-                }
-            },
-            Self::Exited(None) => {
-                if is_ssh {
-                    language
-                        .text("SSH connection closed.", "SSH 连接已断开。")
-                        .into()
-                } else {
-                    language
-                        .text("Shell session ended.", "Shell 会话已结束。")
-                        .into()
-                }
-            }
-            Self::IoError(error) => format!(
-                "{} {error}",
-                language.text("Terminal I/O error.", "终端读写失败。")
-            ),
-            Self::SshError(error) => error.clone(),
-        }
-    }
-}
 
 pub struct TerminalSession {
     session_id: String,
@@ -243,6 +60,11 @@ pub struct TerminalSession {
     ssh_route: SshRoute,
     ssh_control: Option<SshControl>,
     ssh_clean_exit: Arc<AtomicBool>,
+    reconnect_attempt: u32,
+    reconnect_countdown: Option<u64>,
+    reconnect_seq: u64,
+    reconnect_tx: Option<async_channel::Sender<()>>,
+    _reconnect_driver: Option<gpui_kit::Task<()>>,
     telemetry_active: Option<tokio::sync::watch::Sender<bool>>,
     connected: bool,
     telemetry: Option<Arc<ServerTelemetry>>,
@@ -251,12 +73,19 @@ pub struct TerminalSession {
     search_open: bool,
     search_input: Option<Entity<InputState>>,
     search_position: Option<(usize, usize)>,
+    search_case_sensitive: bool,
+    search_regex: bool,
+    search_error: Option<String>,
     search_seq: u64,
     _search_sub: Option<Subscription>,
     composition: Composition,
     bell_flash: bool,
     bell_seq: u64,
     context_menu: Option<Point<Pixels>>,
+    mirror_input: bool,
+    pending_paste: Option<String>,
+    paste_confirm_focus: FocusHandle,
+    paste_needs_focus: bool,
     copy_feedback: Option<String>,
     copy_feedback_seq: u64,
     _events: Option<Subscription>,
@@ -281,7 +110,7 @@ impl TerminalSession {
             .or_else(dirs::home_dir);
         let initial_title = cwd.as_deref().map(directory_title).unwrap_or_default();
         let cwd_string = cwd.as_deref().map(|p| p.to_string_lossy().into_owned());
-        let mut shell = shell_command(shell, &session_id);
+        let mut shell = shell_command(shell, config.shell_integration, &session_id);
         if let Some(cwd) = cwd {
             shell = shell.cwd(cwd);
         }
@@ -319,6 +148,11 @@ impl TerminalSession {
                     ssh_route: SshRoute::default(),
                     ssh_control: None,
                     ssh_clean_exit: Arc::new(AtomicBool::new(false)),
+                    reconnect_attempt: 0,
+                    reconnect_countdown: None,
+                    reconnect_seq: 0,
+                    reconnect_tx: None,
+                    _reconnect_driver: None,
                     connected: false,
                     telemetry: None,
                     status: Some(TerminalStatus::StartFailed(error.to_string())),
@@ -326,12 +160,19 @@ impl TerminalSession {
                     search_open: false,
                     search_input: None,
                     search_position: None,
+                    search_case_sensitive: false,
+                    search_regex: false,
+                    search_error: None,
                     search_seq: 0,
                     _search_sub: None,
                     composition: Composition::default(),
                     bell_flash: false,
                     bell_seq: 0,
                     context_menu: None,
+                    mirror_input: false,
+                    pending_paste: None,
+                    paste_confirm_focus: cx.focus_handle(),
+                    paste_needs_focus: false,
                     copy_feedback: None,
                     copy_feedback_seq: 0,
                     _events: None,
@@ -369,6 +210,11 @@ impl TerminalSession {
             ssh_route: SshRoute::default(),
             ssh_control: None,
             ssh_clean_exit: Arc::new(AtomicBool::new(false)),
+            reconnect_attempt: 0,
+            reconnect_countdown: None,
+            reconnect_seq: 0,
+            reconnect_tx: None,
+            _reconnect_driver: None,
             connected: true,
             telemetry: None,
             status: None,
@@ -376,12 +222,19 @@ impl TerminalSession {
             search_open: false,
             search_input: None,
             search_position: None,
+            search_case_sensitive: false,
+            search_regex: false,
+            search_error: None,
             search_seq: 0,
             _search_sub: None,
             composition: Composition::default(),
             bell_flash: false,
             bell_seq: 0,
             context_menu: None,
+            mirror_input: false,
+            pending_paste: None,
+            paste_confirm_focus: cx.focus_handle(),
+            paste_needs_focus: false,
             copy_feedback: None,
             copy_feedback_seq: 0,
             _events: Some(events),
@@ -399,6 +252,25 @@ impl TerminalSession {
         let initial_title = host.name.clone();
         let cached_colors = config.theme.colors_for(config.opacity);
         let cached_fg = config.theme.palette_for_opacity(config.opacity).foreground;
+        let (reconnect_tx, reconnect_rx) = async_channel::bounded::<()>(4);
+        let reconnect_driver = cx.spawn_in(window, async move |session, cx| {
+            while reconnect_rx.recv().await.is_ok() {
+                let keep_going = cx
+                    .update(|window, cx| {
+                        session
+                            .update(cx, |this, cx| {
+                                if !this.connected && this.ssh_host.is_some() {
+                                    this.connect_ssh(window, cx);
+                                }
+                            })
+                            .is_ok()
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        });
         let mut session = Self {
             session_id: alloc_session_id(),
             terminal: None,
@@ -420,6 +292,11 @@ impl TerminalSession {
             ssh_route: route,
             ssh_control: None,
             ssh_clean_exit: Arc::new(AtomicBool::new(false)),
+            reconnect_attempt: 0,
+            reconnect_countdown: None,
+            reconnect_seq: 0,
+            reconnect_tx: Some(reconnect_tx),
+            _reconnect_driver: Some(reconnect_driver),
             connected: false,
             telemetry: None,
             status: None,
@@ -427,12 +304,19 @@ impl TerminalSession {
             search_open: false,
             search_input: None,
             search_position: None,
+            search_case_sensitive: false,
+            search_regex: false,
+            search_error: None,
             search_seq: 0,
             _search_sub: None,
             composition: Composition::default(),
             bell_flash: false,
             bell_seq: 0,
             context_menu: None,
+            mirror_input: false,
+            pending_paste: None,
+            paste_confirm_focus: cx.focus_handle(),
+            paste_needs_focus: false,
             copy_feedback: None,
             copy_feedback_seq: 0,
             _events: None,
@@ -491,7 +375,12 @@ impl TerminalSession {
             Ok(terminal) => {
                 self.ssh_control = control;
                 let style = build_terminal_style(&self.config);
-                let view = cx.new(|cx| TerminalView::new(terminal, style, cx));
+                let mirror = self.mirror_input;
+                let view = cx.new(|cx| {
+                    let mut view = TerminalView::new(terminal, style, cx);
+                    view.set_mirror_input(mirror);
+                    view
+                });
                 let focus = view.read(cx).focus_handle(cx);
                 let events = subscribe_terminal_events(&view, cx);
                 let shutdown = cx.on_app_quit(|this, cx| {
@@ -512,6 +401,7 @@ impl TerminalSession {
                 let msg = error.to_string();
                 self.status = Some(TerminalStatus::StartFailed(msg.clone()));
                 crate::notify::error(msg, window, cx);
+                self.maybe_schedule_auto_reconnect(None, cx);
                 cx.emit(TerminalSessionEvent::StateChanged);
                 cx.notify();
                 return;
@@ -560,6 +450,9 @@ impl TerminalSession {
                 self.connected = true;
                 self.status = None;
                 self.prompt_sub = None;
+                self.reconnect_attempt = 0;
+                self.reconnect_countdown = None;
+                self.reconnect_seq = self.reconnect_seq.wrapping_add(1);
                 self.focus.focus(window, cx);
                 cx.emit(TerminalSessionEvent::SshConnected);
                 cx.emit(TerminalSessionEvent::StateChanged);
@@ -603,8 +496,72 @@ impl TerminalSession {
 
     pub fn reconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.ssh_host.is_some() {
+            self.reconnect_attempt = 0;
+            self.reconnect_countdown = None;
+            self.reconnect_seq = self.reconnect_seq.wrapping_add(1);
             self.connect_ssh(window, cx);
         }
+    }
+
+    pub fn cancel_auto_reconnect(&mut self, cx: &mut Context<Self>) {
+        if self.reconnect_countdown.take().is_some() {
+            self.reconnect_seq = self.reconnect_seq.wrapping_add(1);
+            cx.notify();
+        }
+    }
+
+    fn maybe_schedule_auto_reconnect(&mut self, code: Option<i32>, cx: &mut Context<Self>) {
+        if self.connected || self.reconnect_countdown.is_some() || self.reconnect_tx.is_none() {
+            return;
+        }
+        let protocol = self.ssh_host.as_ref().map(|h| h.protocol);
+        let clean = self.ssh_clean_exit.load(Ordering::Acquire);
+        if !should_auto_reconnect(
+            protocol,
+            self.config.auto_reconnect,
+            self.has_error(),
+            clean,
+            code,
+            self.reconnect_attempt,
+        ) {
+            return;
+        }
+        let wait = reconnect_backoff_secs(self.reconnect_attempt);
+        self.reconnect_seq = self.reconnect_seq.wrapping_add(1);
+        let seq = self.reconnect_seq;
+        self.reconnect_countdown = Some(wait);
+        cx.notify();
+        cx.spawn(async move |session, cx| {
+            let mut remaining = wait;
+            while remaining > 0 {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                remaining -= 1;
+                let keep_waiting = session
+                    .update(cx, |this, cx| {
+                        if this.reconnect_seq != seq || this.connected {
+                            return false;
+                        }
+                        if remaining > 0 {
+                            this.reconnect_countdown = Some(remaining);
+                            cx.notify();
+                            true
+                        } else {
+                            this.reconnect_countdown = None;
+                            this.reconnect_attempt = this.reconnect_attempt.saturating_add(1);
+                            if let Some(tx) = &this.reconnect_tx {
+                                let _ = tx.try_send(());
+                            }
+                            cx.notify();
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if !keep_waiting {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     pub fn session_id(&self) -> &str {
@@ -840,213 +797,25 @@ impl TerminalSession {
         })
     }
 
-    fn handle_image_paste(&mut self, cx: &mut Context<Self>) {
-        let is_ssh = self.is_ssh();
-        let lang = self.config.language;
-        let filename = format!("portus-paste-{}.png", now_epoch_ms());
-        let bg = cx.background_executor().spawn(async move {
-            let png = crate::platform::read_clipboard_image_png()?;
-            if is_ssh {
-                Some(Ok((png, None)))
-            } else {
-                let local_path = std::env::temp_dir().join(&filename);
-                match std::fs::write(&local_path, &png) {
-                    Ok(()) => Some(Ok((Vec::new(), Some(local_path)))),
-                    Err(err) => Some(Err(err.to_string())),
-                }
-            }
-        });
-        cx.spawn(async move |session, cx| {
-            let Some(result) = bg.await else {
-                return;
-            };
-            match result {
-                Ok((png, None)) => {
-                    let remote_path = format!("/tmp/portus-paste-{}.png", now_epoch_ms());
-                    let rx_opt = session
-                        .update(cx, |this, cx| {
-                            let rx = this.upload_remote_bytes(remote_path, png);
-                            if rx.is_some() {
-                                cx.emit(TerminalSessionEvent::ToastInfo(
-                                    lang.text(
-                                        "Uploading clipboard screenshot over SSH…",
-                                        "正在通过 SSH 上传剪贴板截图…",
-                                    )
-                                    .into(),
-                                ));
-                            } else {
-                                cx.emit(TerminalSessionEvent::ToastError(
-                                    lang.text(
-                                        "Cannot upload clipboard image: SSH session not ready.",
-                                        "无法上传剪贴板截图：SSH 会话尚未就绪。",
-                                    )
-                                    .into(),
-                                ));
-                            }
-                            rx
-                        })
-                        .ok()
-                        .flatten();
-                    if let Some(rx) = rx_opt {
-                        let res = rx
-                            .await
-                            .unwrap_or_else(|_| Err("SSH session closed during upload.".to_owned()));
-                        let _ = session.update(cx, |this, cx| match res {
-                            Ok(path) => {
-                                let quoted = shell_words::quote(&path);
-                                let bytes = format!("{quoted} ").into_bytes();
-                                this.send_bytes(&bytes, cx);
-                                cx.emit(TerminalSessionEvent::ToastInfo(format!(
-                                    "{} {path}",
-                                    this.config
-                                        .language
-                                        .text("Uploaded screenshot to", "截图已上传至")
-                                )));
-                            }
-                            Err(err) => {
-                                cx.emit(TerminalSessionEvent::ToastError(err));
-                            }
-                        });
-                    }
-                }
-                Ok((_, Some(local_path))) => {
-                    let _ = session.update(cx, |this, cx| {
-                        let path_str = local_path.to_string_lossy().into_owned();
-                        let quoted = shell_words::quote(&path_str);
-                        let bytes = format!("{quoted} ").into_bytes();
-                        this.send_bytes(&bytes, cx);
-                        cx.emit(TerminalSessionEvent::ToastInfo(format!(
-                            "{} {path_str}",
-                            this.config
-                                .language
-                                .text("Pasted screenshot path:", "已插入截图路径：")
-                        )));
-                    });
-                }
-                Err(err) => {
-                    let _ = session.update(cx, |_, cx| {
-                        cx.emit(TerminalSessionEvent::ToastError(err));
-                    });
-                }
-            }
-        })
-        .detach();
+    /// Clears terminal scrollback and non-alt-screen buffer cleanly.
+    pub fn clear_buffer(&mut self, cx: &mut Context<Self>) {
+        if let Some(view) = &self.terminal {
+            view.update(cx, |view, cx| {
+                view.terminal().clear_buffer();
+                cx.notify();
+            });
+        }
+        self.search_position = None;
+        cx.notify();
     }
 
-    fn handle_dropped_files(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        if paths.is_empty() {
-            return;
+    pub fn set_mirror_input(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.mirror_input = enabled;
+        if let Some(view) = &self.terminal {
+            view.update(cx, |view, _| view.set_mirror_input(enabled));
         }
-        let lang = self.config.language;
-        if !self.is_ssh() {
-            let joined = paths
-                .iter()
-                .map(|p| shell_words::quote(&p.to_string_lossy()).into_owned())
-                .collect::<Vec<_>>()
-                .join(" ");
-            if !joined.is_empty() {
-                let bytes = format!("{joined} ").into_bytes();
-                self.send_bytes(&bytes, cx);
-            }
-            return;
-        }
-
-        // SSH mode: upload dropped local files directly to `/tmp/portus-uploads/<name>`
-        // over the active SSH channel and paste their remote paths into the terminal.
-        let Some(ctrl) = self.ssh_control.clone() else {
-            cx.emit(TerminalSessionEvent::ToastError(
-                lang.text(
-                    "Cannot upload dropped files: SSH session not ready.",
-                    "无法上传拖入的文件：SSH 会话尚未就绪。",
-                )
-                .into(),
-            ));
-            return;
-        };
-        cx.emit(TerminalSessionEvent::ToastInfo(
-            lang.text(
-                "Uploading dropped files over SSH…",
-                "正在通过 SSH 上传拖入的文件…",
-            )
-            .into(),
-        ));
-        const MAX_DROP_UPLOAD_BYTES: u64 = 64 * 1024 * 1024;
-        cx.spawn(async move |session, cx| {
-            let mut uploaded_paths = Vec::new();
-            for path in paths {
-                let read_res = cx
-                    .background_executor()
-                    .spawn(async move {
-                        let meta = match std::fs::metadata(&path) {
-                            Ok(m) if m.is_file() => m,
-                            _ => return Ok(None),
-                        };
-                        if meta.len() > MAX_DROP_UPLOAD_BYTES {
-                            return Err(match lang {
-                                Language::ChineseSimplified => format!(
-                                    "{} 超过 64 MB，请使用右侧文件管理器（SFTP）流式上传。",
-                                    path.display()
-                                ),
-                                Language::English => format!(
-                                    "{} exceeds 64 MB; use the SFTP Files drawer for large transfers.",
-                                    path.display()
-                                ),
-                            });
-                        }
-                        let name = path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("upload.bin")
-                            .to_owned();
-                        let bytes = std::fs::read(&path)
-                            .map_err(|err| format!("{}: {err}", path.display()))?;
-                        Ok(Some((name, bytes)))
-                    })
-                    .await;
-                let (name, bytes) = match read_res {
-                    Ok(Some(item)) => item,
-                    Ok(None) => continue,
-                    Err(err) => {
-                        let _ = session.update(cx, |_, cx| {
-                            cx.emit(TerminalSessionEvent::ToastError(err));
-                        });
-                        return;
-                    }
-                };
-                let remote = format!("/tmp/portus-uploads/{name}");
-                let rx = ctrl.upload_bytes(remote, bytes);
-                match rx.await {
-                    Ok(Ok(path)) => uploaded_paths.push(path),
-                    Ok(Err(err)) => {
-                        let _ = session.update(cx, |_, cx| {
-                            cx.emit(TerminalSessionEvent::ToastError(err));
-                        });
-                        return;
-                    }
-                    Err(_) => return,
-                }
-            }
-            if !uploaded_paths.is_empty() {
-                let _ = session.update(cx, |this, cx| {
-                    let joined = uploaded_paths
-                        .iter()
-                        .map(|p| shell_words::quote(p).into_owned())
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    let bytes = format!("{joined} ").into_bytes();
-                    this.send_bytes(&bytes, cx);
-                    cx.emit(TerminalSessionEvent::ToastInfo(format!(
-                        "{} {}",
-                        this.config
-                            .language
-                            .text("Uploaded to remote:", "已上传至远端："),
-                        uploaded_paths.join(", ")
-                    )));
-                });
-            }
-        })
-        .detach();
     }
+
 
     pub fn set_config(&mut self, config: TerminalConfig, cx: &mut Context<Self>) {
         let scrollback_changed = self.config.scrollback != config.scrollback;
@@ -1055,6 +824,8 @@ impl TerminalSession {
             self.cached_fg = config.theme.palette_for_opacity(config.opacity).foreground;
         }
         self.config = config;
+        self.ssh_route.keep_alive_secs = self.config.keep_alive_secs;
+        self.ssh_route.connect_timeout_secs = self.config.connect_timeout_secs;
         if let Some(view) = &self.terminal {
             if scrollback_changed {
                 view.read(cx)
@@ -1108,382 +879,6 @@ impl TerminalSession {
         cx.notify();
     }
 
-    fn open_context_menu(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
-        self.context_menu = Some(position);
-        cx.notify();
-    }
-
-    fn close_context_menu(&mut self, cx: &mut Context<Self>) {
-        if self.context_menu.take().is_some() {
-            cx.notify();
-        }
-    }
-
-    fn render_context_menu(
-        &self,
-        pos: Point<Pixels>,
-        colors: Colors,
-        cx: &Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let language = self.config.language;
-        let has_selection = self
-            .terminal
-            .as_ref()
-            .is_some_and(|view| view.read(cx).has_selection());
-        let is_macos = cfg!(target_os = "macos");
-        let copy_shortcut = if is_macos { "⌘C" } else { "Ctrl+Shift+C" };
-        let paste_shortcut = if is_macos { "⌘V" } else { "Ctrl+Shift+V" };
-        let select_all_shortcut = if is_macos { "⌘A" } else { "Ctrl+Shift+A" };
-        let find_shortcut = if is_macos { "⌘F" } else { "Ctrl+F" };
-
-        let menu_item = |id: &'static str,
-                         icon: Icon,
-                         label: &'static str,
-                         shortcut: Option<&'static str>,
-                         enabled: bool| {
-            let text_color = if enabled {
-                colors.foreground
-            } else {
-                colors.muted
-            };
-            let icon_color = if enabled {
-                colors.secondary
-            } else {
-                colors.muted
-            };
-            let mut row = div()
-                .id(id)
-                .h(px(28.))
-                .px(px(9.))
-                .rounded(px(6.))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(14.))
-                .text_size(px(12.5))
-                .text_color(rgb(text_color))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(icon.render(px(13.), icon_color))
-                        .child(label),
-                );
-            if let Some(shortcut) = shortcut {
-                row = row.child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(rgb(colors.muted))
-                        .child(shortcut),
-                );
-            }
-            if enabled {
-                row = row.cursor_pointer().hover(|s| s.bg(colors.accent_soft()));
-            }
-            row
-        };
-
-        let mut copy_row = menu_item(
-            "term-ctx-copy",
-            Icon::Copy,
-            language.text("Copy", "复制"),
-            Some(copy_shortcut),
-            has_selection,
-        );
-        if has_selection {
-            copy_row = copy_row.on_click(cx.listener(|this, _, window, cx| {
-                this.close_context_menu(cx);
-                if let Some(view) = &this.terminal {
-                    view.update(cx, |view, cx| {
-                        view.copy_selection(cx);
-                    });
-                }
-                this.focus.focus(window, cx);
-            }));
-        }
-
-        let paste_row = menu_item(
-            "term-ctx-paste",
-            Icon::Duplicate,
-            language.text("Paste", "粘贴"),
-            Some(paste_shortcut),
-            true,
-        )
-        .on_click(cx.listener(|this, _, window, cx| {
-            this.close_context_menu(cx);
-            if let Some(view) = &this.terminal {
-                view.update(cx, |view, cx| view.paste_clipboard(cx));
-            }
-            this.focus.focus(window, cx);
-        }));
-
-        let select_all_row = menu_item(
-            "term-ctx-select-all",
-            Icon::List,
-            language.text("Select All", "全选"),
-            Some(select_all_shortcut),
-            true,
-        )
-        .on_click(cx.listener(|this, _, window, cx| {
-            this.close_context_menu(cx);
-            if let Some(view) = &this.terminal {
-                view.update(cx, |view, cx| {
-                    view.select_all(cx);
-                });
-            }
-            this.focus.focus(window, cx);
-        }));
-
-        let find_row = menu_item(
-            "term-ctx-find",
-            Icon::Search,
-            language.text("Find…", "搜索…"),
-            Some(find_shortcut),
-            true,
-        )
-        .on_click(cx.listener(|this, _, window, cx| {
-            this.close_context_menu(cx);
-            if !this.search_open {
-                this.toggle_search(window, cx);
-            } else if let Some(input) = &this.search_input {
-                input.update(cx, |s, cx| s.focus(window, cx));
-            }
-        }));
-
-        let mut menu_card = div()
-            .id("terminal-context-menu")
-            .min_w(px(196.))
-            .p(px(5.))
-            .rounded(px(10.))
-            .bg(colors.popover_bg())
-            .border_1()
-            .border_color(colors.hairline_strong())
-            .shadow_xl()
-            .flex()
-            .flex_col()
-            .gap(px(1.))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-            .child(copy_row)
-            .child(paste_row)
-            .child(select_all_row)
-            .child(div().my(px(4.)).h(px(1.)).bg(colors.hairline()))
-            .child(find_row);
-
-        if has_selection {
-            menu_card = menu_card.child(
-                menu_item(
-                    "term-ctx-clear-selection",
-                    Icon::Close,
-                    language.text("Clear Selection", "清除选区"),
-                    None,
-                    true,
-                )
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.close_context_menu(cx);
-                    if let Some(view) = &this.terminal {
-                        view.update(cx, |view, cx| view.clear_selection(cx));
-                    }
-                    this.focus.focus(window, cx);
-                })),
-            );
-        }
-
-        div()
-            .id("terminal-context-menu-backdrop")
-            .absolute()
-            .inset_0()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    this.close_context_menu(cx);
-                    this.focus.focus(window, cx);
-                }),
-            )
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(|this, event: &gpui_kit::MouseDownEvent, _, cx| {
-                    this.open_context_menu(event.position, cx);
-                }),
-            )
-            .child(deferred(
-                anchored()
-                    .position(pos)
-                    .snap_to_window_with_margin(px(8.))
-                    .child(menu_card),
-            ))
-    }
-
-    pub fn toggle_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.search_open {
-            self.close_search(window, cx);
-            return;
-        }
-        self.search_open = true;
-        if self.search_input.is_none() {
-            let placeholder = self
-                .config
-                .language
-                .text("Find in terminal…", "在终端中搜索…");
-            let state = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
-            let sub = cx.subscribe(&state, |this, _, event, cx| match event {
-                InputEvent::Change => this.refresh_search(cx),
-                InputEvent::PressEnter { shift, .. } => this.step_search(*shift, cx),
-                _ => {}
-            });
-            self.search_input = Some(state);
-            self._search_sub = Some(sub);
-        }
-        if let Some(input) = &self.search_input {
-            input.update(cx, |s, cx| s.focus(window, cx));
-        }
-        self.refresh_search(cx);
-    }
-
-    pub fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.search_open = false;
-        self.search_position = None;
-        self.search_input = None;
-        self._search_sub = None;
-        if let Some(view) = &self.terminal {
-            view.update(cx, |view, cx| {
-                view.terminal().clear_search_highlights();
-                cx.notify();
-            });
-        }
-        self.focus.focus(window, cx);
-        cx.notify();
-    }
-
-    /// Frees per-row CoreText shaped line caches and inactive overlay inputs
-    /// when this terminal tab moves into the background.
-    pub fn trim_ui_cache(&mut self, cx: &mut Context<Self>) {
-        if let Some(view) = &self.terminal {
-            view.update(cx, |view, _| view.trim_render_cache());
-        }
-        if !self.search_open {
-            self.search_input = None;
-            self._search_sub = None;
-        }
-    }
-
-    fn refresh_search(&mut self, cx: &mut Context<Self>) {
-        let Some(input) = &self.search_input else {
-            return;
-        };
-        let query = input.read(cx).value().to_string();
-        self.search_seq = self.search_seq.wrapping_add(1);
-        let seq = self.search_seq;
-        if query.is_empty() {
-            self.run_search_now(&query, cx);
-            return;
-        }
-        // Debounce search across deep scrollback so rapid typing never freezes
-        // the UI thread on every keystroke.
-        cx.spawn(async move |session, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(120))
-                .await;
-            let _ = session.update(cx, |this, cx| {
-                if this.search_seq != seq || !this.search_open {
-                    return;
-                }
-                this.run_search_now(&query, cx);
-            });
-        })
-        .detach();
-    }
-
-    fn run_search_now(&mut self, query: &str, cx: &mut Context<Self>) {
-        self.search_position = self.terminal.as_ref().and_then(|view| {
-            view.update(cx, |view, cx| {
-                let position = view.terminal().start_search(query);
-                cx.notify();
-                position
-            })
-        });
-        cx.notify();
-    }
-
-    fn step_search(&mut self, backwards: bool, cx: &mut Context<Self>) {
-        if self.search_position.is_none() {
-            return;
-        }
-        self.search_position = self.terminal.as_ref().and_then(|view| {
-            view.update(cx, |view, cx| {
-                let position = view.terminal().step_search_match(backwards);
-                cx.notify();
-                position
-            })
-        });
-        cx.notify();
-    }
-
-    fn render_search_bar(&self, colors: Colors, cx: &Context<Self>) -> Option<impl IntoElement> {
-        if !self.search_open {
-            return None;
-        }
-        let input = self.search_input.as_ref()?;
-        let count_text = self.search_position.map_or_else(
-            || "0/0".to_owned(),
-            |(index, count)| format!("{index}/{count}"),
-        );
-        Some(
-            div()
-                .absolute()
-                .top(px(8.))
-                .right(px(10.))
-                .px(px(8.))
-                .py(px(6.))
-                .rounded_xl()
-                .bg(rgb(colors.panel))
-                .border_1()
-                .border_color(colors.hairline_strong())
-                .shadow_xl()
-                .flex()
-                .items_center()
-                .gap(px(5.))
-                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                    if event.keystroke.key == "escape" {
-                        this.close_search(window, cx);
-                        cx.stop_propagation();
-                    }
-                }))
-                .child(Icon::Search.render(px(13.5), colors.muted))
-                .child(div().w(px(184.)).child(Input::new(input).small().text_xs()))
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(rgb(colors.muted))
-                        .min_w(px(30.))
-                        .text_center()
-                        .child(count_text),
-                )
-                .child(div().w(px(1.)).h(px(14.)).bg(colors.hairline()))
-                .child(
-                    Button::new("search-prev")
-                        .ghost()
-                        .xsmall()
-                        .icon(Icon::ArrowUp)
-                        .on_click(cx.listener(|this, _, _, cx| this.step_search(true, cx))),
-                )
-                .child(
-                    Button::new("search-next")
-                        .ghost()
-                        .xsmall()
-                        .icon(Icon::ArrowDown)
-                        .on_click(cx.listener(|this, _, _, cx| this.step_search(false, cx))),
-                )
-                .child(
-                    Button::new("search-close")
-                        .ghost()
-                        .xsmall()
-                        .icon(Icon::Close)
-                        .on_click(cx.listener(|this, _, window, cx| this.close_search(window, cx))),
-                ),
-        )
-    }
 
     fn should_close_on_exit(&self, code: Option<i32>) -> bool {
         should_close_protocol_on_exit(
@@ -1495,6 +890,8 @@ impl TerminalSession {
     }
 
     pub fn shutdown(&mut self, cx: &App) {
+        self.reconnect_seq = self.reconnect_seq.wrapping_add(1);
+        self.reconnect_countdown = None;
         self.ssh_control = None;
         self._events = None;
         if let Some(view) = self.terminal.take()
@@ -1503,46 +900,6 @@ impl TerminalSession {
         {
             eprintln!("Could not close the session. {error}");
         }
-    }
-}
-
-fn should_close_protocol_on_exit(
-    protocol: Option<HostProtocol>,
-    has_error: bool,
-    ssh_clean_exit: bool,
-    code: Option<i32>,
-) -> bool {
-    match protocol {
-        None => true,
-        Some(HostProtocol::Ssh) => !has_error && ssh_clean_exit,
-        Some(HostProtocol::Mosh) => code == Some(0),
-        Some(HostProtocol::Telnet | HostProtocol::Serial) => false,
-    }
-}
-
-fn build_terminal_style(config: &TerminalConfig) -> TerminalStyle {
-    let family = if config.font_family.trim().is_empty() {
-        default_font_family().to_owned()
-    } else {
-        config.font_family.trim().to_owned()
-    };
-    TerminalStyle::new(family, px(f32::from(config.font_size)))
-        .line_height(config.line_height.factor())
-        .palette(config.theme.palette_for_opacity(config.opacity))
-        .background_alpha(0.0)
-        .cursor_style(config.cursor_style.to_terminal())
-        .cursor_blink(config.cursor_blink)
-        .copy_on_select(config.copy_on_select)
-        .option_as_meta(config.option_as_meta)
-}
-
-fn default_font_family() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "Menlo"
-    } else if cfg!(windows) {
-        "Consolas"
-    } else {
-        "DejaVu Sans Mono"
     }
 }
 
@@ -1569,6 +926,8 @@ fn subscribe_terminal_events(
                 cx.emit(TerminalSessionEvent::StateChanged);
                 if this.should_close_on_exit(report.code) {
                     cx.emit(TerminalSessionEvent::Exited);
+                } else {
+                    this.maybe_schedule_auto_reconnect(report.code, cx);
                 }
             }
             TerminalEvent::TransportFailed(error)
@@ -1688,8 +1047,48 @@ fn subscribe_terminal_events(
                 }
                 return;
             }
+            TerminalEvent::OpenFilePath { path, line, column } => {
+                if !this.is_ssh() {
+                    let raw = path.clone();
+                    let line = *line;
+                    let column = *column;
+                    let cwd = this.cwd.clone();
+                    cx.background_executor()
+                        .spawn(async move {
+                            let expanded = if let Some(rest) = raw.strip_prefix("~/")
+                                && let Some(home) = dirs::home_dir()
+                            {
+                                home.join(rest)
+                            } else {
+                                PathBuf::from(&raw)
+                            };
+                            let resolved = if expanded.is_absolute() {
+                                expanded
+                            } else if let Some(base) = cwd {
+                                Path::new(&base).join(expanded)
+                            } else {
+                                expanded
+                            };
+                            if resolved.exists() {
+                                let _ = crate::platform::open_file_at_location(
+                                    &resolved, line, column,
+                                );
+                            }
+                        })
+                        .detach();
+                }
+                return;
+            }
             TerminalEvent::ImagePasteRequested => {
                 this.handle_image_paste(cx);
+                return;
+            }
+            TerminalEvent::PasteConfirmationRequested(text) => {
+                this.pending_paste = Some(text.clone());
+                this.paste_needs_focus = true;
+            }
+            TerminalEvent::UserInput(bytes) => {
+                cx.emit(TerminalSessionEvent::UserInput(bytes.clone()));
                 return;
             }
             TerminalEvent::FilesDropped(paths) => {
@@ -1718,42 +1117,15 @@ fn subscribe_terminal_events(
     })
 }
 
-fn shell_command(shell: &ShellSettings, session_id: &str) -> PtyCommand {
-    let mut command = PtyCommand::new(shell.executable());
-    if cfg!(unix) && shell.login {
-        command = command.arg("-l");
-    }
-    #[cfg(unix)]
-    match crate::claude_hooks::plugin_dirs() {
-        Ok(Some(dirs)) => command = command.env("CLAUDE_CODE_PLUGIN_DIRS", dirs),
-        Ok(None) => {}
-        Err(error) => eprintln!("Could not prepare Claude Code hooks: {error}"),
-    }
-    let socket = default_socket_path();
-    command
-        .env("TERM", "xterm-256color")
-        .env("COLORTERM", "truecolor")
-        .env("TERM_PROGRAM", "Portus")
-        .env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"))
-        .env("PORTUS_SESSION_ID", session_id)
-        .env("PORTUS_SOCKET", socket.as_os_str())
-}
-
-fn directory_title(path: &Path) -> String {
-    if let Some(home) = dirs::home_dir()
-        && let Ok(relative) = path.strip_prefix(home)
-    {
-        return if relative.as_os_str().is_empty() {
-            "~".into()
-        } else {
-            format!("~/{}", relative.display())
-        };
-    }
-    path.display().to_string()
-}
 
 impl Render for TerminalSession {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.paste_needs_focus {
+            self.paste_needs_focus = false;
+            if self.pending_paste.is_some() {
+                window.focus(&self.paste_confirm_focus, cx);
+            }
+        }
         let colors = self.cached_colors;
         let fg = self.cached_fg;
         let mut root = div()
@@ -1764,7 +1136,27 @@ impl Render for TerminalSession {
             .text_color(rgb(fg))
             .px(px(12.))
             .pt(px(8.))
-            .pb(px(10.));
+            .pb(px(10.))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let connecting = matches!(this.status, Some(TerminalStatus::Connecting(_)));
+                match event.keystroke.key.as_str() {
+                    "escape" if this.reconnect_countdown.is_some() => {
+                        this.cancel_auto_reconnect(cx);
+                        cx.stop_propagation();
+                    }
+                    "enter"
+                        if this.is_ssh()
+                            && !this.connected
+                            && !connecting
+                            && this.pending_paste.is_none()
+                            && !this.search_open =>
+                    {
+                        this.reconnect(window, cx);
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                }
+            }));
 
         if let Some(view) = &self.terminal {
             let mut container = div()
@@ -1878,9 +1270,18 @@ impl Render for TerminalSession {
             if let Some(pos) = self.context_menu {
                 container = container.child(self.render_context_menu(pos, colors, cx));
             }
+            if let Some(pending) = &self.pending_paste {
+                container = container.child(self.render_paste_confirm_modal(pending, colors, cx));
+            }
+            if let Some(banner) = self.render_reconnect_banner(colors, cx) {
+                container = container.child(banner);
+            }
             root = root.child(container);
         } else {
             root = root.track_focus(&self.focus);
+            if let Some(banner) = self.render_reconnect_banner(colors, cx) {
+                root = root.child(banner);
+            }
         }
 
         // Notification Ring (cmux-inspired glowing attention border)
@@ -1930,208 +1331,6 @@ impl Render for TerminalSession {
     }
 }
 
+
 #[cfg(all(test, unix))]
-mod tests {
-    use std::thread;
-    use std::time::{Duration, Instant};
-
-    use gpui_terminal::{GridSize, PtyCommand, PtyTransport, TerminalBuilder};
-
-    #[test]
-    #[ignore = "release-mode grid throughput benchmark"]
-    fn benchmark_grid_output_fragments() {
-        let payload = b"X\r\n".repeat(8 * 1024 * 1024);
-        let sizes = [3, 96, 4 * 1024, 64 * 1024];
-        for round in 0..5 {
-            for slot in 0..sizes.len() {
-                let chunk_size = sizes[(slot + round) % sizes.len()];
-                let mut grid = gpui_terminal::Grid::new(GridSize { columns: 120, rows: 40 });
-                let started = Instant::now();
-                for chunk in payload.chunks(chunk_size) {
-                    grid.feed(chunk);
-                }
-                let elapsed = started.elapsed();
-                assert_eq!(grid.cursor(), (0, 39));
-                assert_eq!(grid.row_text(38), "X");
-                assert_eq!(grid.row_text(39), "");
-                grid.scroll_display(i32::MAX / 2);
-                assert_eq!(grid.display_offset(), 10_000);
-                assert_eq!(grid.row_text(0), "X");
-                eprintln!("grid_replay chunk={chunk_size} round={round} ms={:.3}", elapsed.as_secs_f64() * 1000.0);
-            }
-        }
-    }
-
-    #[test]
-    fn local_pty_passes_input_and_size_and_reaps_the_shell() {
-        let command = PtyCommand::new("/bin/sh").arg("-c").arg(
-            "stty -echo; printf 'READY\\n'; IFS= read -r line; \
-             printf 'INPUT=%s\\nSIZE=' \"$line\"; stty size; exec sleep 30",
-        );
-        let terminal = TerminalBuilder::new()
-            .connect(|sink| PtyTransport::spawn(&command, sink))
-            .unwrap();
-        let screen = || {
-            terminal.with_grid(|grid| {
-                (0..grid.size().rows)
-                    .map(|row| grid.row_text(row))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            })
-        };
-
-        wait_for(|| screen().contains("READY"));
-        terminal
-            .resize(GridSize {
-                columns: 100,
-                rows: 30,
-            })
-            .unwrap();
-        terminal.write(b"local-check\n").unwrap();
-        wait_for(|| {
-            let screen = screen();
-            screen.contains("INPUT=local-check") && screen.contains("SIZE=30 100")
-        });
-
-        assert!(terminal.process_id().is_some());
-        terminal.terminate().unwrap();
-        wait_for(|| terminal.process_id().is_none() && terminal.exit_report().is_some());
-    }
-
-    fn wait_for(mut observed: impl FnMut() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !observed() {
-            assert!(Instant::now() < deadline, "timed out waiting for the PTY");
-            thread::sleep(Duration::from_millis(10));
-        }
-    }
-
-    #[test]
-    fn grid_handles_sync_output_osc_search_prompts_and_hyperlinks() {
-        use gpui_terminal::{Grid, KeyInput, KeyModes, TerminalProgress, key_to_bytes_with_modes};
-
-        let mut grid = Grid::with_scrollback(GridSize { columns: 80, rows: 5 }, 100);
-
-        // DEC Mode 2026 synchronized output toggles active state cleanly.
-        grid.feed(b"\x1b[?2026h");
-        assert!(grid.sync_update_active());
-        grid.feed(b"\x1b[?2026l");
-        assert!(!grid.sync_update_active());
-
-        // OSC 133 prompt marks + scrollback search across history lines.
-        grid.feed(b"\x1b]133;A\x07prompt-1\r\n");
-        for i in 0..10 {
-            grid.feed(format!("log line {i} needle-token\r\n").as_bytes());
-        }
-        grid.feed(b"\x1b]133;A\x07prompt-2\r\n");
-
-        let matches = grid.search_all("needle-token");
-        assert_eq!(matches.len(), 10);
-        assert!(matches[0].line < 0, "oldest match should be in scrollback");
-        assert!(grid.scroll_to_line(matches[0].line));
-        assert!(grid.display_offset() > 0);
-        assert!(grid.scroll_to_bottom());
-        assert!(grid.jump_to_prompt(true));
-        assert!(grid.display_offset() > 0);
-
-        // OSC 8 hyperlink detection.
-        let mut link_grid = Grid::new(GridSize { columns: 80, rows: 5 });
-        link_grid.feed(b"\x1b]8;;https://portus.dev/docs\x07PortusDocs\x1b]8;;\x07");
-        assert_eq!(
-            link_grid.url_at(2, 0).as_deref(),
-            Some("https://portus.dev/docs")
-        );
-
-        // Kitty keyboard protocol & legacy Shift+Enter encoding.
-        let mut kitty_grid = Grid::new(GridSize { columns: 80, rows: 5 });
-        kitty_grid.feed(b"\x1b[>1u");
-        let modes = kitty_grid.key_modes();
-        assert!(modes.disambiguate_esc);
-        let shift_enter = KeyInput {
-            key: "enter",
-            key_char: None,
-            control: false,
-            alt: false,
-            shift: true,
-            option_as_meta: true,
-        };
-        assert_eq!(
-            key_to_bytes_with_modes(shift_enter, modes),
-            Some(b"\x1b[13;2u".to_vec())
-        );
-        let legacy_modes = KeyModes {
-            shift_enter_newline: true,
-            ..KeyModes::default()
-        };
-        assert_eq!(
-            key_to_bytes_with_modes(shift_enter, legacy_modes),
-            Some(b"\x1b\r".to_vec())
-        );
-
-        // OSC 9;4 progress parsing sanity via TerminalProgress.
-        assert!(TerminalProgress::Normal(50).is_active());
-        assert!(!TerminalProgress::Hidden.is_active());
-    }
-
-    #[test]
-    fn closes_tabs_only_for_expected_exit_conditions() {
-        use super::should_close_protocol_on_exit;
-        use crate::settings::HostProtocol;
-
-        // Local shells close on exit.
-        assert!(should_close_protocol_on_exit(None, false, false, Some(0)));
-        assert!(should_close_protocol_on_exit(None, false, false, Some(1)));
-
-        // SSH closes only on clean remote exit without error.
-        assert!(should_close_protocol_on_exit(
-            Some(HostProtocol::Ssh),
-            false,
-            true,
-            Some(0),
-        ));
-        assert!(should_close_protocol_on_exit(
-            Some(HostProtocol::Ssh),
-            false,
-            true,
-            Some(1),
-        ));
-        assert!(!should_close_protocol_on_exit(
-            Some(HostProtocol::Ssh),
-            true,
-            true,
-            None,
-        ));
-        assert!(!should_close_protocol_on_exit(
-            Some(HostProtocol::Ssh),
-            false,
-            false,
-            None,
-        ));
-
-        // Mosh closes on clean exit; Telnet/Serial stay open.
-        assert!(should_close_protocol_on_exit(
-            Some(HostProtocol::Mosh),
-            false,
-            false,
-            Some(0),
-        ));
-        assert!(!should_close_protocol_on_exit(
-            Some(HostProtocol::Mosh),
-            false,
-            false,
-            Some(255),
-        ));
-        assert!(!should_close_protocol_on_exit(
-            Some(HostProtocol::Telnet),
-            false,
-            false,
-            Some(0),
-        ));
-        assert!(!should_close_protocol_on_exit(
-            Some(HostProtocol::Serial),
-            false,
-            false,
-            Some(0),
-        ));
-    }
-}
+mod tests;

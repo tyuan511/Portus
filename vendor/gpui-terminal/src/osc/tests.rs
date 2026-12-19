@@ -84,3 +84,16 @@ fn finds_control_strings_after_long_text_at_any_chunk_boundary() {
         assert_eq!(scan_chunks(&[first, last]), expected, "split at {split}");
     }
 }
+
+#[test]
+fn detects_kitty_apc_and_sixel_dcs_across_chunks() {
+    let mut scanner = OscScanner::default();
+    let mut osc = Vec::new();
+    let mut gfx = Vec::new();
+    scanner.advance_with_graphics(b"\x1b_Ga=q,i=1;", &mut osc, &mut gfx);
+    assert!(gfx.is_empty());
+    scanner.advance_with_graphics(b"AAAA\x1b\\\x1bP0;1q#0~\x1b\\", &mut osc, &mut gfx);
+    assert_eq!(gfx.len(), 2);
+    assert!(matches!(&gfx[0], GraphicsEscape::Kitty { payload, .. } if payload == b"a=q,i=1;AAAA"));
+    assert!(matches!(&gfx[1], GraphicsEscape::Sixel { data, .. } if data == b"0;1q#0~"));
+}

@@ -391,6 +391,45 @@ pub fn open_external_url(url: &str) -> bool {
     }
 }
 
+/// Opens a local file path in the user's editor (`cursor`/`code` when line is
+/// specified) or falls back to the OS default file opener.
+pub fn open_file_at_location(path: &std::path::Path, line: Option<u32>, column: Option<u32>) -> bool {
+    if let Some(line_num) = line {
+        let target = match column {
+            Some(col) => format!("{}:{}:{}", path.display(), line_num, col),
+            None => format!("{}:{}", path.display(), line_num),
+        };
+        for editor in ["cursor", "code"] {
+            if std::process::Command::new(editor)
+                .args(["--goto", &target])
+                .spawn()
+                .is_ok()
+            {
+                return true;
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open").arg(path).spawn().is_ok()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("cmd")
+            .args(["/C", "start", ""])
+            .arg(path)
+            .spawn()
+            .is_ok()
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(path)
+            .spawn()
+            .is_ok()
+    }
+}
+
 /// Reads an image (PNG or TIFF converted to PNG) from the macOS system
 /// pasteboard, returning raw PNG bytes if present.
 #[cfg(target_os = "macos")]
