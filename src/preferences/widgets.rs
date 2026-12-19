@@ -92,19 +92,6 @@ pub(super) fn connect_timeout_select_items(language: Language) -> Vec<SelectChoi
     .collect()
 }
 
-pub(super) fn auto_lock_select_items(language: Language) -> Vec<SelectChoice<u16>> {
-    [
-        (0, language.text("Never", "从不")),
-        (5, language.text("5 min", "5 分钟")),
-        (15, language.text("15 min", "15 分钟")),
-        (30, language.text("30 min", "30 分钟")),
-        (60, language.text("1 hour", "1 小时")),
-    ]
-    .into_iter()
-    .map(|(v, l)| SelectChoice::new(l, v))
-    .collect()
-}
-
 pub(super) fn selected_index<V: Clone + PartialEq + 'static>(
     items: &[SelectChoice<V>],
     target: &V,

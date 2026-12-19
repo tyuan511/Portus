@@ -47,8 +47,8 @@ pub(crate) use widgets::{
     value_pill,
 };
 use widgets::{
-    auto_lock_select_items, connect_timeout_select_items, font_select_items,
-    keep_alive_select_items, scrollback_select_items, selected_index,
+    connect_timeout_select_items, font_select_items, keep_alive_select_items,
+    scrollback_select_items, selected_index,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -141,7 +141,6 @@ pub struct Preferences {
     scrollback_select: Entity<SelectState<Vec<SelectChoice<ScrollbackLimit>>>>,
     keep_alive_select: Entity<SelectState<Vec<SelectChoice<u16>>>>,
     connect_timeout_select: Entity<SelectState<Vec<SelectChoice<u16>>>>,
-    auto_lock_select: Entity<SelectState<Vec<SelectChoice<u16>>>>,
     login_shell: bool,
     recording_shortcut_id: Option<String>,
     mcp_monitor: Arc<McpMonitor>,
@@ -188,7 +187,6 @@ impl Preferences {
         let current_scrollback = current.scrollback;
         let current_keep_alive = current.keep_alive_secs;
         let current_connect_timeout = current.connect_timeout_secs;
-        let current_auto_lock = current.auto_lock_mins;
         let current_download_dir = current.sftp_download_dir.clone();
         let current_font_fallback = current.font_fallback.clone();
         let current_osc52_max_bytes = current.osc52_max_bytes.to_string();
@@ -274,10 +272,6 @@ impl Preferences {
         let ct_ix = selected_index(&ct_items, &current_connect_timeout);
         let connect_timeout_select = cx.new(|cx| SelectState::new(ct_items, ct_ix, window, cx));
 
-        let al_items = auto_lock_select_items(language);
-        let al_ix = selected_index(&al_items, &current_auto_lock);
-        let auto_lock_select = cx.new(|cx| SelectState::new(al_items, al_ix, window, cx));
-
         let opacity_sub = cx.subscribe_in(
             &opacity_slider,
             window,
@@ -351,18 +345,6 @@ impl Preferences {
                 {
                     let next = *secs;
                     this.save(move |settings| settings.connect_timeout_secs = next, window, cx);
-                }
-            },
-        );
-        let auto_lock_sub = cx.subscribe_in(
-            &auto_lock_select,
-            window,
-            |this, _, event: &SelectEvent<Vec<SelectChoice<u16>>>, window, cx| {
-                if let SelectEvent::Confirm(Some(mins)) = event
-                    && this.store.read(cx).current.auto_lock_mins != *mins
-                {
-                    let next = *mins;
-                    this.save(move |settings| settings.auto_lock_mins = next, window, cx);
                 }
             },
         );
@@ -512,7 +494,6 @@ impl Preferences {
             scrollback_select,
             keep_alive_select,
             connect_timeout_select,
-            auto_lock_select,
             login_shell,
             recording_shortcut_id: None,
             mcp_monitor,
@@ -527,7 +508,6 @@ impl Preferences {
                 scrollback_sub,
                 keep_alive_sub,
                 connect_timeout_sub,
-                auto_lock_sub,
                 download_dir_sub,
                 font_fallback_sub,
                 osc52_max_sub,
@@ -627,10 +607,6 @@ impl Preferences {
         self.connect_timeout_select.update(cx, |select, cx| {
             select.set_items(connect_timeout_select_items(language), window, cx);
             select.set_selected_value(&current.connect_timeout_secs, window, cx);
-        });
-        self.auto_lock_select.update(cx, |select, cx| {
-            select.set_items(auto_lock_select_items(language), window, cx);
-            select.set_selected_value(&current.auto_lock_mins, window, cx);
         });
         cx.notify();
     }
@@ -768,11 +744,6 @@ impl Preferences {
             self.connect_timeout_select.update(cx, |select, cx| {
                 select.set_items(ct_items, window, cx);
                 select.set_selected_value(&current.connect_timeout_secs, window, cx);
-            });
-            let al_items = auto_lock_select_items(language);
-            self.auto_lock_select.update(cx, |select, cx| {
-                select.set_items(al_items, window, cx);
-                select.set_selected_value(&current.auto_lock_mins, window, cx);
             });
             self.vault_passphrase.update(cx, |input, cx| {
                 input.set_placeholder(
@@ -1273,7 +1244,7 @@ impl Render for Preferences {
                 SettingsTab::Appearance => self.render_appearance(&saved, colors, language, cx),
                 SettingsTab::Terminal => self.render_terminal(&saved, colors, language, cx),
                 SettingsTab::Connection => self.render_connection(&saved, colors, language, cx),
-                SettingsTab::Security => self.render_security(&saved, colors, language, cx),
+                SettingsTab::Security => self.render_security(colors, language, cx),
                 SettingsTab::Shortcuts => self.render_shortcuts(&saved, colors, language, cx),
                 SettingsTab::Mcp | SettingsTab::Sync => unreachable!(),
             };

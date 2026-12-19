@@ -19,9 +19,6 @@ pub const DEFAULT_OPACITY: u8 = 84;
 pub const MIN_FONT_SIZE: u8 = 10;
 pub const MAX_FONT_SIZE: u8 = 22;
 pub const DEFAULT_FONT_SIZE: u8 = 13;
-pub const DEFAULT_SIDEBAR_WIDTH: f32 = 210.0;
-pub const MIN_SIDEBAR_WIDTH: f32 = 160.0;
-pub const MAX_SIDEBAR_WIDTH: f32 = 420.0;
 
 const SETTINGS_FILE: &str = "settings.json";
 const SESSION_FILE: &str = "session.json";
@@ -293,13 +290,6 @@ pub fn display_shortcut_to_gpui(keys: &str) -> Vec<String> {
     }
 
     specs
-}
-
-pub fn clamp_sidebar_width(width: f32) -> f32 {
-    if !width.is_finite() {
-        return DEFAULT_SIDEBAR_WIDTH;
-    }
-    width.clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH).round()
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -926,14 +916,10 @@ pub struct Settings {
     pub connect_timeout_secs: u16,
     pub auto_reconnect: bool,
     pub host_key_policy: HostKeyPolicy,
-    pub agent_forward: bool,
     pub sftp_download_dir: String,
     pub sftp_conflict: SftpConflictPolicy,
     pub sftp_concurrency: u8,
     pub sftp_show_hidden: bool,
-    pub touch_id_unlock: bool,
-    pub auto_lock_mins: u16,
-    pub hide_secrets_on_blur: bool,
     pub shortcuts: Vec<ShortcutBinding>,
     pub auto_check_updates: bool,
     pub hosts: Vec<HostProfile>,
@@ -946,8 +932,6 @@ pub struct Settings {
     pub next_tunnel_id: u64,
     pub shell: ShellSettings,
     pub language: Language,
-    pub collapsed_groups: Vec<String>,
-    pub sidebar_width: f32,
     pub mcp: McpSettings,
     pub sync: SyncSettings,
 }
@@ -982,14 +966,10 @@ impl Default for Settings {
             connect_timeout_secs: 15,
             auto_reconnect: true,
             host_key_policy: HostKeyPolicy::default(),
-            agent_forward: false,
             sftp_download_dir: "~/Downloads".to_owned(),
             sftp_conflict: SftpConflictPolicy::default(),
             sftp_concurrency: 4,
             sftp_show_hidden: true,
-            touch_id_unlock: true,
-            auto_lock_mins: 15,
-            hide_secrets_on_blur: true,
             shortcuts: default_shortcuts(),
             auto_check_updates: true,
             hosts: Vec::new(),
@@ -1002,8 +982,6 @@ impl Default for Settings {
             next_tunnel_id: 1,
             shell: ShellSettings::default(),
             language: Language::default(),
-            collapsed_groups: Vec::new(),
-            sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             mcp: McpSettings::default(),
             sync: SyncSettings::default(),
         }
@@ -1014,7 +992,6 @@ impl Settings {
     pub fn normalize(&mut self) {
         self.opacity = self.opacity.clamp(MIN_OPACITY, 100);
         self.font_size = self.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
-        self.sidebar_width = clamp_sidebar_width(self.sidebar_width);
         if self.shortcuts.is_empty() {
             self.shortcuts = default_shortcuts();
         } else {
@@ -1628,35 +1605,6 @@ mod tests {
         let reopened = SettingsStore::load(path).unwrap();
         assert_eq!(reopened.current.shell, store.current.shell);
         assert_eq!(reopened.current.language, Language::ChineseSimplified);
-    }
-
-    #[test]
-    fn sidebar_width_is_persisted_and_clamped() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("settings.json");
-        fs::write(&path, r#"{"theme":"graphite"}"#).unwrap();
-
-        let mut store = SettingsStore::load(path.clone()).unwrap();
-        assert_eq!(store.current.sidebar_width, DEFAULT_SIDEBAR_WIDTH);
-
-        store
-            .update(|settings| settings.sidebar_width = 275.4)
-            .unwrap();
-        let reopened = SettingsStore::load(path.clone()).unwrap();
-        assert_eq!(reopened.current.sidebar_width, 275.0);
-
-        fs::write(&path, r#"{"sidebar_width": 40.0}"#).unwrap();
-        assert_eq!(
-            SettingsStore::load(path.clone()).unwrap().current.sidebar_width,
-            MIN_SIDEBAR_WIDTH
-        );
-
-        fs::write(&path, r#"{"sidebar_width": 999.0}"#).unwrap();
-        assert_eq!(
-            SettingsStore::load(path).unwrap().current.sidebar_width,
-            MAX_SIDEBAR_WIDTH
-        );
-        assert_eq!(clamp_sidebar_width(f32::NAN), DEFAULT_SIDEBAR_WIDTH);
     }
 
     #[test]

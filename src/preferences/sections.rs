@@ -1184,25 +1184,6 @@ impl Preferences {
                         colors,
                     ))
                     .child(host_key_seg),
-            )
-            .child(
-                inset_row(true, colors)
-                    .child(row_text(
-                        language.text("SSH Agent Forwarding", "默认启用 SSH Agent 转发"),
-                        language.text(
-                            "Allow remote hosts to reuse local ssh-agent keys (trusted hosts only)",
-                            "允许远程主机复用本机 ssh-agent 密钥（仅建议对可信主机开启）",
-                        ),
-                        colors,
-                    ))
-                    .child(
-                        toggle_switch("pref-agent-forward", saved.agent_forward, colors).on_click(
-                            cx.listener(|this, checked: &bool, window, cx| {
-                                let v = *checked;
-                                this.save(|s| s.agent_forward = v, window, cx);
-                            }),
-                        ),
-                    ),
             );
 
         let conflict_seg = segmented_control(colors, [
@@ -1354,64 +1335,12 @@ impl Preferences {
 
     pub(super) fn render_security(
         &self,
-        saved: &Settings,
         colors: Colors,
         language: Language,
         cx: &mut Context<Self>,
     ) -> gpui_kit::Div {
         let pwd = self.vault_passphrase.read(cx).value();
         let (score, strength_label, strength_color) = eval_passphrase_strength(&pwd, language, colors);
-
-        let lock_card = inset_card(colors)
-            .child(
-                inset_row(false, colors)
-                    .child(row_text(
-                        language.text("Unlock Portus with Touch ID", "使用 Touch ID 解锁 Portus"),
-                        language.text(
-                            "Verify with macOS Touch ID when waking or viewing plaintext credentials",
-                            "唤醒应用或查看密钥库明文凭证时通过 macOS Touch ID 验证",
-                        ),
-                        colors,
-                    ))
-                    .child(
-                        toggle_switch("pref-touch-id", saved.touch_id_unlock, colors).on_click(
-                            cx.listener(|this, checked: &bool, window, cx| {
-                                let v = *checked;
-                                this.save(|s| s.touch_id_unlock = v, window, cx);
-                            }),
-                        ),
-                    ),
-            )
-            .child(
-                inset_row(true, colors)
-                    .child(row_text(
-                        language.text("Auto-Lock After Idle", "空闲自动锁定"),
-                        language.text(
-                            "Automatically lock keychain and sensitive config after inactivity",
-                            "离开电脑超过设定时间后自动锁定密钥库与敏感配置",
-                        ),
-                        colors,
-                    ))
-                    .child(div().w(px(130.)).child(Select::new(&self.auto_lock_select).text_xs())),
-            )
-            .child(
-                inset_row(true, colors)
-                    .child(row_text(
-                        language.text("Hide Secrets on Blur", "切换后台时隐藏敏感凭证"),
-                        language.text(
-                            "Mask keys and password fields in Mission Control or when unfocused",
-                            "在 Mission Control 预览或窗口失焦时自动遮蔽密钥与密码字段",
-                        ),
-                        colors,
-                    ))
-                    .child(
-                        toggle_switch("pref-hide-blur", saved.hide_secrets_on_blur, colors)
-                            .on_click(cx.listener(|this, checked: &bool, window, cx| {
-                                let v = *checked;
-                                this.save(|s| s.hide_secrets_on_blur = v, window, cx);
-                            })),
-                    ),
-            );
 
         let vault_card = inset_card(colors).child(
             inset_col_row(false, colors)
@@ -1527,11 +1456,6 @@ impl Preferences {
             .flex()
             .flex_col()
             .gap(px(16.))
-            .child(group_title(
-                language.text("App Lock & Biometrics", "应用锁定与生物认证"),
-                colors,
-            ))
-            .child(lock_card)
             .child(group_title(
                 language.text("Encrypted Vault Backup", "端到端加密配置备份 (Vault)"),
                 colors,
