@@ -7,7 +7,7 @@ use gpui_terminal::PtyCommand;
 
 use crate::settings::ShellSettings;
 
-const INTEGRATION_VERSION: &str = "2";
+const INTEGRATION_VERSION: &str = "3";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShellKind {
@@ -169,7 +169,9 @@ fi
 unset _portus_user_zdotdir PORTUS_ZDOTDIR_WAS_SET PORTUS_ORIG_ZDOTDIR
 
 if [[ -o interactive ]] && [ -z "${PORTUS_SHELL_INTEGRATION_LOADED:-}" ]; then
-    export PORTUS_SHELL_INTEGRATION_LOADED=1
+    # Shell-local guard: never export it, or nested interactive zsh processes
+    # (typing `zsh`) would inherit it and silently skip the integration.
+    PORTUS_SHELL_INTEGRATION_LOADED=1
     autoload -Uz add-zsh-hook
 
     _portus_cmd_started=0
@@ -244,7 +246,8 @@ case "$-" in
 esac
 
 if [ -z "${PORTUS_SHELL_INTEGRATION_LOADED:-}" ]; then
-    export PORTUS_SHELL_INTEGRATION_LOADED=1
+    # Shell-local guard (not exported) so nested shells load it as well.
+    PORTUS_SHELL_INTEGRATION_LOADED=1
     _portus_cmd_started=0
     _portus_at_prompt=0
 
@@ -266,12 +269,19 @@ if [ -z "${PORTUS_SHELL_INTEGRATION_LOADED:-}" ]; then
         printf '%s' "$out"
     }
 
-    _portus_prompt_cmd() {
+    # Runs first in PROMPT_COMMAND so `$?` is still the user's command status
+    # even when the user's own PROMPT_COMMAND runs commands afterwards.
+    _portus_precmd() {
         local _portus_exit="$?"
         if [ "$_portus_cmd_started" = 1 ]; then
             printf '\e]133;D;%s\a' "$_portus_exit"
             _portus_cmd_started=0
         fi
+    }
+
+    # Runs last in PROMPT_COMMAND so themes that rewrite PS1 in their own
+    # PROMPT_COMMAND have finished before the prompt-end marker is appended.
+    _portus_prompt() {
         printf '\e]7;file://%s%s\a' "${HOSTNAME:-localhost}" "$(_portus_urlencode "$PWD")"
         printf '\e]133;A\a'
         local _portus_b=$'\e]133;B\a'
@@ -292,12 +302,19 @@ if [ -z "${PORTUS_SHELL_INTEGRATION_LOADED:-}" ]; then
         fi
     }
 
-    if [ -n "${PROMPT_COMMAND:-}" ]; then
-        PROMPT_COMMAND="_portus_prompt_cmd; $PROMPT_COMMAND"
+    if [ -n "${bash_preexec_imported:-}" ]; then
+        # bash-preexec owns the single DEBUG trap; join its hook arrays instead
+        # of replacing the trap (it preserves `$?` for precmd functions).
+        precmd_functions+=(_portus_precmd _portus_prompt)
+        preexec_functions+=(_portus_preexec)
     else
-        PROMPT_COMMAND="_portus_prompt_cmd"
+        if declare -p PROMPT_COMMAND 2>/dev/null | grep -q 'declare -a'; then
+            PROMPT_COMMAND=(_portus_precmd "${PROMPT_COMMAND[@]}" _portus_prompt)
+        else
+            PROMPT_COMMAND="_portus_precmd${PROMPT_COMMAND:+;$PROMPT_COMMAND}; _portus_prompt"
+        fi
+        trap '_portus_preexec' DEBUG
     fi
-    trap '_portus_preexec' DEBUG
 fi
 "#;
 
@@ -305,7 +322,8 @@ const FISH_INIT: &str = r#"# Portus shell integration for fish
 status is-interactive; or exit
 
 if not set -q PORTUS_SHELL_INTEGRATION_LOADED
-    set -gx PORTUS_SHELL_INTEGRATION_LOADED 1
+    # Global but unexported so nested fish sessions load the integration too.
+    set -g PORTUS_SHELL_INTEGRATION_LOADED 1
     set -g __portus_cmd_started 0
 
     function __portus_postexec --on-event fish_postexec
@@ -436,6 +454,96 @@ mod tests {
         assert!(!bash_rc.contains(r"\[\e]133;B\a\]"));
         assert!(zsh_rc.contains(r#"local _portus_b=$'\e]133;B\a'"#));
         assert!(bash_rc.contains(r#"local _portus_b=$'\e]133;B\a'"#));
+    }
+
+    /// Marks emitted by a real interactive bash that sourced the integration
+    /// script, with OSC 7 reports stripped: e.g. ["A", "B", "C", "D;1"].
+    fn bash_marks_with_rc(home: &Path, dir: &Path, commands: &str) -> Vec<String> {
+        // Prompts go to stderr while hook output goes to stdout, so merge
+        // both streams to keep the marks in emission order.
+        let mut child = Command::new("sh")
+            .args([
+                "-c",
+                "exec \"$@\" 2>&1",
+                "sh",
+                "/bin/bash",
+                "--init-file",
+                dir.join("bash/portus.bash").to_str().unwrap(),
+                "-i",
+            ])
+            .env_clear()
+            .env("HOME", home)
+            .env("PATH", "/usr/bin:/bin")
+            .env("TERM", "xterm-256color")
+            .env("PORTUS_SHELL_INTEGRATION_DIR", dir)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        {
+            use std::io::Write;
+            let mut stdin = child.stdin.take().unwrap();
+            stdin
+                .write_all(commands.as_bytes())
+                .and_then(|_| stdin.write_all(b"exit\n"))
+                .unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "bash exited with {out:?}");
+        let bytes = out.stdout;
+        let mut marks = Vec::new();
+        let mut i = 0;
+        while let Some(start) = bytes[i..].windows(6).position(|w| w == b"\x1b]133;") {
+            let begin = i + start + 6;
+            let end = bytes[begin..]
+                .iter()
+                .position(|&b| b == 0x07)
+                .map(|offset| begin + offset)
+                .unwrap_or(bytes.len());
+            marks.push(String::from_utf8_lossy(&bytes[begin..end]).into_owned());
+            i = end;
+        }
+        marks
+    }
+
+    #[test]
+    fn bash_command_marks_stay_aligned_when_users_define_prompt_command() {
+        if !Path::new("/bin/bash").exists() {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        // A user PROMPT_COMMAND that runs commands and fails must not move the
+        // command-start mark, flip the reported exit status, or delay it.
+        std::fs::write(
+            home.path().join(".bashrc"),
+            "PROMPT_COMMAND=\"false; true\"\n",
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        ensure_scripts_in(dir.path()).unwrap();
+
+        let marks = bash_marks_with_rc(home.path(), dir.path(), "false\ntrue\n");
+        assert_eq!(
+            marks,
+            ["A", "B", "C", "D;1", "A", "B", "C", "D;0", "A", "B", "C"],
+            "expected C only when a command starts and D to carry its exit status"
+        );
+    }
+
+    #[test]
+    fn loaded_guard_stays_shell_local_for_nested_shells() {
+        let dir = tempfile::tempdir().unwrap();
+        ensure_scripts_in(dir.path()).unwrap();
+        for (file, exported) in [
+            ("zsh/.zshrc", "export PORTUS_SHELL_INTEGRATION_LOADED"),
+            ("bash/portus.bash", "export PORTUS_SHELL_INTEGRATION_LOADED"),
+            ("fish/vendor_conf.d/portus.fish", "set -gx PORTUS_SHELL_INTEGRATION_LOADED"),
+        ] {
+            let script = std::fs::read_to_string(dir.path().join(file)).unwrap();
+            assert!(script.contains("PORTUS_SHELL_INTEGRATION_LOADED"), "{file}");
+            assert!(!script.contains(exported), "{file} exports the guard");
+        }
     }
 
     #[test]
