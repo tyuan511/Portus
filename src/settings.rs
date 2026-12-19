@@ -18,6 +18,8 @@ pub const MIN_OPACITY: u8 = 50;
 pub const DEFAULT_OPACITY: u8 = 84;
 pub const MIN_FONT_SIZE: u8 = 10;
 pub const MAX_FONT_SIZE: u8 = 22;
+/// Ad-hoc Quick Connect targets kept for the palette and the new-tab menu.
+pub const MAX_RECENT_CONNECTIONS: usize = 8;
 pub const DEFAULT_FONT_SIZE: u8 = 13;
 
 const SETTINGS_FILE: &str = "settings.json";
@@ -526,6 +528,20 @@ impl HostProfile {
         }
     }
 
+    /// The Quick Connect spelling of an SSH endpoint, e.g. `deploy@host:2222`.
+    pub fn quick_connect_target(&self) -> String {
+        let address = if self.address.contains(':') && !self.address.starts_with('[') {
+            format!("[{}]", self.address)
+        } else {
+            self.address.clone()
+        };
+        if self.port == 22 {
+            format!("{}@{address}", self.username)
+        } else {
+            format!("{}@{address}:{}", self.username, self.port)
+        }
+    }
+
     pub fn references_keychain(&self, keychain_id: u64) -> bool {
         self.keychain_id == Some(keychain_id)
             || self.jump_relay_keychain_id == Some(keychain_id)
@@ -932,6 +948,8 @@ pub struct Settings {
     pub next_tunnel_id: u64,
     pub shell: ShellSettings,
     pub language: Language,
+    /// Targets typed into Quick Connect, most recent first.
+    pub recent_connections: Vec<String>,
     pub mcp: McpSettings,
     pub sync: SyncSettings,
 }
@@ -982,6 +1000,7 @@ impl Default for Settings {
             next_tunnel_id: 1,
             shell: ShellSettings::default(),
             language: Language::default(),
+            recent_connections: Vec::new(),
             mcp: McpSettings::default(),
             sync: SyncSettings::default(),
         }
@@ -989,6 +1008,15 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// Remembers an ad-hoc connection target, most recent first and without
+    /// duplicates, keeping at most `MAX_RECENT_CONNECTIONS`.
+    pub fn remember_connection(&mut self, target: impl Into<String>) {
+        let target = target.into();
+        self.recent_connections.retain(|known| *known != target);
+        self.recent_connections.insert(0, target);
+        self.recent_connections.truncate(MAX_RECENT_CONNECTIONS);
+    }
+
     pub fn normalize(&mut self) {
         self.opacity = self.opacity.clamp(MIN_OPACITY, 100);
         self.font_size = self.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
@@ -1448,6 +1476,42 @@ mod tests {
             70
         );
         assert_eq!(fs::read(legacy.join(LOCAL_KEY_FILE)).unwrap(), key);
+    }
+
+    #[test]
+    fn recent_connections_keep_the_newest_target_first_without_duplicates() {
+        let mut settings = Settings::default();
+        for target in ["a@one", "b@two", "a@one"] {
+            settings.remember_connection(target);
+        }
+        assert_eq!(settings.recent_connections, ["a@one", "b@two"]);
+        for n in 0..MAX_RECENT_CONNECTIONS + 3 {
+            settings.remember_connection(format!("h{n}@host"));
+        }
+        assert_eq!(settings.recent_connections.len(), MAX_RECENT_CONNECTIONS);
+        assert_eq!(
+            settings.recent_connections[0],
+            format!("h{}@host", MAX_RECENT_CONNECTIONS + 2)
+        );
+        assert!(!settings.recent_connections.iter().any(|t| t == "b@two"));
+    }
+
+    #[test]
+    fn quick_connect_targets_round_trip_through_the_parser() {
+        let host = crate::quick_connect::parse_quick_ssh("deploy@prod.example.com:2222").unwrap();
+        assert_eq!(host.quick_connect_target(), "deploy@prod.example.com:2222");
+
+        for target in [
+            "deploy@prod.example.com:2222",
+            "ops@[2001:db8::1]:2200",
+            "root@host.example",
+        ] {
+            let host = crate::quick_connect::parse_quick_ssh(target).unwrap();
+            let again = crate::quick_connect::parse_quick_ssh(&host.quick_connect_target()).unwrap();
+            assert_eq!(again.address, host.address, "{target}");
+            assert_eq!(again.port, host.port, "{target}");
+            assert_eq!(again.username, host.username, "{target}");
+        }
     }
 
     #[test]

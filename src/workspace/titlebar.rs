@@ -1,5 +1,5 @@
 use gpui_kit::{
-    AppContext as _, ClipboardItem, Context, DragMoveEvent,
+    AnyElement, AppContext as _, ClipboardItem, Context, DragMoveEvent,
     FontWeight, InteractiveElement as _, IntoElement, MouseButton,
     ParentElement as _, Pixels, Point, SharedString, StatefulInteractiveElement as _, Styled as _,
     Window, anchored,
@@ -11,6 +11,8 @@ use super::Workspace;
 use crate::icons::Icon;
 use crate::pane_tree::SplitAxis;
 use crate::platform::drag_window;
+use crate::quick_connect::parse_quick_ssh;
+use crate::settings::HostProfile;
 use crate::ssh::ServerTelemetry;
 use gpui_terminal::TerminalProgress;
 use crate::terminal::AgentActivity;
@@ -835,7 +837,7 @@ impl Workspace {
             .absolute()
             .top(px(46.))
             .right(px(10.))
-            .w(px(240.))
+            .w(px(272.))
             .rounded(px(16.))
             .bg(colors.popover_bg())
             .border_1()
@@ -1269,7 +1271,18 @@ impl Workspace {
 
     pub(super) fn render_new_tab_menu(&self, colors: Colors, cx: &mut Context<Self>) -> impl IntoElement {
         let language = self.language;
-        let hosts = self.settings.read(cx).current.hosts.clone();
+        // Ad-hoc targets typed into Quick Connect earlier, offered before the
+        // saved hosts so an occasional server is one click away.
+        let (hosts, recents) = {
+            let saved = &self.settings.read(cx).current;
+            let recents: Vec<(String, HostProfile)> = saved
+                .recent_connections
+                .iter()
+                .take(5)
+                .filter_map(|target| parse_quick_ssh(target).map(|host| (target.clone(), host)))
+                .collect();
+            (saved.hosts.clone(), recents)
+        };
         let mono_font: SharedString = if self.font_family.trim().is_empty() {
             if cfg!(target_os = "macos") {
                 "Menlo".into()
@@ -1281,6 +1294,146 @@ impl Workspace {
         } else {
             self.font_family.trim().to_owned().into()
         };
+        let section_label = |label: &'static str| {
+            div()
+                .px(px(8.))
+                .pt(px(5.))
+                .pb(px(2.))
+                .text_size(px(10.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(colors.muted))
+                .child(label)
+        };
+        let has_recents = !recents.is_empty();
+        let mut connection_rows: Vec<AnyElement> = Vec::new();
+        connection_rows.push(
+            div()
+                .id("new-tab-menu-connect")
+                .flex_shrink_0()
+                .px(px(8.))
+                .py(px(6.5))
+                .rounded(px(6.))
+                .cursor_pointer()
+                .hover(|s| s.bg(colors.glass_hover_pill()))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.new_tab_menu_open = false;
+                    this.toggle_quick_connect(window, cx);
+                }))
+                .child(Icon::Play.render(px(13.5), colors.secondary))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(12.))
+                        .line_height(px(15.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(colors.foreground))
+                        .child(language.text("Connect to…", "连接到…")),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .line_height(px(14.))
+                        .text_color(rgb(colors.muted))
+                        .child("⌘K"),
+                )
+                .into_any_element(),
+        );
+        for (ix, (target, host)) in recents.into_iter().enumerate() {
+            let icon = host.icon.icon();
+            if ix == 0 {
+                connection_rows.push(
+                    section_label(language.text("RECENT", "最近连接")).into_any_element(),
+                );
+            }
+            connection_rows.push(
+                div()
+                    .id(("new-tab-menu-recent", ix))
+                    .flex_shrink_0()
+                    .px(px(8.))
+                    .py(px(5.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(colors.accent_soft()))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.new_tab_menu_open = false;
+                        this.connect_host(host.clone(), window, cx);
+                    }))
+                    .child(icon.render(px(14.), colors.secondary))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.))
+                            .line_height(px(15.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(colors.foreground))
+                            .child(target),
+                    )
+                    .into_any_element(),
+            );
+        }
+        if !hosts.is_empty() {
+            if has_recents {
+                connection_rows.push(
+                    section_label(language.text("HOSTS", "主机")).into_any_element(),
+                );
+            }
+            connection_rows.extend(hosts.into_iter().enumerate().map(|(ix, host)| {
+                let label = host.name.clone();
+                let endpoint = host.endpoint();
+                let icon = host.icon.icon();
+                div()
+                    .id(("new-tab-menu-host", ix))
+                    .flex_shrink_0()
+                    .px(px(8.))
+                    .py(px(5.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(colors.accent_soft()))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.new_tab_menu_open = false;
+                        this.connect_host(host.clone(), window, cx);
+                    }))
+                    .child(icon.render(px(14.), colors.secondary))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .line_height(px(15.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(colors.foreground))
+                                    .child(label),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(10.5))
+                                    .line_height(px(13.))
+                                    .font_family(mono_font.clone())
+                                    .text_color(rgb(colors.muted))
+                                    .child(endpoint),
+                            ),
+                    )
+                    .into_any_element()
+            }));
+        }
+
         let menu = div()
             .id("new-tab-host-menu")
             .occlude()
@@ -1384,70 +1537,7 @@ impl Workspace {
                     .flex()
                     .flex_col()
                     .gap(px(2.))
-                    .children(if hosts.is_empty() {
-                        vec![
-                            div()
-                                .px(px(8.))
-                                .py(px(6.))
-                                .text_size(px(11.5))
-                                .line_height(px(15.))
-                                .text_color(rgb(colors.muted))
-                                .child(language.text("No saved hosts", "暂无已保存主机"))
-                                .into_any_element(),
-                        ]
-                    } else {
-                        hosts
-                            .into_iter()
-                            .enumerate()
-                            .map(|(ix, host)| {
-                                let label = host.name.clone();
-                                let endpoint = host.endpoint();
-                                let icon = host.icon.icon();
-                                div()
-                                    .id(("new-tab-menu-host", ix))
-                                    .flex_shrink_0()
-                                    .px(px(8.))
-                                    .py(px(5.))
-                                    .rounded(px(6.))
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(colors.accent_soft()))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.new_tab_menu_open = false;
-                                        this.connect_host(host.clone(), window, cx);
-                                    }))
-                                    .child(icon.render(px(14.), colors.secondary))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex()
-                                            .flex_col()
-                                            .child(
-                                                div()
-                                                    .truncate()
-                                                    .text_size(px(12.))
-                                                    .line_height(px(15.))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(rgb(colors.foreground))
-                                                    .child(label),
-                                            )
-                                            .child(
-                                                div()
-                                                    .truncate()
-                                                    .text_size(px(10.5))
-                                                    .line_height(px(13.))
-                                                    .font_family(mono_font.clone())
-                                                    .text_color(rgb(colors.muted))
-                                                    .child(endpoint),
-                                            ),
-                                    )
-                                    .into_any_element()
-                            })
-                            .collect()
-                    }),
+                    .children(connection_rows),
             );
 
         div()

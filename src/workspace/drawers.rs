@@ -17,6 +17,83 @@ use crate::ssh::ServerTelemetry;
 use crate::theme::Colors;
 
 impl Workspace {
+    /// The one-time pointer a fresh profile gets: how to reach a server,
+    /// open another tab, and change settings. It leaves with the first
+    /// keystroke.
+    pub(super) fn first_run_hint(&self, colors: Colors, cx: &mut Context<Self>) -> impl IntoElement {
+        let language = self.language;
+        let keys = |id: &str, fallback: &str| {
+            self.settings
+                .read(cx)
+                .current
+                .shortcuts
+                .iter()
+                .find(|binding| binding.id == id)
+                .map_or_else(|| fallback.to_owned(), |binding| binding.keys.clone())
+        };
+        let items = [
+            (
+                keys("cmdk", "⌘K"),
+                language.text("Connect to a server", "连接服务器"),
+            ),
+            (
+                keys("new_tab", "⌘T"),
+                language.text("New tab", "新建标签"),
+            ),
+            (keys("settings", "⌘,"), language.text("Settings", "设置")),
+        ];
+        div()
+            .id("first-run-hint")
+            .absolute()
+            .top(px(72.))
+            .left_0()
+            .right_0()
+            .flex()
+            .justify_center()
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                // The strip covers the terminal's top: hand a click back to it.
+                if let Some(terminal) = this.active_terminal() {
+                    terminal.read(cx).focus_handle().focus(window, cx);
+                }
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(18.))
+                    .px(px(16.))
+                    .py(px(10.))
+                    .rounded(px(14.))
+                    .bg(colors.popover_bg())
+                    .border_1()
+                    .border_color(colors.glass_rim())
+                    .shadow_lg()
+                    .children(items.into_iter().map(|(keys, label)| {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.))
+                            .child(
+                                div()
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded(px(6.))
+                                    .bg(colors.accent_soft())
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(colors.foreground))
+                                    .child(keys),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(colors.secondary))
+                                    .child(label),
+                            )
+                    })),
+            )
+    }
+
     pub(super) fn vault_sidebar(&self, colors: Colors, cx: &mut Context<Self>) -> impl IntoElement {
         let saved = &self.settings.read(cx).current;
         let language = saved.language;

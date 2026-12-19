@@ -69,7 +69,7 @@ macOS (Apple Silicon) builds are verified; Windows and Linux are initial cross-p
 
 ### Quick Start & Shortcuts
 
-Press `⌘T` to open a local terminal or `⌘K` to open Quick Connect and enter an SSH target such as `user@example.com:22`. To batch-import existing hosts, go to **File → SSH Hosts → Import SSH Config**.
+Press `⌘T` to open a local terminal or `⌘K` to open Quick Connect and enter an SSH target such as `user@example.com:22`. Targets you type there are remembered under **Recent** in the palette and in the `+` menu, so an occasional server is one click away without saving it as a host. To batch-import existing hosts, go to **File → SSH Hosts → Import SSH Config**.
 
 | Shortcut | Action |
 | --- | --- |

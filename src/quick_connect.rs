@@ -12,7 +12,8 @@ use gpui_kit::{
 
 use crate::icons::Icon;
 use crate::settings::{
-    HostIcon, HostProfile, HostProtocol, Language, Settings, SettingsStore, Snippet,
+    HostIcon, HostProfile, HostProtocol, Language, MAX_RECENT_CONNECTIONS, Settings,
+    SettingsStore, Snippet,
 };
 use crate::theme::Colors;
 
@@ -51,6 +52,8 @@ pub enum QuickConnectEvent {
 enum PaletteItem {
     DirectSsh(HostProfile),
     SavedHost(HostProfile),
+    /// A target typed into Quick Connect earlier, named by its spelling.
+    RecentTarget(HostProfile),
     Snippet(Snippet),
     NewLocalTab,
     NewWindow,
@@ -90,6 +93,8 @@ struct HostSearchEntry {
 struct PaletteSearch {
     revision: u64,
     hosts: Vec<HostSearchEntry>,
+    /// Lower-cased target text and the profile it parses to, most recent first.
+    recents: Vec<(String, HostProfile)>,
     snippets: Vec<[String; 3]>,
     last_query: Option<String>,
     results: Vec<PaletteItem>,
@@ -115,6 +120,15 @@ impl PaletteSearch {
                 .cmp(&saved.hosts[a.index].last_connected)
                 .then_with(|| a.name.cmp(&b.name))
         });
+        let recents = saved
+            .recent_connections
+            .iter()
+            .filter_map(|target| {
+                let mut host = parse_quick_ssh(target)?;
+                host.name = target.clone();
+                Some((target.to_lowercase(), host))
+            })
+            .collect();
         let snippets = saved
             .snippets
             .iter()
@@ -129,6 +143,7 @@ impl PaletteSearch {
         Self {
             revision,
             hosts,
+            recents,
             snippets,
             last_query: None,
             results: Vec::new(),
@@ -157,6 +172,17 @@ impl PaletteSearch {
                 .take(8)
                 .map(|host| PaletteItem::SavedHost(saved.hosts[host.index].clone())),
         );
+        let direct = parse_quick_ssh(raw);
+        items.extend(
+            self.recents
+                .iter()
+                .filter(|(text, host)| {
+                    terms.iter().all(|term| text.contains(*term))
+                        && direct.as_ref().is_none_or(|d| d.endpoint() != host.endpoint())
+                })
+                .take(MAX_RECENT_CONNECTIONS)
+                .map(|(_, host)| PaletteItem::RecentTarget(host.clone())),
+        );
         items.extend(
             self.snippets
                 .iter()
@@ -168,7 +194,7 @@ impl PaletteSearch {
                 .map(|(_, snippet)| PaletteItem::Snippet(snippet.clone())),
         );
 
-        if let Some(direct) = parse_quick_ssh(raw) {
+        if let Some(direct) = direct {
             items.insert(0, PaletteItem::DirectSsh(direct));
         }
 
@@ -295,7 +321,9 @@ impl QuickConnectPalette {
 
     fn activate_item(&mut self, item: PaletteItem, cx: &mut Context<Self>) {
         match item {
-            PaletteItem::DirectSsh(host) | PaletteItem::SavedHost(host) => {
+            PaletteItem::DirectSsh(host)
+            | PaletteItem::SavedHost(host)
+            | PaletteItem::RecentTarget(host) => {
                 cx.emit(QuickConnectEvent::ConnectHost(host));
             }
             PaletteItem::Snippet(snippet) => cx.emit(QuickConnectEvent::RunSnippet(snippet)),
@@ -384,6 +412,7 @@ impl Render for QuickConnectPalette {
                 PaletteItem::DirectSsh(_) | PaletteItem::SavedHost(_) => {
                     language.text("HOSTS", "主机")
                 }
+                PaletteItem::RecentTarget(_) => language.text("RECENT", "最近连接"),
                 PaletteItem::Snippet(_) => language.text("SNIPPETS", "命令片段"),
                 PaletteItem::NewLocalTab
                 | PaletteItem::NewWindow
@@ -446,6 +475,14 @@ impl Render for QuickConnectPalette {
                     host.name.clone(),
                     host.endpoint(),
                     (!host.group.is_empty()).then(|| host.group.clone()),
+                ),
+                PaletteItem::RecentTarget(host) => (
+                    host.icon.icon(),
+                    host.name.clone(),
+                    language
+                        .text("Reconnect without saving the host", "重新连接，不保存为主机")
+                        .to_owned(),
+                    Some("SSH".to_owned()),
                 ),
                 PaletteItem::Snippet(snippet) => (
                     Icon::Code,
@@ -964,6 +1001,53 @@ mod tests {
         assert_eq!(hosts(search.items(query, &settings)), expected);
         assert!(hosts(search.items("production unknown", &settings)).is_empty());
         assert_eq!(hosts(search.items("", &settings)), expected);
+    }
+
+    #[test]
+    fn recent_targets_are_offered_unless_the_query_already_is_that_target() {
+        use super::{PaletteItem, PaletteSearch, Settings};
+
+        let settings = Settings {
+            recent_connections: vec![
+                "deploy@prod.example.com:2222".into(),
+                "ops@[2001:db8::1]:2200".into(),
+                "not a target".into(),
+            ],
+            ..Settings::default()
+        };
+        let mut search = PaletteSearch::new(0, &settings);
+        fn recents<'a>(items: &'a [PaletteItem]) -> Vec<&'a str> {
+            items
+                .iter()
+                .filter_map(|item| match item {
+                    PaletteItem::RecentTarget(host) => Some(host.name.as_str()),
+                    _ => None,
+                })
+                .collect()
+        }
+        fn has_direct(items: &[PaletteItem]) -> bool {
+            items
+                .iter()
+                .any(|item| matches!(item, PaletteItem::DirectSsh(_)))
+        }
+
+        // An empty query offers every parseable recent target, most recent first.
+        let items = search.items("", &settings);
+        assert_eq!(
+            recents(items),
+            ["deploy@prod.example.com:2222", "ops@[2001:db8::1]:2200"]
+        );
+        assert!(!has_direct(items));
+        // Part of a target narrows the list...
+        assert_eq!(
+            recents(search.items("prod 2222", &settings)),
+            ["deploy@prod.example.com:2222"]
+        );
+        assert!(recents(search.items("nothing-matches", &settings)).is_empty());
+        // ...and the exact target is offered once, as a direct connection.
+        let items = search.items("deploy@prod.example.com:2222", &settings);
+        assert!(has_direct(items));
+        assert!(recents(items).is_empty());
     }
 
     #[test]

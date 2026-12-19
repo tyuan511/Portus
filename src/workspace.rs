@@ -111,6 +111,8 @@ pub struct Workspace {
     new_tab_menu_open: bool,
     new_tab_menu_pos: Option<Point<Pixels>>,
     tools_menu_open: bool,
+    /// Shown on a fresh profile until the first keystroke.
+    first_run_hint: bool,
     right_drawer: Option<RightDrawer>,
     docker_filter: DockerFilter,
     docker_logs: Option<DockerLogsState>,
@@ -714,6 +716,7 @@ impl Workspace {
             new_tab_menu_open: false,
             new_tab_menu_pos: None,
             tools_menu_open: false,
+            first_run_hint: false,
             right_drawer: None,
             docker_filter: DockerFilter::All,
             docker_logs: None,
@@ -734,6 +737,15 @@ impl Workspace {
             _file_drawer_events: None,
             _window_bounds: window_bounds,
         };
+        // A profile with no hosts and no saved session has just been created:
+        // its first window opens on an empty terminal, so point at the way in.
+        this.first_run_hint = is_primary
+            && this.settings.read(cx).current.hosts.is_empty()
+            && this
+                .settings
+                .read(cx)
+                .config_dir()
+                .is_none_or(|dir| SavedSession::load_from_dir(dir).is_none());
         if is_primary {
             this.restore_session(window, cx);
         }
@@ -1288,16 +1300,23 @@ impl Workspace {
 
     fn connect_host(&mut self, host: HostProfile, window: &mut Window, cx: &mut Context<Self>) {
         let (resolved, route) = SshRoute::prepare(&host, &self.settings.read(cx).current);
-        if host.id > 0 {
+        {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
             let target_id = host.id;
+            // Targets typed into Quick Connect are remembered so the palette
+            // and the new-tab menu can offer them again.
+            let ad_hoc = (host.id == 0 && host.protocol == HostProtocol::Ssh)
+                .then(|| host.quick_connect_target());
             let _ = self.settings.update(cx, |store, cx| {
                 let _ = store.update(|s| {
                     if let Some(h) = s.hosts.iter_mut().find(|h| h.id == target_id) {
                         h.last_connected = Some(now);
+                    }
+                    if let Some(target) = ad_hoc {
+                        s.remember_connection(target);
                     }
                 });
                 cx.notify();
@@ -3131,7 +3150,15 @@ impl Render for Workspace {
                 ))
                 .flex()
                 .overflow_hidden()
-                .child(panes_area);
+                .child(panes_area)
+                .children(
+                    (self.first_run_hint
+                        && self.tabs.len() == 1
+                        && active_term
+                            .as_ref()
+                            .is_some_and(|t| t.read(cx).host_profile().is_none()))
+                    .then(|| self.first_run_hint(colors, cx)),
+                );
 
             let drawer_content = match self.right_drawer {
                 Some(RightDrawer::Files) => {
@@ -3201,6 +3228,10 @@ impl Render for Workspace {
         let mut root = div()
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if this.first_run_hint {
+                    this.first_run_hint = false;
+                    cx.notify();
+                }
                 if event.keystroke.key == "escape"
                     && (this.tab_context_menu.is_some()
                         || this.new_tab_menu_open
