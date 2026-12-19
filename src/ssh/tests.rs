@@ -1006,3 +1006,115 @@ fn channel_exit_tracker_distinguishes_clean_exit_from_drop_and_terminate() {
     let _ = local_terminate.on_channel_msg(Some(&ChannelMsg::Close));
     assert!(!local_terminate.is_clean_remote_exit());
 }
+
+/// Opt-in end-to-end check against a local sshd. It records host keys in
+/// `$HOME/.ssh/known_hosts` and installs `$HOME/.ssh/id_ed25519`, so point
+/// HOME at a scratch directory and start a server that accepts both keys:
+///
+/// ```sh
+/// PORTUS_SSHD_E2E_PORT=2299 PORTUS_SSHD_E2E_IDENTITY=/tmp/plain \
+/// PORTUS_SSHD_E2E_ENCRYPTED_KEY=/tmp/encrypted \
+/// HOME=$(mktemp -d) cargo test sshd_ -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "opt-in local sshd check; see the test for the required environment"]
+fn sshd_host_key_policy_and_default_key_prompts_end_to_end_when_enabled() {
+    let Ok(port) = std::env::var("PORTUS_SSHD_E2E_PORT") else {
+        return;
+    };
+    let port: u16 = port.parse().expect("invalid PORTUS_SSHD_E2E_PORT");
+    let identity = std::env::var("PORTUS_SSHD_E2E_IDENTITY").expect("PORTUS_SSHD_E2E_IDENTITY");
+    let encrypted = std::env::var("PORTUS_SSHD_E2E_ENCRYPTED_KEY")
+        .expect("PORTUS_SSHD_E2E_ENCRYPTED_KEY");
+    let user = std::env::var("USER").expect("USER");
+
+    let ssh_dir = dirs::home_dir().expect("home directory").join(".ssh");
+    let known_hosts = ssh_dir.join("known_hosts");
+    std::fs::create_dir_all(&ssh_dir).unwrap();
+    std::fs::copy(&encrypted, ssh_dir.join("id_ed25519")).unwrap();
+    let forget_known_hosts = || drop(std::fs::remove_file(&known_hosts));
+
+    // Connects once and returns the error, if any, plus the prompts that were raised.
+    let connect = |policy,
+                   host_answer: Option<&'static str>,
+                   identity: &str,
+                   passphrase: &'static str| {
+        runtime().block_on(async {
+            let settings = Settings {
+                host_key_policy: policy,
+                ..Settings::default()
+            };
+            let mut host = sample_host(1, "e2e", "127.0.0.1", &user, port);
+            host.identity_file = identity.to_owned();
+            let (host, route) = SshRoute::prepare(&host, &settings);
+            let (events, event_rx) = async_channel::unbounded();
+            let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let log = Arc::clone(&asked);
+            let responder = runtime().spawn(async move {
+                while let Ok(event) = event_rx.recv().await {
+                    let SshUiEvent::Prompt(prompt) = event else {
+                        continue;
+                    };
+                    let answer = {
+                        let mut log = log.lock().unwrap();
+                        match &prompt.kind {
+                            SshPromptKind::HostKey { .. } => {
+                                log.push("host key");
+                                host_answer.map(str::to_owned)
+                            }
+                            SshPromptKind::Passphrase { .. } => {
+                                log.push("passphrase");
+                                Some(passphrase.to_owned())
+                            }
+                            _ => None,
+                        }
+                    };
+                    let _ = prompt.reply.send(answer);
+                }
+            });
+            let result = match connect_target_with_forwarding(&host, &route, &events, None).await {
+                Ok(session) => {
+                    runtime().spawn(async move {
+                        let _ = session.disconnect(Disconnect::ByApplication, "", "en").await;
+                    });
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            };
+            responder.abort();
+            let asked = asked.lock().unwrap().clone();
+            (result, asked)
+        })
+    };
+
+    forget_known_hosts();
+    let (strict, _) = connect(HostKeyPolicy::Strict, None, &identity, "");
+    let strict = strict.unwrap_err();
+    assert!(strict.contains("Strict") && strict.contains("SHA256:"), "{strict}");
+    let (declined, _) = connect(HostKeyPolicy::Ask, Some("no"), &identity, "");
+    assert!(declined.unwrap_err().contains("rejected"));
+    assert!(!known_hosts.exists(), "refusals must not record keys");
+
+    let (trusted, asked) = connect(HostKeyPolicy::Ask, Some("trust"), &identity, "");
+    assert!(trusted.is_ok(), "{trusted:?}");
+    assert_eq!(asked, ["host key"]);
+    assert!(known_hosts.is_file());
+    let (known, asked) = connect(HostKeyPolicy::Strict, None, &identity, "");
+    assert!(known.is_ok(), "a recorded key is trusted without prompting");
+    assert!(asked.is_empty(), "{asked:?}");
+
+    forget_known_hosts();
+    let (accepted, asked) = connect(HostKeyPolicy::Accept, None, &identity, "");
+    assert!(accepted.is_ok());
+    assert!(asked.is_empty(), "Accept never prompts: {asked:?}");
+    assert!(known_hosts.is_file(), "Accept records the key on first use");
+
+    // Without an explicit identity the encrypted default key is used once its
+    // passphrase has been requested, like OpenSSH does.
+    let (wrong, asked) = connect(HostKeyPolicy::Strict, None, "", "wrong-passphrase");
+    assert!(wrong.is_err(), "a wrong passphrase must not authenticate");
+    assert_eq!(asked, ["passphrase"]);
+    let (right, asked) = connect(HostKeyPolicy::Strict, None, "", "secret-pass");
+    assert!(right.is_ok(), "{}", right.clone().err().unwrap_or_default());
+    assert_eq!(asked, ["passphrase"]);
+}
