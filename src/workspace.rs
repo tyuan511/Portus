@@ -476,12 +476,22 @@ impl Workspace {
 
                 if auto_check_updates {
                     let updater_bg = Arc::clone(&updater);
-                    let delay = cx
-                        .background_executor()
-                        .timer(std::time::Duration::from_secs(3));
-                    cx.background_spawn(async move {
-                        delay.await;
-                        updater_bg.check_for_updates(true);
+                    let settings_weak = settings.downgrade();
+                    cx.spawn(async move |_ws, cx| {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_secs(3))
+                            .await;
+                        loop {
+                            let enabled = settings_weak
+                                .read_with(cx, |s, _| s.current.auto_check_updates)
+                                .unwrap_or(false);
+                            if enabled {
+                                updater_bg.check_for_updates(true);
+                            }
+                            cx.background_executor()
+                                .timer(std::time::Duration::from_secs(6 * 3600))
+                                .await;
+                        }
                     })
                     .detach();
                 }

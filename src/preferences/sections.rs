@@ -1644,10 +1644,28 @@ impl Preferences {
                 } else {
                     language.text("View Release", "前往发布页")
                 };
-                primary_button("pref-download-update", None, label, colors)
-                    .on_click(cx.listener(move |this, _, _, _| {
-                        this.updater.download_and_prepare(release_click.clone());
-                    }))
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        secondary_button(
+                            "pref-recheck-updates",
+                            Some(Icon::Refresh),
+                            language.text("Check Again", "重新检查"),
+                            colors,
+                        )
+                        .on_click(cx.listener(|this, _, _, _| {
+                            this.updater.check_for_updates(false);
+                        })),
+                    )
+                    .child(
+                        primary_button("pref-download-update", None, label, colors).on_click(
+                            cx.listener(move |this, _, _, _| {
+                                this.updater.download_and_prepare(release_click.clone());
+                            }),
+                        ),
+                    )
                     .into_any_element()
             }
             UpdateStatus::Downloading { .. } => secondary_button(
@@ -1667,30 +1685,64 @@ impl Preferences {
                 colors,
             )
             .into_any_element(),
-            UpdateStatus::ReadyToRestart { .. } => primary_button(
-                "pref-restart-update",
-                None,
-                language.text("Restart to Update", "重启并安装"),
-                colors,
-            )
-            .on_click(cx.listener(|_, _, _, cx| {
-                cx.emit(PreferencesEvent::RestartToUpdate);
-            }))
-            .into_any_element(),
+            UpdateStatus::ReadyToRestart { .. } => div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    secondary_button(
+                        "pref-recheck-updates-staged",
+                        Some(Icon::Refresh),
+                        language.text("Check Again", "重新检查"),
+                        colors,
+                    )
+                    .on_click(cx.listener(|this, _, _, _| {
+                        this.updater.check_for_updates(false);
+                    })),
+                )
+                .child(
+                    primary_button(
+                        "pref-restart-update",
+                        None,
+                        language.text("Restart to Update", "重启并安装"),
+                        colors,
+                    )
+                    .on_click(cx.listener(|_, _, _, cx| {
+                        cx.emit(PreferencesEvent::RestartToUpdate);
+                    })),
+                )
+                .into_any_element(),
             UpdateStatus::DownloadedInstaller { installer_path, .. } => {
                 let path = installer_path.clone();
-                primary_button(
-                    "pref-open-installer",
-                    None,
-                    language.text("Open Installer", "打开安装包"),
-                    colors,
-                )
-                .on_click(cx.listener(move |_, _, window, cx| {
-                    if let Err(err) = open_external_path(&path) {
-                        crate::notify::error(err, window, cx);
-                    }
-                }))
-                .into_any_element()
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        secondary_button(
+                            "pref-recheck-updates-installer",
+                            Some(Icon::Refresh),
+                            language.text("Check Again", "重新检查"),
+                            colors,
+                        )
+                        .on_click(cx.listener(|this, _, _, _| {
+                            this.updater.check_for_updates(false);
+                        })),
+                    )
+                    .child(
+                        primary_button(
+                            "pref-open-installer",
+                            None,
+                            language.text("Open Installer", "打开安装包"),
+                            colors,
+                        )
+                        .on_click(cx.listener(move |_, _, window, cx| {
+                            if let Err(err) = open_external_path(&path) {
+                                crate::notify::error(err, window, cx);
+                            }
+                        })),
+                    )
+                    .into_any_element()
             }
         };
 

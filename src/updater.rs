@@ -273,14 +273,131 @@ impl ReleaseAsset {
 
 pub struct UpdateManager {
     status: Mutex<UpdateStatus>,
+    checking: Arc<AtomicBool>,
     ui_tx: Option<async_channel::Sender<UpdateUiEvent>>,
     cancel_download: Arc<AtomicBool>,
+}
+
+struct CheckingGuard(Arc<AtomicBool>);
+
+impl Drop for CheckingGuard {
+    fn drop(&mut self) {
+        self.0.store(false, AtomicOrdering::SeqCst);
+    }
+}
+
+fn release_version(status: &UpdateStatus) -> Option<Version> {
+    let tag = match status {
+        UpdateStatus::Available(r)
+        | UpdateStatus::Downloading { release: r, .. }
+        | UpdateStatus::Preparing { release: r }
+        | UpdateStatus::ReadyToRestart { release: r, .. }
+        | UpdateStatus::DownloadedInstaller { release: r, .. } => &r.tag_name,
+        _ => return None,
+    };
+    Version::parse(tag)
+}
+
+fn staging_root_of(status: &UpdateStatus) -> Option<PathBuf> {
+    match status {
+        UpdateStatus::ReadyToRestart { staging_root, .. } => Some(staging_root.clone()),
+        _ => None,
+    }
+}
+
+#[derive(Debug)]
+enum CheckTransition {
+    Update {
+        next: UpdateStatus,
+        event: UpdateUiEvent,
+        cleanup_staging: Option<PathBuf>,
+    },
+    KeepExisting {
+        event: Option<UpdateUiEvent>,
+    },
+}
+
+fn resolve_check_result(
+    previous: &UpdateStatus,
+    current: &Version,
+    result: Result<Option<ReleaseInfo>, String>,
+    silent: bool,
+) -> CheckTransition {
+    match result {
+        Ok(Some(release)) => {
+            let latest = Version::parse(&release.tag_name);
+            if let Some(latest_ver) = latest.filter(|v| v > current) {
+                let prev_ver = release_version(previous);
+                if prev_ver.as_ref() == Some(&latest_ver) {
+                    // Upgrade an advisory Available entry if an official verified asset arrived.
+                    if let UpdateStatus::Available(prev_release) = previous
+                        && prev_release.asset.is_none()
+                        && release.asset.is_some()
+                    {
+                        return CheckTransition::Update {
+                            next: UpdateStatus::Available(release.clone()),
+                            event: UpdateUiEvent::UpdateFound { release, silent },
+                            cleanup_staging: None,
+                        };
+                    }
+                    let event = (!silent).then_some(UpdateUiEvent::UpdateFound { release, silent });
+                    return CheckTransition::KeepExisting { event };
+                }
+                // Either no pending update, or a newer version (e.g. v0.5.0 -> v0.6.0) appeared.
+                CheckTransition::Update {
+                    next: UpdateStatus::Available(release.clone()),
+                    event: UpdateUiEvent::UpdateFound { release, silent },
+                    cleanup_staging: staging_root_of(previous),
+                }
+            } else {
+                CheckTransition::Update {
+                    next: UpdateStatus::UpToDate,
+                    event: UpdateUiEvent::UpToDate { silent },
+                    cleanup_staging: staging_root_of(previous),
+                }
+            }
+        }
+        Ok(None) => CheckTransition::Update {
+            next: UpdateStatus::UpToDate,
+            event: UpdateUiEvent::UpToDate { silent },
+            cleanup_staging: staging_root_of(previous),
+        },
+        Err(err) => {
+            if previous.has_pending_update() {
+                CheckTransition::KeepExisting {
+                    event: Some(UpdateUiEvent::CheckFailed {
+                        message: err,
+                        silent,
+                    }),
+                }
+            } else if silent {
+                CheckTransition::Update {
+                    next: UpdateStatus::Idle,
+                    event: UpdateUiEvent::CheckFailed {
+                        message: err,
+                        silent: true,
+                    },
+                    cleanup_staging: None,
+                }
+            } else {
+                CheckTransition::Update {
+                    next: UpdateStatus::Error(err.clone()),
+                    event: UpdateUiEvent::CheckFailed {
+                        message: err,
+                        silent: false,
+                    },
+                    cleanup_staging: None,
+                }
+            }
+        }
+    }
 }
 
 impl UpdateManager {
     pub fn new(ui_tx: Option<async_channel::Sender<UpdateUiEvent>>) -> Arc<Self> {
         Arc::new(Self {
             status: Mutex::new(UpdateStatus::Idle),
+            checking: Arc::new(AtomicBool::new(false)),
             ui_tx,
             cancel_download: Arc::new(AtomicBool::new(false)),
         })
@@ -302,57 +419,75 @@ impl UpdateManager {
     }
 
     pub fn check_for_updates(self: &Arc<Self>, silent: bool) {
+        if self
+            .checking
+            .compare_exchange(false, true, AtomicOrdering::SeqCst, AtomicOrdering::SeqCst)
+            .is_err()
         {
+            return;
+        }
+        let checking_guard = CheckingGuard(Arc::clone(&self.checking));
+        let has_pending = {
             let mut guard = self.status.lock().unwrap();
-            if guard.is_busy() {
+            if matches!(
+                *guard,
+                UpdateStatus::Downloading { .. } | UpdateStatus::Preparing { .. }
+            ) {
                 return;
             }
-            if !silent || matches!(*guard, UpdateStatus::Idle | UpdateStatus::Error(_)) {
-                *guard = UpdateStatus::Checking;
-            } else {
-                // Keep existing state if silent check is triggered while already UpToDate/Available.
-                if matches!(*guard, UpdateStatus::Available(_) | UpdateStatus::ReadyToRestart { .. }) {
-                    return;
-                }
+            let pending = guard.has_pending_update();
+            // Only show the `Checking` spinner when nothing actionable is already displayed;
+            // re-checks over `Available` / `ReadyToRestart` / `DownloadedInstaller` run in the
+            // background so the user never loses a ready update if a check fails transiently.
+            if !pending {
                 *guard = UpdateStatus::Checking;
             }
+            pending
+        };
+        if !has_pending {
+            self.emit(UpdateUiEvent::Changed);
         }
-        self.emit(UpdateUiEvent::Changed);
 
         let manager = Arc::clone(self);
-        std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("portus-update-check".into())
             .spawn(move || {
-                match fetch_latest_release() {
-                    Ok(Some(release)) => {
-                        let current = Version::current();
-                        let latest = Version::parse(&release.tag_name);
-                        if latest.is_some_and(|v| v > current) {
-                            manager.set_status(UpdateStatus::Available(release.clone()));
-                            manager.emit(UpdateUiEvent::UpdateFound { release, silent });
-                        } else {
-                            manager.set_status(UpdateStatus::UpToDate);
-                            manager.emit(UpdateUiEvent::UpToDate { silent });
+                let _guard = checking_guard;
+                let result = fetch_latest_release();
+                let current = Version::current();
+                let (cleanup_staging, event_opt, changed) = {
+                    let mut guard = manager.status.lock().unwrap();
+                    if matches!(
+                        *guard,
+                        UpdateStatus::Downloading { .. } | UpdateStatus::Preparing { .. }
+                    ) {
+                        return;
+                    }
+                    match resolve_check_result(&guard, &current, result, silent) {
+                        CheckTransition::Update {
+                            next,
+                            event,
+                            cleanup_staging,
+                        } => {
+                            *guard = next;
+                            (cleanup_staging, Some(event), true)
                         }
+                        CheckTransition::KeepExisting { event } => (None, event, false),
                     }
-                    Ok(None) => {
-                        manager.set_status(UpdateStatus::UpToDate);
-                        manager.emit(UpdateUiEvent::UpToDate { silent });
-                    }
-                    Err(err) => {
-                        if silent {
-                            manager.set_status(UpdateStatus::Idle);
-                        } else {
-                            manager.set_status(UpdateStatus::Error(err.clone()));
-                        }
-                        manager.emit(UpdateUiEvent::CheckFailed {
-                            message: err,
-                            silent,
-                        });
-                    }
+                };
+                if let Some(dir) = cleanup_staging {
+                    let _ = fs::remove_dir_all(&dir);
                 }
-            })
-            .ok();
+                if changed {
+                    manager.emit(UpdateUiEvent::Changed);
+                }
+                if let Some(event) = event_opt {
+                    manager.emit(event);
+                }
+            });
+        if spawned.is_err() && !has_pending {
+            self.set_status(UpdateStatus::Idle);
+        }
     }
 
     pub fn download_and_prepare(self: &Arc<Self>, release: ReleaseInfo) {
@@ -381,6 +516,25 @@ impl UpdateManager {
         std::thread::Builder::new()
             .name("portus-update-download".into())
             .spawn(move || {
+                // Re-check before downloading so a stale cached banner (e.g. v0.5.0)
+                // automatically upgrades straight to the newest official release (v0.6.0).
+                let (release, asset) = match fetch_latest_release() {
+                    Ok(Some(latest))
+                        if Version::parse(&latest.tag_name)
+                            .zip(Version::parse(&release.tag_name))
+                            .is_some_and(|(l, r)| l > r)
+                            && latest.asset.is_some() =>
+                    {
+                        let latest_asset = latest.asset.clone().expect("checked is_some");
+                        manager.set_status(UpdateStatus::Downloading {
+                            release: latest.clone(),
+                            downloaded: 0,
+                            total: latest_asset.size,
+                        });
+                        (latest, latest_asset)
+                    }
+                    _ => (release, asset),
+                };
                 let result = download_and_stage_asset(&manager, &release, &asset, &cancel_flag);
                 match result {
                     Ok(StageOutcome::Cancelled) => {
@@ -614,6 +768,7 @@ fn fetch_release_from_api(
         url,
         &[
             ("Accept", "application/vnd.github+json, application/json"),
+            ("Cache-Control", "no-cache"),
             ("X-GitHub-Api-Version", "2022-11-28"),
         ],
         connect_timeout_secs,
@@ -653,8 +808,9 @@ fn apply_mirror_routes(release: &mut ReleaseInfo, preferred_mirror: Option<&str>
         }
     }
 
-    if preferred_mirror.is_some() && !ordered_mirrors.is_empty() {
-        // When GitHub connectivity is poor, try the working mirror first and keep direct as last fallback.
+    if !ordered_mirrors.is_empty() {
+        // Default to mirror-first for fast downloads; keep direct GitHub as the last fallback.
+        // Every downloaded artifact is still verified against the official GitHub SHA-256.
         let direct = asset.download_url.clone();
         asset.download_url = ordered_mirrors.remove(0);
         ordered_mirrors.push(direct);
@@ -693,7 +849,7 @@ fn fetch_via_mirrors(
             let proxied = mirror_prefixed_url(mirror, target);
             if let Ok((status, body)) = request(
                 &proxied,
-                &[("Accept", "application/json")],
+                &[("Accept", "application/json"), ("Cache-Control", "no-cache")],
                 MIRROR_CONNECT_TIMEOUT_SECS,
                 MIRROR_MAX_TIME_SECS,
             ) && (200..300).contains(&status)
@@ -713,7 +869,7 @@ fn fetch_latest_release() -> Result<Option<ReleaseInfo>, String> {
         // Alternate metadata endpoints are advisory unless GitHub confirms the release.
         let (status, body) = curl_get_text(
             &custom_url,
-            &[("Accept", "application/json")],
+            &[("Accept", "application/json"), ("Cache-Control", "no-cache")],
             MIRROR_CONNECT_TIMEOUT_SECS,
             MIRROR_MAX_TIME_SECS,
         )?;
@@ -726,23 +882,18 @@ fn fetch_latest_release() -> Result<Option<ReleaseInfo>, String> {
     fetch_standard_release(curl_get_text, &repo, mirror_preference())
 }
 
-fn fetch_standard_release(
+fn fetch_direct_official_release(
     request: MetadataRequest,
     repo: &str,
-    pref: MirrorPreference,
+    preferred_mirror: Option<&str>,
+    allow_mirrors: bool,
 ) -> Result<Option<ReleaseInfo>, String> {
-    validate_update_repo(repo)?;
     let manifest_url = latest_manifest_url(repo);
     let api_url = github_latest_release_url(repo);
-    let allow_mirrors = pref != MirrorPreference::DirectOnly;
-    let preferred_mirror = match &pref {
-        MirrorPreference::Custom(url) => Some(url.as_str()),
-        _ => None,
-    };
 
     if let Ok((status, body)) = request(
         &manifest_url,
-        &[("Accept", "application/json")],
+        &[("Accept", "application/json"), ("Cache-Control", "no-cache")],
         DIRECT_CONNECT_TIMEOUT_SECS,
         DIRECT_MAX_TIME_SECS,
     ) && (200..300).contains(&status)
@@ -753,7 +904,7 @@ fn fetch_standard_release(
         return Ok(Some(release));
     }
 
-    // The releases CDN and the API use different hosts; try both before mirrors.
+    // The releases CDN and the API use different hosts; try both.
     match fetch_release_from_api(
         request,
         &api_url,
@@ -766,12 +917,57 @@ fn fetch_standard_release(
             apply_mirror_routes(&mut release, preferred_mirror, allow_mirrors);
             Ok(Some(release))
         }
-        Err(err) if !allow_mirrors => Err(err),
-        Ok(None) if !allow_mirrors => Err("GitHub did not return a published release.".to_owned()),
-        _ => match preferred_mirror {
+        Ok(None) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+fn fetch_standard_release(
+    request: MetadataRequest,
+    repo: &str,
+    pref: MirrorPreference,
+) -> Result<Option<ReleaseInfo>, String> {
+    validate_update_repo(repo)?;
+    let allow_mirrors = pref != MirrorPreference::DirectOnly;
+    let preferred_mirror = match &pref {
+        MirrorPreference::Custom(url) => Some(url.as_str()),
+        _ => None,
+    };
+
+    if allow_mirrors {
+        let mirror_hint = match preferred_mirror {
             Some(mirror) => fetch_via_mirrors(request, repo, &[mirror]),
             None => fetch_via_mirrors(request, repo, CHINA_GITHUB_MIRRORS),
-        },
+        }
+        .ok()
+        .flatten();
+        // Still confirm with GitHub to authorize the SHA-256 asset (with mirror-first
+        // download URLs). If GitHub is unreachable or slower than the mirror hint, fall
+        // back to the advisory mirror release so users are notified promptly.
+        return match fetch_direct_official_release(request, repo, preferred_mirror, allow_mirrors) {
+            Ok(Some(release)) => {
+                if let Some(hint) = mirror_hint
+                    && Version::parse(&hint.tag_name)
+                        .zip(Version::parse(&release.tag_name))
+                        .is_some_and(|(m, g)| m > g)
+                {
+                    Ok(Some(hint))
+                } else {
+                    Ok(Some(release))
+                }
+            }
+            Ok(None) => Ok(mirror_hint),
+            Err(err) => match mirror_hint {
+                Some(hint) => Ok(Some(hint)),
+                None => Err(err),
+            },
+        };
+    }
+
+    match fetch_direct_official_release(request, repo, preferred_mirror, false) {
+        Ok(Some(release)) => Ok(Some(release)),
+        Ok(None) => Err("GitHub did not return a published release.".to_owned()),
+        Err(err) => Err(err),
     }
 }
 
@@ -1474,7 +1670,10 @@ mod tests {
     #[test]
     fn tries_direct_api_when_manifest_times_out() {
         let request: MetadataRequest = |url, _, _, _| {
-            if url.starts_with("https://github.com/") {
+            if url.starts_with("https://github.com/")
+                || url.starts_with("https://ghfast.top/")
+                || url.starts_with("https://gh-proxy.com/")
+            {
                 Err("Timed out".to_owned())
             } else {
                 assert!(url.starts_with("https://api.github.com/"));
@@ -1598,13 +1797,33 @@ mod tests {
             }),
         };
 
-        apply_mirror_routes(&mut release, Some("https://ghfast.top"), true);
-        let mirror_candidates = build_download_candidates(release.asset.as_ref().unwrap());
+        apply_mirror_routes(&mut release, None, true);
+        let default_candidates = build_download_candidates(release.asset.as_ref().unwrap());
         assert_eq!(
-            mirror_candidates,
+            default_candidates,
             vec![
                 format!("https://ghfast.top/{direct_url}"),
                 format!("https://gh-proxy.com/{direct_url}"),
+                direct_url.to_owned(),
+            ]
+        );
+
+        let mut custom_release = ReleaseInfo {
+            asset: Some(ReleaseAsset {
+                name: "Portus-v0.2.4-macos-arm64.dmg".into(),
+                download_url: direct_url.into(),
+                size: 100,
+                sha256: Some("a".repeat(64)),
+                mirror_urls: Vec::new(),
+            }),
+            ..release.clone()
+        };
+        apply_mirror_routes(&mut custom_release, Some("https://gh-proxy.com"), true);
+        assert_eq!(
+            build_download_candidates(custom_release.asset.as_ref().unwrap()),
+            vec![
+                format!("https://gh-proxy.com/{direct_url}"),
+                format!("https://ghfast.top/{direct_url}"),
                 direct_url.to_owned(),
             ]
         );
@@ -1619,15 +1838,10 @@ mod tests {
             }),
             ..release
         };
-        apply_mirror_routes(&mut direct_release, None, true);
-        let direct_candidates = build_download_candidates(direct_release.asset.as_ref().unwrap());
+        apply_mirror_routes(&mut direct_release, None, false);
         assert_eq!(
-            direct_candidates,
-            vec![
-                direct_url.to_owned(),
-                format!("https://ghfast.top/{direct_url}"),
-                format!("https://gh-proxy.com/{direct_url}"),
-            ]
+            build_download_candidates(direct_release.asset.as_ref().unwrap()),
+            vec![direct_url.to_owned()]
         );
     }
 
@@ -1657,5 +1871,111 @@ mod tests {
         assert_eq!(format_bytes(512), "512 B");
         assert_eq!(format_bytes(2048), "2 KB");
         assert_eq!(format_bytes(15 * 1024 * 1024), "15.0 MB");
+    }
+
+    #[test]
+    fn recheck_upgrades_pending_older_release_and_cleans_stale_staging() {
+        fn sample_release(tag: &str, with_asset: bool) -> ReleaseInfo {
+            let ver = tag.trim_start_matches('v').to_owned();
+            ReleaseInfo {
+                tag_name: tag.to_owned(),
+                version: ver,
+                name: format!("Portus {tag}"),
+                notes: String::new(),
+                html_url: format!("https://github.com/tyuan511/Portus/releases/tag/{tag}"),
+                published_at: None,
+                asset: with_asset.then(|| ReleaseAsset {
+                    name: format!("Portus-{tag}-macos-arm64.dmg"),
+                    download_url: format!(
+                        "https://github.com/tyuan511/Portus/releases/download/{tag}/Portus-{tag}-macos-arm64.dmg"
+                    ),
+                    size: 100,
+                    sha256: Some("a".repeat(64)),
+                    mirror_urls: Vec::new(),
+                }),
+            }
+        }
+
+        let current = Version::parse("0.4.1").unwrap();
+        let v050 = sample_release("v0.5.0", true);
+        let v060 = sample_release("v0.6.0", true);
+        let staging_old = PathBuf::from("/tmp/portus-stale-050");
+
+        // Silent check over Available(v0.5.0) upgrades to Available(v0.6.0).
+        match resolve_check_result(
+            &UpdateStatus::Available(v050.clone()),
+            &current,
+            Ok(Some(v060.clone())),
+            true,
+        ) {
+            CheckTransition::Update {
+                next: UpdateStatus::Available(r),
+                event: UpdateUiEvent::UpdateFound { release, silent: true },
+                cleanup_staging: None,
+            } => {
+                assert_eq!(r.tag_name, "v0.6.0");
+                assert_eq!(release.tag_name, "v0.6.0");
+            }
+            other => panic!("unexpected transition: {other:?}"),
+        }
+
+        // Silent check over ReadyToRestart(v0.5.0) upgrades to v0.6.0 and schedules cleanup.
+        let staged = UpdateStatus::ReadyToRestart {
+            release: v050.clone(),
+            staged_app: staging_old.join("Portus.app"),
+            target_app: PathBuf::from("/Applications/Portus.app"),
+            staging_root: staging_old.clone(),
+        };
+        match resolve_check_result(&staged, &current, Ok(Some(v060.clone())), true) {
+            CheckTransition::Update {
+                next: UpdateStatus::Available(r),
+                cleanup_staging,
+                ..
+            } => {
+                assert_eq!(r.tag_name, "v0.6.0");
+                assert_eq!(cleanup_staging, Some(staging_old.clone()));
+            }
+            other => panic!("unexpected transition: {other:?}"),
+        }
+
+        // Silent check finding the same version keeps the staged ReadyToRestart installer intact.
+        let staged_060 = UpdateStatus::ReadyToRestart {
+            release: v060.clone(),
+            staged_app: PathBuf::from("/tmp/s/Portus.app"),
+            target_app: PathBuf::from("/Applications/Portus.app"),
+            staging_root: PathBuf::from("/tmp/s"),
+        };
+        match resolve_check_result(&staged_060, &current, Ok(Some(v060.clone())), true) {
+            CheckTransition::KeepExisting { event: None } => {}
+            other => panic!("unexpected transition: {other:?}"),
+        }
+
+        // Network error during re-check preserves existing Available(v0.5.0).
+        match resolve_check_result(
+            &UpdateStatus::Available(v050.clone()),
+            &current,
+            Err("timeout".into()),
+            true,
+        ) {
+            CheckTransition::KeepExisting {
+                event: Some(UpdateUiEvent::CheckFailed { silent: true, .. }),
+            } => {}
+            other => panic!("unexpected transition: {other:?}"),
+        }
+
+        // Advisory mirror-only Available(v0.5.0) upgrades when official verified asset arrives.
+        let v050_mirror = sample_release("v0.5.0", false);
+        match resolve_check_result(
+            &UpdateStatus::Available(v050_mirror),
+            &current,
+            Ok(Some(v050)),
+            true,
+        ) {
+            CheckTransition::Update {
+                next: UpdateStatus::Available(r),
+                ..
+            } => assert!(r.asset.is_some()),
+            other => panic!("unexpected transition: {other:?}"),
+        }
     }
 }
