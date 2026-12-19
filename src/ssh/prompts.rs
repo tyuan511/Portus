@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::settings::{HostProfile, HostProtocol, Settings};
+use crate::settings::{HostKeyPolicy, HostProfile, HostProtocol, Settings};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct JumpTarget {
@@ -28,6 +28,7 @@ pub(crate) struct SshRoute {
     pub(super) jumps: Arc<[JumpHop]>,
     pub(crate) keep_alive_secs: u16,
     pub(crate) connect_timeout_secs: u16,
+    pub(crate) host_key_policy: HostKeyPolicy,
 }
 
 impl Default for SshRoute {
@@ -36,6 +37,7 @@ impl Default for SshRoute {
             jumps: Arc::from([]),
             keep_alive_secs: 30,
             connect_timeout_secs: 15,
+            host_key_policy: HostKeyPolicy::Ask,
         }
     }
 }
@@ -56,6 +58,7 @@ impl SshRoute {
             jumps,
             keep_alive_secs: settings.keep_alive_secs,
             connect_timeout_secs: settings.connect_timeout_secs,
+            host_key_policy: settings.host_key_policy,
         };
         (host, route)
     }

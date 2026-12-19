@@ -17,6 +17,7 @@ use crate::icons::Icon;
 use crate::settings::{
     HostProfile, HostProtocol, Language, PortForwardRule, Settings, SettingsStore, TunnelKind,
 };
+use crate::ssh::SshRoute;
 use crate::theme::Colors;
 use crate::tunnel::{TunnelEvent, TunnelHandle, start_tunnel};
 
@@ -505,9 +506,9 @@ impl TunnelsPage {
             );
             return;
         }
-        let all_hosts = current.hosts.clone();
+        let (resolved, route) = SshRoute::prepare(&host, current);
         let (tx, rx) = async_channel::unbounded::<TunnelEvent>();
-        let handle = start_tunnel(rule, host, all_hosts, tx);
+        let handle = start_tunnel(rule, resolved, route, tx);
         self.running.insert(id, (TunnelState::Starting, handle));
 
         cx.spawn_in(window, async move |view, cx| {

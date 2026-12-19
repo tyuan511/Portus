@@ -19,9 +19,10 @@ use crate::file_icons::classify_file;
 use crate::icons::Icon;
 use crate::settings::{HostProfile, SettingsStore};
 use crate::sftp::{
-    FileEntry, SftpClient, SftpEvent, SftpRequest, join_remote_path, parent_remote_path,
+    FileEntry, SftpClient, SftpEvent, SftpOptions, SftpRequest, join_remote_path,
+    parent_remote_path,
 };
-use crate::ssh::SshControl;
+use crate::ssh::{SshControl, SshRoute};
 use crate::terminal::TerminalSession;
 use crate::theme::Colors;
 
@@ -340,11 +341,15 @@ impl FileDrawer {
             window,
             cx,
         );
-        let all_hosts = self.store.read(cx).current.hosts.clone();
+        let (resolved, route, options) = {
+            let saved = &self.store.read(cx).current;
+            let (resolved, route) = SshRoute::prepare(&host, saved);
+            (resolved, route, SftpOptions::from_settings(saved))
+        };
         let (tx, rx) = async_channel::unbounded::<SftpEvent>();
         let (report_tx, report_rx) = async_channel::unbounded::<Result<String, String>>();
         self.sftp_control.clone_from(&reusable);
-        let client = SftpClient::spawn(host, all_hosts, reusable, tx, report_tx);
+        let client = SftpClient::spawn(resolved, route, reusable, options, tx, report_tx);
         self.client = Some(client);
 
         // Keep completion toasts alive independently of the drawer and its
@@ -428,6 +433,25 @@ impl FileDrawer {
             SftpEvent::Error(err) => {
                 self.prompt_sub = None;
                 crate::notify::error(err, window, cx);
+            }
+            SftpEvent::ConfirmOverwrite { destination, reply } => {
+                // Dismissing the notification drops `reply`, which skips the file.
+                let reply = std::sync::Mutex::new(Some(reply));
+                crate::notify::confirm(
+                    language.text("File Already Exists", "同名文件已存在"),
+                    format!(
+                        "{} {destination}?",
+                        language.text("Overwrite existing file", "覆盖已存在的文件")
+                    ),
+                    language.text("Overwrite", "覆盖"),
+                    move |_, _| {
+                        if let Some(reply) = reply.lock().unwrap().take() {
+                            let _ = reply.send(true);
+                        }
+                    },
+                    window,
+                    cx,
+                );
             }
             SftpEvent::Disconnected => {
                 self.connected = false;

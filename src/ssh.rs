@@ -3,21 +3,21 @@ mod relay;
 mod telemetry;
 
 use std::borrow::Cow;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use async_channel::Sender;
 use gpui_terminal::{ExitReport, GridSize, TerminalSink, Transport};
-use russh::keys::known_hosts::{check_known_hosts, learn_known_hosts};
+use russh::keys::known_hosts::{check_known_hosts_path, learn_known_hosts_path};
 use russh::keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate, load_secret_key};
 use russh::{ChannelMsg, Disconnect, client};
 use russh_sftp::client::SftpSession;
 use tokio::runtime::Runtime;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 
-use crate::settings::{HostProfile, Settings};
+use crate::settings::{HostKeyPolicy, HostProfile, Settings};
 
 #[allow(unused_imports)]
 pub(crate) use prompts::{SshRoute, expand_tilde, supports_sftp};
@@ -390,7 +390,80 @@ pub(crate) struct ClientHandler {
     port: u16,
     events: Sender<SshUiEvent>,
     key_error: Arc<Mutex<Option<String>>>,
+    host_key_policy: HostKeyPolicy,
+    /// `None` when no home directory exists: every key is then unknown and
+    /// nothing is recorded.
+    known_hosts: Option<PathBuf>,
     forwarded_tx: Option<mpsc::UnboundedSender<russh::Channel<russh::client::Msg>>>,
+}
+
+impl ClientHandler {
+    fn for_endpoint(
+        host: String,
+        port: u16,
+        events: Sender<SshUiEvent>,
+        key_error: Arc<Mutex<Option<String>>>,
+        host_key_policy: HostKeyPolicy,
+        forwarded_tx: Option<mpsc::UnboundedSender<russh::Channel<russh::client::Msg>>>,
+    ) -> Self {
+        Self {
+            host,
+            port,
+            events,
+            key_error,
+            host_key_policy,
+            known_hosts: dirs::home_dir().map(|home| home.join(".ssh").join("known_hosts")),
+            forwarded_tx,
+        }
+    }
+
+    /// Applies the host key policy to a key that is not in known_hosts yet.
+    async fn admit_unknown_key(&self, pubkey: &russh::keys::PublicKey) -> bool {
+        let fingerprint = pubkey.fingerprint(Default::default()).to_string();
+        match self.host_key_policy {
+            // Trust on first use; a *changed* key is rejected before this point.
+            HostKeyPolicy::Accept => {
+                self.learn_server_key(pubkey);
+                true
+            }
+            HostKeyPolicy::Strict => {
+                *self.key_error.lock().unwrap() = Some(format!(
+                    "Host key verification failed: {}:{} is not in known_hosts and the host key policy is Strict. Expected fingerprint {fingerprint}; add it to known_hosts or switch the policy to Ask.",
+                    self.host, self.port
+                ));
+                false
+            }
+            HostKeyPolicy::Ask => {
+                let answer = request_prompt(
+                    &self.events,
+                    SshPromptKind::HostKey {
+                        host: self.host.clone(),
+                        port: self.port,
+                        fingerprint,
+                    },
+                )
+                .await;
+                if matches!(answer.as_deref(), Some("trust" | "yes")) {
+                    self.learn_server_key(pubkey);
+                    true
+                } else {
+                    *self.key_error.lock().unwrap() = Some(format!(
+                        "Host key verification rejected for {}:{}",
+                        self.host, self.port
+                    ));
+                    false
+                }
+            }
+        }
+    }
+
+    /// Records the key for the user's OpenSSH client as well; a failed write
+    /// must not block a connection the user just approved.
+    fn learn_server_key(&self, pubkey: &russh::keys::PublicKey) {
+        if let Some(path) = &self.known_hosts {
+            let _ = learn_known_hosts_path(&self.host, self.port, pubkey, path);
+        }
+    }
 }
 
 impl client::Handler for ClientHandler {
@@ -424,32 +497,17 @@ impl client::Handler for ClientHandler {
             }
         };
 
-        match check_known_hosts(&self.host, self.port, pubkey.as_ref()) {
+        let known = self
+            .known_hosts
+            .as_ref()
+            .map_or(Ok(false), |path| {
+                check_known_hosts_path(&self.host, self.port, pubkey.as_ref(), path)
+            });
+        match known {
             Ok(true) => Ok(true),
+            // A missing or unreadable known_hosts file means "unknown".
             Ok(false) | Err(russh::keys::Error::IO(_)) => {
-                let fingerprint = pubkey.fingerprint(Default::default()).to_string();
-                let answer = request_prompt(
-                    &self.events,
-                    SshPromptKind::HostKey {
-                        host: self.host.clone(),
-                        port: self.port,
-                        fingerprint,
-                    },
-                )
-                .await;
-                if matches!(answer.as_deref(), Some("trust" | "yes")) {
-                    if let Some(home) = dirs::home_dir() {
-                        let _ = std::fs::create_dir_all(home.join(".ssh"));
-                    }
-                    let _ = learn_known_hosts(&self.host, self.port, pubkey.as_ref());
-                    Ok(true)
-                } else {
-                    *self.key_error.lock().unwrap() = Some(format!(
-                        "Host key verification rejected for {}:{}",
-                        self.host, self.port
-                    ));
-                    Ok(false)
-                }
+                Ok(self.admit_unknown_key(pubkey.as_ref()).await)
             }
             Err(russh::keys::Error::KeyChanged { line }) => {
                 *self.key_error.lock().unwrap() = Some(format!(
@@ -591,19 +649,23 @@ async fn authenticate_session(
                 .flatten();
             for name in ["id_ed25519", "id_ecdsa", "id_rsa"] {
                 let candidate = ssh_dir.join(name);
-                if candidate.is_file()
-                    && let Ok(key_pair) = load_secret_key(&candidate, None)
+                if !candidate.is_file() {
+                    continue;
+                }
+                // Like OpenSSH, ask for the passphrase of encrypted default
+                // keys instead of silently falling back to password auth.
+                let Ok(key_pair) = load_key_with_prompt(&candidate, events).await else {
+                    continue;
+                };
+                if let Ok(res) = session
+                    .authenticate_publickey(
+                        username,
+                        PrivateKeyWithHashAlg::new(Arc::new(key_pair), rsa_hash),
+                    )
+                    .await
+                    && res.success()
                 {
-                    if let Ok(res) = session
-                        .authenticate_publickey(
-                            username,
-                            PrivateKeyWithHashAlg::new(Arc::new(key_pair), rsa_hash),
-                        )
-                        .await
-                        && res.success()
-                    {
-                        return Ok(());
-                    }
+                    return Ok(());
                 }
             }
         }
@@ -665,6 +727,7 @@ async fn connect_jump_chain(
     fallback_identity: &str,
     config: &Arc<client::Config>,
     connect_timeout_secs: u16,
+    host_key_policy: HostKeyPolicy,
     events: &Sender<SshUiEvent>,
 ) -> Result<Option<(client::Handle<ClientHandler>, String)>, String> {
     let mut current_session: Option<client::Handle<ClientHandler>> = None;
@@ -676,13 +739,14 @@ async fn connect_jump_chain(
             .await;
 
         let key_error = Arc::new(Mutex::new(None));
-        let handler = ClientHandler {
-            host: jump.host.clone(),
-            port: jump.port,
-            events: events.clone(),
-            key_error: Arc::clone(&key_error),
-            forwarded_tx: None,
-        };
+        let handler = ClientHandler::for_endpoint(
+            jump.host.clone(),
+            jump.port,
+            events.clone(),
+            Arc::clone(&key_error),
+            host_key_policy,
+            None,
+        );
         let mut session = match current_session.take() {
             None => {
                 run_connect_with_timeout(
@@ -773,6 +837,7 @@ pub(crate) async fn connect_mcp_target(
             &route.jumps,
             route.keep_alive_secs,
             route.connect_timeout_secs,
+            route.host_key_policy,
             events,
             None,
         )
@@ -786,6 +851,7 @@ pub(crate) async fn connect_mcp_target(
         &resolved.identity_file,
         &config,
         route.connect_timeout_secs,
+        route.host_key_policy,
         events,
     )
     .await?
@@ -816,29 +882,32 @@ pub(crate) async fn connect_mcp_target(
     })))
 }
 
-pub(crate) async fn connect_target(
-    host: &HostProfile,
-    all_hosts: &[HostProfile],
-    events: &Sender<SshUiEvent>,
-) -> Result<client::Handle<ClientHandler>, String> {
-    connect_target_with_forwarding(host, all_hosts, events, None).await
-}
-
+/// Connects for SFTP, port forwarding, and other non-interactive uses.
+/// Honours the route resolved from settings: keychain credentials, keepalive,
+/// connect timeout, and the host key policy.
 pub(crate) async fn connect_target_with_forwarding(
     host: &HostProfile,
-    all_hosts: &[HostProfile],
+    route: &SshRoute,
     events: &Sender<SshUiEvent>,
     forwarded_tx: Option<mpsc::UnboundedSender<russh::Channel<russh::client::Msg>>>,
 ) -> Result<client::Handle<ClientHandler>, String> {
-    let jumps = resolve_jump_chain(host, all_hosts);
-    if !jumps.is_empty() && relay_command_lines(&host.jump_relay_command).next().is_some() {
+    if !route.jumps.is_empty() && relay_command_lines(&host.jump_relay_command).next().is_some() {
         return Err(
             "Jump relay commands are only supported in interactive SSH terminal sessions, not SFTP or port forwarding."
                 .into(),
         );
     }
 
-    connect_target_through(host, &jumps, 30, 15, events, forwarded_tx).await
+    connect_target_through(
+        host,
+        &route.jumps,
+        route.keep_alive_secs,
+        route.connect_timeout_secs,
+        route.host_key_policy,
+        events,
+        forwarded_tx,
+    )
+    .await
 }
 
 async fn connect_target_through(
@@ -846,6 +915,7 @@ async fn connect_target_through(
     jumps: &[JumpHop],
     keep_alive_secs: u16,
     connect_timeout_secs: u16,
+    host_key_policy: HostKeyPolicy,
     events: &Sender<SshUiEvent>,
     forwarded_tx: Option<mpsc::UnboundedSender<russh::Channel<russh::client::Msg>>>,
 ) -> Result<client::Handle<ClientHandler>, String> {
@@ -855,6 +925,7 @@ async fn connect_target_through(
         &host.identity_file,
         &config,
         connect_timeout_secs,
+        host_key_policy,
         events,
     )
     .await?
@@ -864,13 +935,14 @@ async fn connect_target_through(
     let _ = events.send(SshUiEvent::Connecting(endpoint.clone())).await;
 
     let key_error = Arc::new(Mutex::new(None));
-    let handler = ClientHandler {
-        host: host.address.clone(),
-        port: host.port,
-        events: events.clone(),
-        key_error: Arc::clone(&key_error),
+    let handler = ClientHandler::for_endpoint(
+        host.address.clone(),
+        host.port,
+        events.clone(),
+        Arc::clone(&key_error),
+        host_key_policy,
         forwarded_tx,
-    };
+    );
 
     let mut session = match current_session {
         None => {
@@ -985,6 +1057,7 @@ async fn run_ssh_session(
             &host.identity_file,
             &config,
             route.connect_timeout_secs,
+            route.host_key_policy,
             &events,
         )
         .await
@@ -1009,6 +1082,7 @@ async fn run_ssh_session(
             jumps,
             route.keep_alive_secs,
             route.connect_timeout_secs,
+            route.host_key_policy,
             &events,
             None,
         )

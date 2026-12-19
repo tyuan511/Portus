@@ -8,7 +8,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::settings::{HostProfile, PortForwardRule, TunnelKind};
-use crate::ssh::{SshPrompt, SshUiEvent, connect_target_with_forwarding, runtime};
+use crate::ssh::{SshPrompt, SshRoute, SshUiEvent, connect_target_with_forwarding, runtime};
 
 #[derive(Debug)]
 pub enum TunnelEvent {
@@ -34,12 +34,12 @@ impl TunnelHandle {
 pub fn start_tunnel(
     rule: PortForwardRule,
     host: HostProfile,
-    all_hosts: Vec<HostProfile>,
+    route: SshRoute,
     events: Sender<TunnelEvent>,
 ) -> TunnelHandle {
     let (stop_tx, stop_rx) = oneshot::channel();
     runtime().spawn(async move {
-        run_tunnel(rule, host, all_hosts, events, stop_rx).await;
+        run_tunnel(rule, host, route, events, stop_rx).await;
     });
     TunnelHandle {
         stop: Some(stop_tx),
@@ -49,7 +49,7 @@ pub fn start_tunnel(
 async fn run_tunnel(
     rule: PortForwardRule,
     host: HostProfile,
-    all_hosts: Vec<HostProfile>,
+    route: SshRoute,
     events: Sender<TunnelEvent>,
     mut stop_rx: oneshot::Receiver<()>,
 ) {
@@ -75,7 +75,7 @@ async fn run_tunnel(
     let (fwd_tx, mut fwd_rx) = mpsc::unbounded_channel();
     let forwarded_tx = (rule.kind == TunnelKind::Remote).then_some(fwd_tx);
 
-    let session = match connect_target_with_forwarding(&host, &all_hosts, &ssh_tx, forwarded_tx).await {
+    let session = match connect_target_with_forwarding(&host, &route, &ssh_tx, forwarded_tx).await {
         Ok(session) => Arc::new(session),
         Err(err) => {
             let _ = events.send(TunnelEvent::Error(id, err)).await;

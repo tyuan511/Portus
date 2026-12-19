@@ -1,8 +1,11 @@
 use std::time::{Duration, Instant};
 use crate::settings::HostProtocol;
 use super::*;
-use crate::settings::HostIcon;
+use crate::settings::{HostIcon, HostKeyPolicy};
 use gpui_terminal::{Terminal, TerminalBuilder};
+use russh::client::Handler as _;
+use russh::keys::PublicKeyOrCertificate;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
@@ -63,6 +66,98 @@ fn command_queue_coalesces_input_and_keeps_latest_resize() {
     ));
 }
 
+#[test]
+fn host_key_policy_governs_unknown_server_keys() {
+    // Server keys arrive without a comment from key exchange.
+    const TEST_KEY: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHgqcSlAjpgJ0RmCFyD/WtgJ+nZtgtYURS0MqCuNs3Ku";
+    let public = russh::keys::PublicKey::from_openssh(TEST_KEY).unwrap();
+    let server_key = PublicKeyOrCertificate::PublicKey {
+        key: public.clone(),
+        hash_alg: None,
+    };
+
+    fn handler(
+        policy: HostKeyPolicy,
+        known_hosts: &std::path::Path,
+        events: async_channel::Sender<SshUiEvent>,
+    ) -> ClientHandler {
+        ClientHandler {
+            host: "portus-policy.test".into(),
+            port: 2222,
+            events,
+            key_error: Arc::new(Mutex::new(None)),
+            host_key_policy: policy,
+            known_hosts: Some(known_hosts.to_path_buf()),
+            forwarded_tx: None,
+        }
+    }
+
+    // (policy, user's answer to the prompt, accepted, recorded in known_hosts)
+    let cases = [
+        (HostKeyPolicy::Strict, None, false, false),
+        (HostKeyPolicy::Accept, None, true, true),
+        (HostKeyPolicy::Ask, Some("trust"), true, true),
+        (HostKeyPolicy::Ask, Some("no"), false, false),
+        (HostKeyPolicy::Ask, None, false, false),
+    ];
+    runtime().block_on(async {
+        for (policy, answer, accepted, recorded) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let known_hosts = dir.path().join("known_hosts");
+            let (events, event_rx) = async_channel::unbounded();
+            let prompts = runtime().spawn(async move {
+                while let Ok(SshUiEvent::Prompt(prompt)) = event_rx.recv().await {
+                    let _ = prompt.reply.send(answer.map(str::to_owned));
+                }
+            });
+            let mut session = handler(policy, &known_hosts, events.clone());
+            assert_eq!(
+                session.check_server_key(&server_key).await.unwrap(),
+                accepted,
+                "{policy:?} with answer {answer:?}"
+            );
+            assert_eq!(known_hosts.is_file(), recorded, "{policy:?}");
+            assert_eq!(
+                session.key_error.lock().unwrap().is_some(),
+                !accepted,
+                "rejections explain why"
+            );
+            if accepted {
+                // A recorded key is trusted without prompting under every policy.
+                for later in [HostKeyPolicy::Strict, HostKeyPolicy::Ask] {
+                    let mut again = handler(later, &known_hosts, events.clone());
+                    assert!(again.check_server_key(&server_key).await.unwrap());
+                }
+                let contents = std::fs::read_to_string(&known_hosts).unwrap();
+                let mut tokens = contents.split_whitespace();
+                assert_eq!(tokens.next(), Some("[portus-policy.test]:2222"));
+                assert_eq!(tokens.next(), Some("ssh-ed25519"));
+                assert_eq!(tokens.next(), TEST_KEY.split_whitespace().nth(1));
+            }
+            prompts.abort();
+        }
+
+        // A recorded key that no longer matches is always refused.
+        let dir = tempfile::tempdir().unwrap();
+        let known_hosts = dir.path().join("known_hosts");
+        std::fs::write(
+            &known_hosts,
+            "[portus-policy.test]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIjqBwfzsMB2V+Q93pHeQdEVdKPldxNgCtTpNYoOtyyn\n",
+        )
+        .unwrap();
+        for policy in [HostKeyPolicy::Ask, HostKeyPolicy::Accept, HostKeyPolicy::Strict] {
+            let (events, _event_rx) = async_channel::unbounded();
+            let mut session = handler(policy, &known_hosts, events);
+            assert!(!session.check_server_key(&server_key).await.unwrap());
+            assert!(
+                session.key_error.lock().unwrap().as_deref().is_some_and(|e| e.contains("changed")),
+                "{policy:?}"
+            );
+        }
+    });
+}
+
 fn sample_host(id: u64, name: &str, address: &str, user: &str, port: u16) -> HostProfile {
     HostProfile {
         id,
@@ -118,11 +213,13 @@ fn terminal_route_keeps_linked_credentials_on_each_hop() {
                 notes: String::new(),
             },
         ],
+        host_key_policy: HostKeyPolicy::Strict,
         ..Settings::default()
     };
 
     let (host, route) = SshRoute::prepare(&host, &settings);
     assert_eq!(host.jump_relay_password, "relay-secret");
+    assert_eq!(route.host_key_policy, HostKeyPolicy::Strict);
     assert_eq!(route.jumps.len(), 2);
     assert_eq!(route.jumps[0].host, "edge.example");
     assert_eq!(route.jumps[0].port, 3000);
@@ -468,11 +565,17 @@ fn benchmark_russh_connect_path_when_enabled() {
     }
     let label = std::env::var("PORTUS_BENCH_RUSSH_LABEL")
         .unwrap_or_else(|_| "direct".to_owned());
+    let (host, route) = SshRoute::prepare(&host, &Settings::default());
     let mut timings = Vec::with_capacity(samples);
     for _ in 0..samples {
         let started = Instant::now();
         let session = runtime()
-            .block_on(connect_target(&host, &[], &events))
+            .block_on(connect_target_with_forwarding(
+                &host,
+                &route,
+                &events,
+                None,
+            ))
             .expect("russh benchmark connection");
         timings.push(started.elapsed());
         let _ = runtime().block_on(session.disconnect(Disconnect::ByApplication, "", "en"));
@@ -522,10 +625,11 @@ fn benchmark_russh_raw_stream_path_when_enabled() {
     });
     let mut host = sample_host(1, "bench", "127.0.0.1", "yuantang", port);
     host.identity_file = identity;
+    let (host, route) = SshRoute::prepare(&host, &Settings::default());
     let mut timings = Vec::with_capacity(samples);
     for _ in 0..samples {
         let elapsed = runtime().block_on(async {
-            let session = connect_target(&host, &[], &events).await?;
+            let session = connect_target_with_forwarding(&host, &route, &events, None).await?;
             let mut channel = session.channel_open_session().await.map_err(|error| error.to_string())?;
             let command = if mode == "output" {
                 "yes X | head -c 16777216"

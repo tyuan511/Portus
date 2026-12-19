@@ -7,16 +7,75 @@ use async_channel::Sender;
 use russh::{Disconnect, client};
 use russh_sftp::client::SftpSession;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::JoinSet;
 
-use crate::settings::HostProfile;
+use crate::settings::{HostProfile, Settings, SftpConflictPolicy};
 use crate::ssh::{
-    ClientHandler, SshControl, SshPrompt, SshUiEvent, connect_target, open_sftp_session, runtime,
+    ClientHandler, SshControl, SshPrompt, SshRoute, SshUiEvent, connect_target_with_forwarding,
+    open_sftp_session, runtime,
 };
 
 const SFTP_TRANSFER_BUFFER_SIZE: usize = 256 * 1024;
-static TRANSFER_SLOTS: Semaphore = Semaphore::const_new(4);
+
+/// Per-connection behaviour snapshot taken from settings when a client spawns.
+#[derive(Clone, Copy)]
+pub struct SftpOptions {
+    pub conflict: SftpConflictPolicy,
+    pub show_hidden: bool,
+    pub concurrency: usize,
+}
+
+impl SftpOptions {
+    pub fn from_settings(settings: &Settings) -> Self {
+        Self {
+            conflict: settings.sftp_conflict,
+            show_hidden: settings.sftp_show_hidden,
+            concurrency: usize::from(settings.sftp_concurrency.clamp(1, 16)),
+        }
+    }
+}
+
+/// Shared by every transfer of one client: the concurrency budget, the
+/// overwrite policy, and the channel used to ask the UI about conflicts.
+#[derive(Clone)]
+struct Transfers {
+    slots: Arc<Semaphore>,
+    conflict: SftpConflictPolicy,
+    show_hidden: bool,
+    events: Sender<SftpEvent>,
+}
+
+impl Transfers {
+    fn new(options: SftpOptions, events: Sender<SftpEvent>) -> Self {
+        Self {
+            slots: Arc::new(Semaphore::new(options.concurrency)),
+            conflict: options.conflict,
+            show_hidden: options.show_hidden,
+            events,
+        }
+    }
+
+    /// Resolves the policy for an existing `destination`. Dismissing the
+    /// prompt or losing the UI counts as skipping the file.
+    async fn may_overwrite(&self, destination: &str) -> bool {
+        match self.conflict {
+            SftpConflictPolicy::Overwrite => true,
+            SftpConflictPolicy::Skip => false,
+            SftpConflictPolicy::Ask => {
+                let (reply, answer) = oneshot::channel();
+                self.events
+                    .send(SftpEvent::ConfirmOverwrite {
+                        destination: destination.to_owned(),
+                        reply,
+                    })
+                    .await
+                    .is_ok()
+                    && answer.await.unwrap_or(false)
+            }
+        }
+    }
+}
 static TRANSFER_TARGETS: LazyLock<TransferTargets> = LazyLock::new(TransferTargets::default);
 
 type TransferReports = Sender<Result<String, String>>;
@@ -102,6 +161,12 @@ pub enum SftpEvent {
         path: String,
         entries: Vec<FileEntry>,
     },
+    /// A transfer found an existing destination and the policy is `Ask`.
+    /// Dropping `reply` without answering skips the file.
+    ConfirmOverwrite {
+        destination: String,
+        reply: oneshot::Sender<bool>,
+    },
     Error(String),
     Disconnected,
 }
@@ -147,15 +212,16 @@ pub struct SftpClient {
 impl SftpClient {
     pub fn spawn(
         host: HostProfile,
-        all_hosts: Vec<HostProfile>,
+        route: SshRoute,
         reusable: Option<SshControl>,
+        options: SftpOptions,
         events: Sender<SftpEvent>,
         reports: TransferReports,
     ) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         let transfer_reports = reports.clone();
         runtime().spawn(async move {
-            run_sftp(host, all_hosts, reusable, events, transfer_reports, rx).await;
+            run_sftp(host, route, reusable, options, events, transfer_reports, rx).await;
         });
         Self { tx, reports }
     }
@@ -187,12 +253,21 @@ pub fn parent_remote_path(dir: &str) -> String {
     }
 }
 
-async fn read_remote_dir(sftp: &SftpSession, path: &str) -> Result<Vec<FileEntry>, String> {
+/// `.` and `..` are never listed; dotfiles only when requested.
+fn is_listed(name: &str, show_hidden: bool) -> bool {
+    name != "." && name != ".." && (show_hidden || !name.starts_with('.'))
+}
+
+async fn read_remote_dir(
+    sftp: &SftpSession,
+    path: &str,
+    show_hidden: bool,
+) -> Result<Vec<FileEntry>, String> {
     let dir = sftp.read_dir(path).await.map_err(|e| e.to_string())?;
     let mut entries: Vec<FileEntry> = dir
         .filter_map(|entry| {
             let name = entry.file_name();
-            if name == "." || name == ".." {
+            if !is_listed(&name, show_hidden) {
                 return None;
             }
             let meta = entry.metadata();
@@ -225,17 +300,15 @@ async fn copy_sftp_file(
     }
 }
 
+/// Returns `false` when the upload was skipped because the destination exists.
 async fn upload_file(
     sftp: &SftpSession,
     endpoint: &(String, u16),
     local: &Path,
     remote_dir: &str,
     name: &str,
-) -> Result<(), String> {
-    let _slot = TRANSFER_SLOTS
-        .acquire()
-        .await
-        .expect("transfer slots stay open");
+    transfers: &Transfers,
+) -> Result<bool, String> {
     // Resolve existing destinations (including symlinks) and use the canonical
     // parent when the destination hasn't been created yet.
     let parent = sftp
@@ -252,6 +325,15 @@ async fn upload_file(
         port: endpoint.1,
         path,
     })?;
+    if sftp.metadata(&remote).await.is_ok() && !transfers.may_overwrite(&remote).await {
+        return Ok(false);
+    }
+    // Acquire the slot only once any conflict prompt has been answered.
+    let _slot = transfers
+        .slots
+        .acquire()
+        .await
+        .expect("transfer slots stay open");
     let mut src = tokio::fs::File::open(local)
         .await
         .map_err(|e| e.to_string())?;
@@ -260,13 +342,14 @@ async fn upload_file(
     // Wait for the remote file handle to close before releasing the destination
     // or allowing the transfer's SFTP channel to be torn down.
     let close = dst.shutdown().await;
-    result.and(close).map_err(|e| e.to_string())
+    result.and(close).map_err(|e| e.to_string())?;
+    Ok(true)
 }
 
 async fn upload_files(
     sftp: Arc<SftpSession>,
     endpoint: (String, u16),
-    events: Sender<SftpEvent>,
+    transfers: Transfers,
     reports: TransferReports,
     local_paths: Vec<PathBuf>,
     remote_dir: String,
@@ -276,30 +359,47 @@ async fn upload_files(
         let sftp = Arc::clone(&sftp);
         let endpoint = endpoint.clone();
         let reports = reports.clone();
+        let transfers = transfers.clone();
         let remote_dir = remote_dir.clone();
         jobs.spawn(async move {
             let name = local.file_name().unwrap_or_default().to_string_lossy();
-            let result = upload_file(&sftp, &endpoint, &local, &remote_dir, &name).await;
+            let result =
+                upload_file(&sftp, &endpoint, &local, &remote_dir, &name, &transfers).await;
             let _ = reports.try_send(match result {
-                Ok(()) => Ok(format!("Uploaded {name}")),
+                Ok(true) => Ok(format!("Uploaded {name}")),
+                Ok(false) => Ok(format!("Skipped {name}: already exists")),
                 Err(err) => Err(format!("Upload {name} failed: {err}")),
             });
         });
     }
     drain_transfers(&mut jobs, &reports).await;
 
-    if !events.is_closed()
-        && let Ok(entries) = read_remote_dir(&sftp, &remote_dir).await
+    if !transfers.events.is_closed()
+        && let Ok(entries) = read_remote_dir(&sftp, &remote_dir, transfers.show_hidden).await
     {
-        let _ = events.try_send(SftpEvent::Refreshed {
+        let _ = transfers.events.try_send(SftpEvent::Refreshed {
             path: remote_dir,
             entries,
         });
     }
 }
 
-async fn download_file(sftp: &SftpSession, remote: &str, local: &Path) -> Result<(), String> {
-    let _slot = TRANSFER_SLOTS
+/// Returns `false` when the download was skipped because the file exists.
+async fn download_file(
+    sftp: &SftpSession,
+    remote: &str,
+    local: &Path,
+    transfers: &Transfers,
+) -> Result<bool, String> {
+    if tokio::fs::try_exists(local).await.unwrap_or(false)
+        && !transfers
+            .may_overwrite(&local.to_string_lossy())
+            .await
+    {
+        return Ok(false);
+    }
+    let _slot = transfers
+        .slots
         .acquire()
         .await
         .expect("transfer slots stay open");
@@ -311,7 +411,8 @@ async fn download_file(sftp: &SftpSession, remote: &str, local: &Path) -> Result
         .map_err(|e| e.to_string())?;
     copy_sftp_file(&mut src, &mut dst)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    Ok(true)
 }
 
 fn report_join(result: Result<(), tokio::task::JoinError>, reports: &TransferReports) {
@@ -350,7 +451,7 @@ enum SftpConnection {
 
 async fn connect_sftp(
     host: &HostProfile,
-    all_hosts: &[HostProfile],
+    route: &SshRoute,
     reusable: Option<SshControl>,
     events: &Sender<SftpEvent>,
 ) -> Result<(SftpSession, SftpConnection), String> {
@@ -380,20 +481,21 @@ async fn connect_sftp(
         }
     });
 
-    let session = connect_target(host, all_hosts, &ssh_tx).await?;
+    let session = connect_target_with_forwarding(host, route, &ssh_tx, None).await?;
     let sftp = open_sftp_session(&session).await?;
     Ok((sftp, SftpConnection::Dedicated(session)))
 }
 
 async fn run_sftp(
     host: HostProfile,
-    all_hosts: Vec<HostProfile>,
+    route: SshRoute,
     reusable: Option<SshControl>,
+    options: SftpOptions,
     events: Sender<SftpEvent>,
     reports: TransferReports,
     mut rx: mpsc::UnboundedReceiver<SftpRequest>,
 ) {
-    let (sftp, connection) = match connect_sftp(&host, &all_hosts, reusable, &events).await {
+    let (sftp, connection) = match connect_sftp(&host, &route, reusable, &events).await {
         Ok(connection) => connection,
         Err(err) => {
             let _ = events.send(SftpEvent::Error(err)).await;
@@ -407,13 +509,15 @@ async fn run_sftp(
         host.address.trim_end_matches('.').to_ascii_lowercase(),
         host.port,
     );
-    let mut transfers = JoinSet::new();
+    let transfers = Transfers::new(options, events.clone());
+    let show_hidden = options.show_hidden;
+    let mut tasks = JoinSet::new();
 
     let home = sftp
         .canonicalize(".")
         .await
         .unwrap_or_else(|_| "/".to_owned());
-    match read_remote_dir(&sftp, &home).await {
+    match read_remote_dir(&sftp, &home, show_hidden).await {
         Ok(entries) => {
             let _ = events
                 .send(SftpEvent::Ready {
@@ -441,7 +545,7 @@ async fn run_sftp(
                 let _ = events.try_send(SftpEvent::Disconnected);
                 break;
             }
-            Some(result) = transfers.join_next(), if !transfers.is_empty() => {
+            Some(result) = tasks.join_next(), if !tasks.is_empty() => {
                 report_join(result, &reports);
                 continue;
             }
@@ -450,7 +554,7 @@ async fn run_sftp(
             break;
         };
         match req {
-            SftpRequest::ListDir(path) => match read_remote_dir(&sftp, &path).await {
+            SftpRequest::ListDir(path) => match read_remote_dir(&sftp, &path, show_hidden).await {
                 Ok(entries) => {
                     let _ = events.send(SftpEvent::Listed { path, entries }).await;
                 }
@@ -462,10 +566,10 @@ async fn run_sftp(
                 local_paths,
                 remote_dir,
             } => {
-                transfers.spawn(upload_files(
+                tasks.spawn(upload_files(
                     Arc::clone(&sftp),
                     endpoint.clone(),
-                    events.clone(),
+                    transfers.clone(),
                     reports.clone(),
                     local_paths,
                     remote_dir,
@@ -474,10 +578,12 @@ async fn run_sftp(
             SftpRequest::Download { remote, local } => {
                 let sftp = Arc::clone(&sftp);
                 let reports = reports.clone();
-                transfers.spawn(async move {
+                let transfers = transfers.clone();
+                tasks.spawn(async move {
                     let name = local.file_name().unwrap_or_default().to_string_lossy();
-                    let _ = reports.try_send(match download_file(&sftp, &remote, &local).await {
-                        Ok(()) => Ok(format!("Downloaded {name}")),
+                    let _ = reports.try_send(match download_file(&sftp, &remote, &local, &transfers).await {
+                        Ok(true) => Ok(format!("Downloaded {name}")),
+                        Ok(false) => Ok(format!("Skipped {name}: already exists")),
                         Err(err) => Err(format!("Download {name} failed: {err}")),
                     });
                 });
@@ -485,7 +591,7 @@ async fn run_sftp(
             SftpRequest::Mkdir(path) => match sftp.create_dir(&path).await {
                 Ok(()) => {
                     let parent = parent_remote_path(&path);
-                    if let Ok(entries) = read_remote_dir(&sftp, &parent).await {
+                    if let Ok(entries) = read_remote_dir(&sftp, &parent, show_hidden).await {
                         let _ = events
                             .send(SftpEvent::Listed {
                                 path: parent,
@@ -507,7 +613,7 @@ async fn run_sftp(
                 match res {
                     Ok(()) => {
                         let parent = parent_remote_path(&path);
-                        if let Ok(entries) = read_remote_dir(&sftp, &parent).await {
+                        if let Ok(entries) = read_remote_dir(&sftp, &parent, show_hidden).await {
                             let _ = events
                                 .send(SftpEvent::Listed {
                                     path: parent,
@@ -525,7 +631,7 @@ async fn run_sftp(
         }
     }
 
-    finish_requests(&mut rx, &mut transfers, &reports).await;
+    finish_requests(&mut rx, &mut tasks, &reports).await;
     let _ = sftp.close().await;
     if let SftpConnection::Dedicated(session) = connection {
         let _ = session.disconnect(Disconnect::ByApplication, "", "en").await;
@@ -547,6 +653,80 @@ mod tests {
         assert_eq!(parent_remote_path("/var/log/syslog"), "/var/log");
         assert_eq!(parent_remote_path("/var"), "/");
         assert_eq!(parent_remote_path("/"), "/");
+    }
+
+    #[test]
+    fn hidden_files_are_listed_only_on_request() {
+        let names = [".", "..", ".env", ".config", "app.log"];
+        let visible: Vec<_> = names
+            .iter()
+            .filter(|name| is_listed(name, false))
+            .copied()
+            .collect();
+        assert_eq!(visible, ["app.log"]);
+        let all: Vec<_> = names
+            .iter()
+            .filter(|name| is_listed(name, true))
+            .copied()
+            .collect();
+        assert_eq!(all, [".env", ".config", "app.log"]);
+    }
+
+    #[test]
+    fn conflict_policy_asks_the_ui_only_when_configured() {
+        runtime().block_on(async {
+            let options = SftpOptions::from_settings(&Settings {
+                sftp_concurrency: 0,
+                sftp_show_hidden: false,
+                ..Settings::default()
+            });
+            assert_eq!(options.concurrency, 1, "at least one transfer slot");
+            assert!(!options.show_hidden);
+
+            for (policy, answer, expected) in [
+                (SftpConflictPolicy::Overwrite, None, true),
+                (SftpConflictPolicy::Skip, None, false),
+                (SftpConflictPolicy::Ask, Some(true), true),
+                (SftpConflictPolicy::Ask, Some(false), false),
+                // Dismissing the prompt (dropping the reply) skips the file.
+                (SftpConflictPolicy::Ask, None, false),
+            ] {
+                let (events, event_rx) = async_channel::unbounded();
+                let ui = tokio::spawn(async move {
+                    let mut prompts = 0;
+                    while let Ok(SftpEvent::ConfirmOverwrite {
+                        destination,
+                        reply,
+                    }) = event_rx.recv().await
+                    {
+                        assert_eq!(destination, "/srv/app.log");
+                        prompts += 1;
+                        if let Some(answer) = answer {
+                            let _ = reply.send(answer);
+                        }
+                    }
+                    prompts
+                });
+                let transfers = Transfers::new(
+                    SftpOptions {
+                        conflict: policy,
+                        ..options
+                    },
+                    events.clone(),
+                );
+                assert_eq!(
+                    transfers.may_overwrite("/srv/app.log").await,
+                    expected,
+                    "{policy:?}"
+                );
+                drop(transfers);
+                drop(events);
+                assert_eq!(
+                    ui.await.unwrap(),
+                    usize::from(policy == SftpConflictPolicy::Ask)
+                );
+            }
+        });
     }
 
     #[test]
