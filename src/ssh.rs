@@ -1,4 +1,5 @@
 mod prompts;
+mod proxy;
 mod relay;
 mod telemetry;
 
@@ -17,7 +18,7 @@ use russh_sftp::client::SftpSession;
 use tokio::runtime::Runtime;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 
-use crate::settings::{HostKeyPolicy, HostProfile, Settings};
+use crate::settings::{HostKeyPolicy, HostProfile, ProxyKind, Settings};
 
 #[allow(unused_imports)]
 pub(crate) use prompts::{SshRoute, expand_tilde, supports_sftp};
@@ -64,6 +65,13 @@ pub enum SshPromptKind {
         host: String,
         port: u16,
         fingerprint: String,
+    },
+    KeyboardInteractive {
+        endpoint: String,
+        name: String,
+        instructions: String,
+        prompt: String,
+        echo: bool,
     },
 }
 
@@ -395,6 +403,7 @@ pub(crate) struct ClientHandler {
     /// nothing is recorded.
     known_hosts: Option<PathBuf>,
     forwarded_tx: Option<mpsc::UnboundedSender<russh::Channel<russh::client::Msg>>>,
+    forward_agent: bool,
 }
 
 impl ClientHandler {
@@ -405,6 +414,7 @@ impl ClientHandler {
         key_error: Arc<Mutex<Option<String>>>,
         host_key_policy: HostKeyPolicy,
         forwarded_tx: Option<mpsc::UnboundedSender<russh::Channel<russh::client::Msg>>>,
+        forward_agent: bool,
     ) -> Self {
         Self {
             host,
@@ -414,6 +424,7 @@ impl ClientHandler {
             host_key_policy,
             known_hosts: dirs::home_dir().map(|home| home.join(".ssh").join("known_hosts")),
             forwarded_tx,
+            forward_agent,
         }
     }
 
@@ -483,6 +494,39 @@ impl client::Handler for ClientHandler {
         if let Some(tx) = &self.forwarded_tx {
             let _ = tx.send(channel);
         }
+        Ok(())
+    }
+
+    #[allow(unused_variables)]
+    async fn server_channel_open_agent_forward(
+        &mut self,
+        channel: russh::Channel<russh::client::Msg>,
+        reply: russh::client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        if !self.forward_agent {
+            reply
+                .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        }
+        #[cfg(unix)]
+        {
+            if let Ok(sock_path) = std::env::var("SSH_AUTH_SOCK")
+                && !sock_path.trim().is_empty()
+                && let Ok(mut agent_stream) = tokio::net::UnixStream::connect(&sock_path).await
+            {
+                reply.accept().await;
+                tokio::spawn(async move {
+                    let mut chan_stream = channel.into_stream();
+                    let _ = tokio::io::copy_bidirectional(&mut chan_stream, &mut agent_stream).await;
+                });
+                return Ok(());
+            }
+        }
+        reply
+            .reject(russh::ChannelOpenFailure::ConnectFailed)
+            .await;
         Ok(())
     }
 
@@ -671,24 +715,86 @@ async fn authenticate_session(
         }
     }
 
-    // 4. Fallback to interactive password authentication
-    for _ in 0..3 {
-        let Some(password) = request_prompt(
-            events,
-            SshPromptKind::Password {
-                endpoint: endpoint.to_string(),
-            },
-        )
+    // 4. Keyboard-interactive authentication (2FA / OTP / PAM / bastion challenges)
+    let mut ki_prompted_user = false;
+    if let Ok(initial) = session
+        .authenticate_keyboard_interactive_start(username, None)
         .await
-        else {
-            return Err("Authentication cancelled.".into());
-        };
-        let res = session
-            .authenticate_password(username, password)
+    {
+        let mut state = initial;
+        let mut saved_pw_tried = false;
+        for _ in 0..8 {
+            match state {
+                client::KeyboardInteractiveAuthResponse::Success => return Ok(()),
+                client::KeyboardInteractiveAuthResponse::Failure { .. } => break,
+                client::KeyboardInteractiveAuthResponse::InfoRequest {
+                    name,
+                    instructions,
+                    prompts,
+                } => {
+                    let mut answers = Vec::with_capacity(prompts.len());
+                    for p in prompts {
+                        // Reuse saved password at most once if the server asks for a hidden password prompt.
+                        let lower_prompt = p.prompt.to_ascii_lowercase();
+                        if !saved_pw_tried
+                            && !p.echo
+                            && (lower_prompt.contains("password") || lower_prompt.contains("密码"))
+                            && let Some(pw) = password.filter(|pw| !pw.is_empty())
+                        {
+                            saved_pw_tried = true;
+                            answers.push(pw.to_owned());
+                            continue;
+                        }
+                        ki_prompted_user = true;
+                        let Some(answer) = request_prompt(
+                            events,
+                            SshPromptKind::KeyboardInteractive {
+                                endpoint: endpoint.to_string(),
+                                name: name.clone(),
+                                instructions: instructions.clone(),
+                                prompt: p.prompt.clone(),
+                                echo: p.echo,
+                            },
+                        )
+                        .await
+                        else {
+                            return Err("Authentication cancelled.".into());
+                        };
+                        answers.push(answer);
+                    }
+                    match session
+                        .authenticate_keyboard_interactive_respond(answers)
+                        .await
+                    {
+                        Ok(next) => state = next,
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Fallback to interactive password authentication (skip redundant storm if
+    //    keyboard-interactive already prompted the user and failed).
+    if !ki_prompted_user {
+        for _ in 0..3 {
+            let Some(password) = request_prompt(
+                events,
+                SshPromptKind::Password {
+                    endpoint: endpoint.to_string(),
+                },
+            )
             .await
-            .map_err(|e| e.to_string())?;
-        if res.success() {
-            return Ok(());
+            else {
+                return Err("Authentication cancelled.".into());
+            };
+            let res = session
+                .authenticate_password(username, password)
+                .await
+                .map_err(|e| e.to_string())?;
+            if res.success() {
+                return Ok(());
+            }
         }
     }
 
@@ -725,6 +831,7 @@ async fn load_key_with_prompt(
 async fn connect_jump_chain(
     jumps: &[JumpHop],
     fallback_identity: &str,
+    first_hop_proxy: Option<(ProxyKind, &str)>,
     config: &Arc<client::Config>,
     connect_timeout_secs: u16,
     host_key_policy: HostKeyPolicy,
@@ -746,19 +853,44 @@ async fn connect_jump_chain(
             Arc::clone(&key_error),
             host_key_policy,
             None,
+            false,
         );
         let mut session = match current_session.take() {
             None => {
-                run_connect_with_timeout(
-                    connect_timeout_secs,
-                    &key_error,
-                    client::connect(
-                        Arc::clone(config),
-                        (jump.host.as_str(), jump.port),
-                        handler,
-                    ),
-                )
-                .await?
+                if let Some((proxy_kind, proxy_addr)) = first_hop_proxy
+                    && proxy_kind != ProxyKind::None
+                    && !proxy_addr.trim().is_empty()
+                {
+                    let stream = run_connect_with_timeout(
+                        connect_timeout_secs,
+                        &key_error,
+                        proxy::connect_target_via_proxy(
+                            proxy_kind,
+                            proxy_addr,
+                            &jump.host,
+                            jump.port,
+                            &jump.username,
+                        ),
+                    )
+                    .await?;
+                    run_connect_with_timeout(
+                        connect_timeout_secs,
+                        &key_error,
+                        client::connect_stream(Arc::clone(config), stream, handler),
+                    )
+                    .await?
+                } else {
+                    run_connect_with_timeout(
+                        connect_timeout_secs,
+                        &key_error,
+                        client::connect(
+                            Arc::clone(config),
+                            (jump.host.as_str(), jump.port),
+                            handler,
+                        ),
+                    )
+                    .await?
+                }
             }
             Some(prev) => {
                 let channel = prev
@@ -846,9 +978,13 @@ pub(crate) async fn connect_mcp_target(
     }
 
     let config = client_config(route.keep_alive_secs);
+    let first_hop_proxy = (resolved.proxy_kind != ProxyKind::None
+        && !resolved.proxy_address.trim().is_empty())
+    .then_some((resolved.proxy_kind, resolved.proxy_address.as_str()));
     let (jump_ssh, _) = connect_jump_chain(
         &route.jumps,
         &resolved.identity_file,
+        first_hop_proxy,
         &config,
         route.connect_timeout_secs,
         route.host_key_policy,
@@ -920,9 +1056,13 @@ async fn connect_target_through(
     forwarded_tx: Option<mpsc::UnboundedSender<russh::Channel<russh::client::Msg>>>,
 ) -> Result<client::Handle<ClientHandler>, String> {
     let config = client_config(keep_alive_secs);
+    let first_hop_proxy = (host.proxy_kind != ProxyKind::None
+        && !host.proxy_address.trim().is_empty())
+    .then_some((host.proxy_kind, host.proxy_address.as_str()));
     let current_session = connect_jump_chain(
         jumps,
         &host.identity_file,
+        first_hop_proxy,
         &config,
         connect_timeout_secs,
         host_key_policy,
@@ -942,9 +1082,24 @@ async fn connect_target_through(
         Arc::clone(&key_error),
         host_key_policy,
         forwarded_tx,
+        host.forward_agent,
     );
 
     let mut session = match current_session {
+        None if host.proxy_kind != ProxyKind::None && !host.proxy_address.trim().is_empty() => {
+            let proxy_stream = run_connect_with_timeout(
+                connect_timeout_secs,
+                &key_error,
+                proxy::connect_via_proxy(host),
+            )
+            .await?;
+            run_connect_with_timeout(
+                connect_timeout_secs,
+                &key_error,
+                client::connect_stream(config, proxy_stream, handler),
+            )
+            .await?
+        }
         None => {
             run_connect_with_timeout(
                 connect_timeout_secs,
@@ -1052,9 +1207,13 @@ async fn run_ssh_session(
 
     let (session, jump_endpoint) = if use_relay {
         let config = client_config(route.keep_alive_secs);
+        let first_hop_proxy = (host.proxy_kind != ProxyKind::None
+            && !host.proxy_address.trim().is_empty())
+        .then_some((host.proxy_kind, host.proxy_address.as_str()));
         match connect_jump_chain(
             jumps,
             &host.identity_file,
+            first_hop_proxy,
             &config,
             route.connect_timeout_secs,
             route.host_key_policy,
@@ -1126,6 +1285,10 @@ async fn run_ssh_session(
             .await;
         sink.exited(ExitReport::new(None));
         return;
+    }
+
+    if host.forward_agent {
+        let _ = channel.agent_forward(false).await;
     }
 
     if let Err(error) = channel.request_shell(true).await {

@@ -787,6 +787,51 @@ impl Grid {
         out
     }
 
+    /// Exports only the trailing `max_lines` logical lines without scanning
+    /// unbounded scrollback history.
+    pub fn export_tail_text(&self, max_lines: usize) -> String {
+        if max_lines == 0 {
+            return String::new();
+        }
+        let grid = self.term.grid();
+        let top = grid.topmost_line().0;
+        let bottom = grid.bottommost_line().0;
+        let cols = self.term.columns();
+        if cols == 0 {
+            return String::new();
+        }
+        // Soft-wrapped logical lines can span multiple grid rows; scan a bounded
+        // window above `bottom` so Unlimited (1M) scrollback never causes OOM.
+        let window_rows = i32::try_from(max_lines.saturating_mul(4).min(20_000)).unwrap_or(20_000);
+        let start = bottom.saturating_sub(window_rows).max(top);
+        let mut out = String::new();
+        let mut line_buf = String::with_capacity(cols);
+        for idx in start..=bottom {
+            let row = &grid[Line(idx)];
+            let wraps = row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
+            line_buf.clear();
+            for cell in row.into_iter() {
+                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    continue;
+                }
+                line_buf.push(if cell.c == '\0' { ' ' } else { cell.c });
+            }
+            if !wraps {
+                let trimmed_len = line_buf.trim_end_matches(' ').len();
+                out.push_str(&line_buf[..trimmed_len]);
+                out.push('\n');
+            } else {
+                out.push_str(&line_buf);
+            }
+        }
+        while out.ends_with('\n') {
+            out.pop();
+        }
+        let all: Vec<&str> = out.lines().collect();
+        let keep_from = all.len().saturating_sub(max_lines);
+        all[keep_from..].join("\n")
+    }
+
     /// A visible row's cells, left to right. Panics like [`Self::row_text`].
     pub(crate) fn row_cells(&self, row: usize) -> impl Iterator<Item = &Cell> {
         self.term.grid()[self.point_at(0, row).line].into_iter()

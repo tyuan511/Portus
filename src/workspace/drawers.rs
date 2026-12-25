@@ -437,6 +437,13 @@ impl Workspace {
                         language.text("Snippets", "片段"),
                         current == Some(RightDrawer::Snippets),
                     ))
+                    .child(tab_btn(
+                        "insp-tab-herdr",
+                        RightDrawer::Herdr,
+                        Icon::Terminal,
+                        "Herdr",
+                        current == Some(RightDrawer::Herdr),
+                    ))
                     .children(is_ssh.then(|| {
                         tab_btn(
                             "insp-tab-docker",
@@ -709,7 +716,7 @@ impl Workspace {
                                 div()
                                     .text_size(px(10.))
                                     .text_color(rgb(colors.muted))
-                                    .child(language.text("Read-only", "只读监控")),
+                                    .child(language.text("Interactive", "容器控制")),
                             ),
                     )
                     .child(
@@ -779,6 +786,42 @@ impl Workspace {
                         let log_host = host_name.to_owned();
                         let log_name = c.name.clone();
                         let log_running = c.running;
+                        let exec_name = c.name.clone();
+                        let action_name = c.name.clone();
+                        let restart_name = c.name.clone();
+                        let exposed_ports = parse_docker_host_ports(&c.ports);
+                        let host_id_for_ports = self
+                            .active_terminal()
+                            .and_then(|t| t.read(cx).host_profile().map(|h| h.id))
+                            .filter(|&id| id > 0);
+                        let port_buttons: Vec<_> = if let Some(hid) = host_id_for_ports {
+                            let cname = c.name.clone();
+                            exposed_ports
+                                .into_iter()
+                                .take(3)
+                                .map(|port| {
+                                    let lbl = format!("docker:{cname}:{port}");
+                                    Button::new(("dk-fwd", idx * 100 + usize::from(port)))
+                                        .outline()
+                                        .xsmall()
+                                        .icon(Icon::Network)
+                                        .label(format!(":{port}"))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.ensure_tunnels(window, cx).update(cx, |t, cx| {
+                                                t.quick_forward_local_port(
+                                                    hid,
+                                                    port,
+                                                    lbl.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            });
+                                        }))
+                                })
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
 
                         div()
                             .p(px(9.))
@@ -821,7 +864,7 @@ impl Workspace {
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap(px(4.))
+                                            .gap(px(3.))
                                             .flex_shrink_0()
                                             .child(
                                                 div()
@@ -853,6 +896,68 @@ impl Workspace {
                                     .text_color(rgb(colors.secondary))
                                     .truncate()
                                     .child(meta_line),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .children(c.running.then(|| {
+                                        Button::new(("dk-exec", idx))
+                                            .outline()
+                                            .xsmall()
+                                            .icon(Icon::Terminal)
+                                            .label("Shell")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                let quoted = shell_words::quote(&exec_name);
+                                                let cmd = format!(
+                                                    "DK=''; if docker ps >/dev/null 2>&1; then DK='docker'; elif sudo -n docker ps >/dev/null 2>&1; then DK='sudo -n docker'; fi; \
+                                                     [ -n \"$DK\" ] && $DK exec -it {quoted} sh -c 'command -v bash >/dev/null && exec bash || exec sh'\n"
+                                                );
+                                                if let Some(term) = this.active_terminal() {
+                                                    term.update(cx, |t, cx| {
+                                                        t.send_bytes(cmd.as_bytes(), cx);
+                                                        t.focus_handle().focus(window, cx);
+                                                    });
+                                                }
+                                            }))
+                                    }))
+                                    .children(c.running.then(|| {
+                                        Button::new(("dk-restart", idx))
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(Icon::Refresh)
+                                            .label(language.text("Restart", "重启"))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                let name = restart_name.clone();
+                                                this.run_docker_container_action(
+                                                    name, "restart", window, cx,
+                                                );
+                                            }))
+                                    }))
+                                    .child({
+                                        let verb = if c.running { "stop" } else { "start" };
+                                        let label = if c.running {
+                                            language.text("Stop", "停止")
+                                        } else {
+                                            language.text("Start", "启动")
+                                        };
+                                        Button::new(("dk-power", idx))
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(if c.running { Icon::Close } else { Icon::Play })
+                                            .label(label)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.run_docker_container_action(
+                                                    action_name.clone(),
+                                                    verb,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }))
+                                    })
+                                    .children(port_buttons),
                             )
                             .child(
                                 div()
@@ -1049,4 +1154,95 @@ impl Workspace {
             )
             .child(card)
     }
+
+    pub(super) fn run_docker_container_action(
+        &mut self,
+        container: String,
+        action: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(term) = self.active_terminal() else {
+            return;
+        };
+        let lang = self.language;
+        let run_now = move |term: gpui_kit::Entity<crate::terminal::TerminalSession>,
+                            container: String,
+                            window: &mut Window,
+                            cx: &mut Context<Workspace>| {
+            let quoted = shell_words::quote(&container);
+            let cmd = format!(
+                "DK=''; if docker ps >/dev/null 2>&1; then DK='docker'; elif sudo -n docker ps >/dev/null 2>&1; then DK='sudo -n docker'; fi; \
+                 if [ -z \"$DK\" ]; then echo 'Docker unavailable' >&2; exit 1; else $DK {action} -- {quoted} 2>&1; fi"
+            );
+            let Some(rx) = term.read(cx).exec_ssh_command(cmd) else {
+                crate::notify::error(
+                    lang.text("SSH session is not connected.", "SSH 会话未连接。"),
+                    window,
+                    cx,
+                );
+                return;
+            };
+            cx.spawn_in(window, async move |_, cx| {
+                let res = rx
+                    .await
+                    .unwrap_or_else(|_| Err("SSH channel closed".into()));
+                let _ = cx.update(|window, cx| match res {
+                    Ok(_) => crate::notify::success(
+                        format!("docker {action} {container}"),
+                        window,
+                        cx,
+                    ),
+                    Err(err) => crate::notify::error(err, window, cx),
+                });
+            })
+            .detach();
+        };
+
+        if matches!(action, "stop" | "restart") {
+            let title = if action == "stop" {
+                lang.text("Stop Container", "停止容器")
+            } else {
+                lang.text("Restart Container", "重启容器")
+            };
+            let detail = format!("docker {action} {container}?");
+            let confirm_lbl = if action == "stop" {
+                lang.text("Stop", "停止")
+            } else {
+                lang.text("Restart", "重启")
+            };
+            let entity = cx.entity().downgrade();
+            crate::notify::confirm(
+                title,
+                detail,
+                confirm_lbl,
+                move |window, cx| {
+                    let _ = entity.update(cx, |_, cx| {
+                        run_now(term.clone(), container.clone(), window, cx);
+                    });
+                },
+                window,
+                cx,
+            );
+        } else {
+            run_now(term, container, window, cx);
+        }
+    }
+}
+
+fn parse_docker_host_ports(raw: &str) -> Vec<u16> {
+    let mut ports = Vec::new();
+    for segment in raw.split(',') {
+        let Some((lhs, _)) = segment.split_once("->") else {
+            continue;
+        };
+        if let Some((_, port_str)) = lhs.trim().rsplit_once(':')
+            && let Ok(port) = port_str.trim().parse::<u16>()
+            && port > 0
+            && !ports.contains(&port)
+        {
+            ports.push(port);
+        }
+    }
+    ports
 }

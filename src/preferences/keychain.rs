@@ -764,6 +764,7 @@ mod tests {
             group: String::new(),
             tags: Vec::new(),
             last_connected: None,
+            ..Default::default()
         }
     }
 

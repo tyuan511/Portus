@@ -420,6 +420,7 @@ mod tests {
             group: "Prod".into(),
             tags: vec!["edge".into()],
             last_connected: None,
+            ..Default::default()
         });
 
         let sealed = export_vault(&settings, "correct-horse-battery").unwrap();

@@ -22,6 +22,8 @@ use crate::mcp::{
 
 /// Socket calls that must not stall the server when the app is busy or gone.
 const QUICK_CALL_TIMEOUT: Duration = Duration::from_millis(800);
+/// Buffer-reading calls may wait up to 2s on the desktop app, so allow margin.
+const BUFFER_CALL_TIMEOUT: Duration = Duration::from_secs(3);
 /// The app already times approvals out itself; this only guards a lost reply.
 const APPROVAL_CALL_TIMEOUT: Duration = Duration::from_secs(APPROVAL_TIMEOUT_SECS + 15);
 /// How often the desktop mirror drops sessions whose TTL elapsed without a
@@ -45,9 +47,15 @@ struct MonitorInner {
     audit_sessions: Vec<McpAuditSession>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApprovalDecision {
+    pub approved: bool,
+    pub edited_cmd: Option<String>,
+}
+
 struct PendingApproval {
     view: McpPendingApprovalView,
-    responder: Option<mpsc::Sender<bool>>,
+    responder: Option<mpsc::Sender<ApprovalDecision>>,
 }
 
 impl McpMonitor {
@@ -148,8 +156,11 @@ impl McpMonitor {
         self.emit(McpUiEvent::ApprovalRequested(view));
         self.emit(McpUiEvent::Changed);
 
-        let approved = matches!(rx.recv_timeout(timeout), Ok(true));
-        if !approved {
+        let decision = rx.recv_timeout(timeout).unwrap_or(ApprovalDecision {
+            approved: false,
+            edited_cmd: None,
+        });
+        if !decision.approved {
             // Answered entries are removed by resolve_approval; drop timed-out ones.
             let mut inner = self.lock();
             let before = inner.pending_approvals.len();
@@ -161,7 +172,11 @@ impl McpMonitor {
                 self.emit(McpUiEvent::Changed);
             }
         }
-        json!({ "ok": true, "approved": approved })
+        json!({
+            "ok": true,
+            "approved": decision.approved,
+            "edited_cmd": decision.edited_cmd,
+        })
     }
 
     fn upsert_audit(&self, session: McpAuditSession) {
@@ -297,6 +312,15 @@ impl McpMonitor {
     }
 
     pub fn resolve_approval(&self, id: u64, approved: bool) -> Option<McpPendingApprovalView> {
+        self.resolve_approval_with_edit(id, approved, None)
+    }
+
+    pub fn resolve_approval_with_edit(
+        &self,
+        id: u64,
+        approved: bool,
+        edited_cmd: Option<String>,
+    ) -> Option<McpPendingApprovalView> {
         let entry = {
             let mut inner = self.lock();
             let pos = inner
@@ -305,8 +329,16 @@ impl McpMonitor {
                 .position(|p| p.view.id == id)?;
             inner.pending_approvals.remove(pos)
         };
+        let edited_cmd = edited_cmd
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
         // A server that already gave up just drops the reply.
-        let _ = entry.responder.map(|tx| tx.send(approved));
+        let _ = entry.responder.map(|tx| {
+            tx.send(ApprovalDecision {
+                approved,
+                edited_cmd,
+            })
+        });
         self.emit(McpUiEvent::ApprovalResolved { id });
         self.emit(McpUiEvent::Changed);
         Some(entry.view)
@@ -347,7 +379,10 @@ fn err(message: impl Into<String>) -> Value {
 // Calls from the server (stdio) process. Each is a single blocking socket round
 // trip; they fail fast when the desktop app is not running.
 
-pub fn request_approval(socket: &Path, request: &McpPendingApprovalView) -> Result<bool, String> {
+pub fn request_approval(
+    socket: &Path,
+    request: &McpPendingApprovalView,
+) -> Result<ApprovalDecision, String> {
     let reply = send_socket_request(
         socket,
         &json!({ "op": "approval_request", "request": request }),
@@ -360,7 +395,14 @@ pub fn request_approval(socket: &Path, request: &McpPendingApprovalView) -> Resu
             .unwrap_or("Approval request failed")
             .to_owned());
     }
-    Ok(reply["approved"].as_bool().unwrap_or(false))
+    Ok(ApprovalDecision {
+        approved: reply["approved"].as_bool().unwrap_or(false),
+        edited_cmd: reply["edited_cmd"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+    })
 }
 
 pub fn publish_audit(socket: &Path, session: &McpAuditSession) {
@@ -439,8 +481,37 @@ pub fn open_split_pane(socket: &Path, cwd: Option<&str>) -> Result<(), String> {
     ctl(socket, json!({ "op": "split", "cwd": cwd })).map(|_| ())
 }
 
+pub fn read_terminal_buffer(
+    socket: &Path,
+    session_id: Option<&str>,
+    lines: usize,
+) -> Result<String, String> {
+    let reply = ctl_with_timeout(
+        socket,
+        json!({ "op": "read_buffer", "session_id": session_id, "lines": lines }),
+        BUFFER_CALL_TIMEOUT,
+    )?;
+    Ok(reply["content"].as_str().unwrap_or_default().to_owned())
+}
+
+pub fn get_last_command_output(
+    socket: &Path,
+    session_id: Option<&str>,
+) -> Result<String, String> {
+    let reply = ctl_with_timeout(
+        socket,
+        json!({ "op": "last_output", "session_id": session_id }),
+        BUFFER_CALL_TIMEOUT,
+    )?;
+    Ok(reply["content"].as_str().unwrap_or_default().to_owned())
+}
+
 fn ctl(socket: &Path, payload: Value) -> Result<Value, String> {
-    let reply = send_socket_request(socket, &payload, Some(QUICK_CALL_TIMEOUT))?;
+    ctl_with_timeout(socket, payload, QUICK_CALL_TIMEOUT)
+}
+
+fn ctl_with_timeout(socket: &Path, payload: Value, timeout: Duration) -> Result<Value, String> {
+    let reply = send_socket_request(socket, &payload, Some(timeout))?;
     let reply: Value = serde_json::from_str(&reply).map_err(|e| format!("Invalid reply: {e}"))?;
     if reply["ok"].as_bool() != Some(true) {
         return Err(reply["error"]
@@ -578,7 +649,13 @@ mod tests {
             Ok(McpUiEvent::ApprovalRequested { .. })
         ));
         assert!(monitor.resolve_approval(id, true).is_some());
-        assert_eq!(server.join().unwrap(), Ok(true));
+        assert_eq!(
+            server.join().unwrap(),
+            Ok(ApprovalDecision {
+                approved: true,
+                edited_cmd: None,
+            })
+        );
         assert!(monitor.snapshot().pending_approvals.is_empty());
         assert!(monitor.resolve_approval(id, true).is_none());
 

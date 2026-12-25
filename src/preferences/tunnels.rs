@@ -262,6 +262,85 @@ impl TunnelsPage {
         }
     }
 
+    pub fn toggle_rule_by_id(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_rule(id, window, cx);
+    }
+
+    /// Ensures a local forward (`127.0.0.1:<remote_port> -> 127.0.0.1:<remote_port>`)
+    /// exists for `host_id` and starts it immediately.
+    pub fn quick_forward_local_port(
+        &mut self,
+        host_id: u64,
+        remote_port: u16,
+        label: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let language = self.language(cx);
+        let existing_id = self
+            .store
+            .read(cx)
+            .current
+            .tunnels
+            .iter()
+            .find(|r| {
+                r.host_id == host_id
+                    && r.kind == TunnelKind::Local
+                    && r.target_port == remote_port
+            })
+            .map(|r| r.id);
+
+        let rule_id = if let Some(id) = existing_id {
+            if self.running.contains_key(&id) {
+                crate::notify::info(
+                    format!(
+                        "{} http://127.0.0.1:{remote_port}",
+                        language.text("Tunnel already active at", "端口隧道已运行在")
+                    ),
+                    window,
+                    cx,
+                );
+                return;
+            }
+            id
+        } else {
+            let mut allocated = 0u64;
+            let saved = self.save(
+                |settings| {
+                    let id = settings.next_tunnel_id;
+                    settings.next_tunnel_id = settings.next_tunnel_id.saturating_add(1);
+                    allocated = id;
+                    settings.tunnels.push(PortForwardRule {
+                        id,
+                        name: label,
+                        kind: TunnelKind::Local,
+                        host_id,
+                        bind_address: "127.0.0.1".into(),
+                        bind_port: remote_port,
+                        target_host: "127.0.0.1".into(),
+                        target_port: remote_port,
+                    });
+                },
+                window,
+                cx,
+            );
+            if !saved || allocated == 0 {
+                return;
+            }
+            allocated
+        };
+
+        self.toggle_rule(rule_id, window, cx);
+        crate::notify::success(
+            format!(
+                "{} 127.0.0.1:{remote_port}",
+                language.text("Forwarding port to", "已拉起本地端口转发：")
+            ),
+            window,
+            cx,
+        );
+    }
+
     fn language(&self, cx: &App) -> Language {
         self.store.read(cx).current.language
     }

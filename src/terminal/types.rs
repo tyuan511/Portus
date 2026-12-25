@@ -9,7 +9,6 @@ use gpui_terminal::{
     GridSize, PtyCommand, PtyTransport, TerminalStyle, Transport,
 };
 
-use crate::agent_bus::default_socket_path;
 use crate::protocols::{SerialTransport, TelnetTransport};
 use crate::settings::{
     BellMode, CursorStyle, HostKeyPolicy, HostProtocol, Language, LineHeightPreset,
@@ -179,6 +178,7 @@ impl Transport for SessionTransport {
 
 pub enum TerminalStatus {
     Connecting(String),
+    DeferredConnect(String),
     StartFailed(String),
     Exited(Option<i32>),
     IoError(String),
@@ -191,6 +191,10 @@ impl TerminalStatus {
             Self::Connecting(target) => format!(
                 "{} {target}…",
                 language.text("Connecting to", "正在连接")
+            ),
+            Self::DeferredConnect(target) => format!(
+                "{} {target}",
+                language.text("Session restored — click Connect to reach", "会话已恢复 — 点击连接至")
             ),
             Self::StartFailed(error) => format!(
                 "{} {error}",
@@ -312,7 +316,7 @@ pub(super) fn default_font_family() -> &'static str {
 }
 
 
-pub(super) fn shell_command(shell: &ShellSettings, shell_integration: bool, session_id: &str) -> PtyCommand {
+pub(super) fn shell_command(shell: &ShellSettings, shell_integration: bool) -> PtyCommand {
     let executable = shell.executable();
     let mut command = PtyCommand::new(&executable);
     let mut handled_login = false;
@@ -323,20 +327,23 @@ pub(super) fn shell_command(shell: &ShellSettings, shell_integration: bool, sess
     if cfg!(unix) && shell.login && !handled_login {
         command = command.arg("-l");
     }
-    #[cfg(unix)]
-    match crate::claude_hooks::plugin_dirs() {
-        Ok(Some(dirs)) => command = command.env("CLAUDE_CODE_PLUGIN_DIRS", dirs),
-        Ok(None) => {}
-        Err(error) => eprintln!("Could not prepare Claude Code hooks: {error}"),
-    }
-    let socket = default_socket_path();
     command
         .env("TERM", "xterm-256color")
         .env("COLORTERM", "truecolor")
         .env("TERM_PROGRAM", "Portus")
         .env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"))
-        .env("PORTUS_SESSION_ID", session_id)
-        .env("PORTUS_SOCKET", socket.as_os_str())
+}
+
+pub(super) fn custom_pty_command(program: &str, args: &[String]) -> PtyCommand {
+    let mut command = PtyCommand::new(program);
+    for arg in args {
+        command = command.arg(arg);
+    }
+    command
+        .env("TERM", "xterm-256color")
+        .env("COLORTERM", "truecolor")
+        .env("TERM_PROGRAM", "Portus")
+        .env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"))
 }
 
 pub(super) fn directory_title(path: &Path) -> String {

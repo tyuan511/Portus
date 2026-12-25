@@ -166,6 +166,7 @@ pub fn default_shortcuts() -> Vec<ShortcutBinding> {
         ("clear_buffer", "⇧⌘K"),
         ("drawer_sftp", "⇧⌘E"),
         ("drawer_snippets", "⇧⌘S"),
+        ("drawer_herdr", "⇧⌘A"),
         ("settings", "⌘,"),
         ("zoom_in", "⌘="),
         ("zoom_out", "⌘-"),
@@ -461,7 +462,28 @@ pub struct KeychainEntry {
     pub notes: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyKind {
+    #[default]
+    None,
+    Socks5,
+    Http,
+    Command,
+}
+
+impl ProxyKind {
+    pub fn label(self, language: Language) -> &'static str {
+        match self {
+            Self::None => language.text("Direct", "直连"),
+            Self::Socks5 => "SOCKS5",
+            Self::Http => "HTTP CONNECT",
+            Self::Command => "ProxyCommand",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostProfile {
     pub id: u64,
     pub name: String,
@@ -490,6 +512,14 @@ pub struct HostProfile {
     pub jump_relay_keychain_id: Option<u64>,
     #[serde(default)]
     pub jump_relay_password: String,
+    #[serde(default)]
+    pub forward_agent: bool,
+    #[serde(default)]
+    pub proxy_kind: ProxyKind,
+    #[serde(default)]
+    pub proxy_address: String,
+    #[serde(default)]
+    pub is_production: bool,
     #[serde(default)]
     pub group: String,
     #[serde(default)]
@@ -545,6 +575,21 @@ impl HostProfile {
     pub fn references_keychain(&self, keychain_id: u64) -> bool {
         self.keychain_id == Some(keychain_id)
             || self.jump_relay_keychain_id == Some(keychain_id)
+    }
+
+    pub fn is_prod_host(&self) -> bool {
+        if self.is_production {
+            return true;
+        }
+        let matches_prod = |s: &str| {
+            let lower = s.trim().to_ascii_lowercase();
+            lower == "prod"
+                || lower == "production"
+                || lower.contains("prod")
+                || s.contains("生产")
+                || s.contains("线上")
+        };
+        matches_prod(&self.group) || self.tags.iter().any(|t| matches_prod(t))
     }
 }
 
@@ -936,6 +981,11 @@ pub struct Settings {
     pub sftp_conflict: SftpConflictPolicy,
     pub sftp_concurrency: u8,
     pub sftp_show_hidden: bool,
+    pub remote_editor: String,
+    pub lazy_ssh_restore: bool,
+    pub herdr_socket_path: String,
+    pub herdr_session: String,
+    pub default_agent_cli: String,
     pub shortcuts: Vec<ShortcutBinding>,
     pub auto_check_updates: bool,
     pub hosts: Vec<HostProfile>,
@@ -988,6 +1038,11 @@ impl Default for Settings {
             sftp_conflict: SftpConflictPolicy::default(),
             sftp_concurrency: 4,
             sftp_show_hidden: true,
+            remote_editor: String::new(),
+            lazy_ssh_restore: true,
+            herdr_socket_path: String::new(),
+            herdr_session: String::new(),
+            default_agent_cli: "claude".to_owned(),
             shortcuts: default_shortcuts(),
             auto_check_updates: true,
             hosts: Vec::new(),
@@ -1569,6 +1624,7 @@ mod tests {
             group: "Production".into(),
             tags: vec!["build".into(), "ci".into()],
             last_connected: None,
+            ..Default::default()
         };
         store
             .update(|settings| {
@@ -1694,6 +1750,7 @@ mod tests {
             group: String::new(),
             tags: Vec::new(),
             last_connected: None,
+            ..Default::default()
         };
         let adhoc_host = HostProfile {
             id: 0,

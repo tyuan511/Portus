@@ -90,6 +90,7 @@ fn host_key_policy_governs_unknown_server_keys() {
             host_key_policy: policy,
             known_hosts: Some(known_hosts.to_path_buf()),
             forwarded_tx: None,
+            forward_agent: false,
         }
     }
 
@@ -179,6 +180,7 @@ fn sample_host(id: u64, name: &str, address: &str, user: &str, port: u16) -> Hos
         group: String::new(),
         tags: Vec::new(),
         last_connected: None,
+        ..Default::default()
     }
 }
 

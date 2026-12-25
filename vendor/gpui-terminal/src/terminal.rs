@@ -177,6 +177,11 @@ impl<T: Transport> Terminal<T> {
         self.sink.grid().lock().export_text()
     }
 
+    /// Exports only the last `max_lines` logical lines as UTF-8 plain text.
+    pub fn export_tail_text(&self, max_lines: usize) -> String {
+        self.sink.grid().lock().export_tail_text(max_lines)
+    }
+
     /// Scrolls the viewport to the oldest line in scrollback.
     pub fn scroll_to_top(&self) -> bool {
         self.sink.grid().lock().scroll_to_top()

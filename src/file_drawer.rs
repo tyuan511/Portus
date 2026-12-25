@@ -1,10 +1,12 @@
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, SystemTime};
 
 use gpui_kit::{
-    AppContext as _, ClickEvent, Context, Entity, EventEmitter, FontWeight,
+    AppContext as _, ClickEvent, Context, Entity, EventEmitter, ExternalPaths, FontWeight,
     InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Render,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
     component::{
@@ -19,8 +21,8 @@ use crate::file_icons::classify_file;
 use crate::icons::Icon;
 use crate::settings::{HostProfile, SettingsStore};
 use crate::sftp::{
-    FileEntry, SftpClient, SftpEvent, SftpOptions, SftpRequest, join_remote_path,
-    parent_remote_path,
+    FileEntry, SftpClient, SftpEvent, SftpOptions, SftpRequest, TransferDirection,
+    TransferProgress, join_remote_path, parent_remote_path,
 };
 use crate::ssh::{SshControl, SshRoute};
 use crate::terminal::TerminalSession;
@@ -74,8 +76,17 @@ pub struct FileDrawer {
     entries: Vec<FileEntry>,
     local_scan_seq: u64,
     selected_path: Option<String>,
+    filter_input: Entity<InputState>,
+    filter_query: String,
     mkdir_input: Entity<InputState>,
     mkdir_open: bool,
+    rename_target: Option<String>,
+    rename_input: Entity<InputState>,
+    chmod_target: Option<String>,
+    chmod_input: Entity<InputState>,
+    transfers: HashMap<u64, TransferProgress>,
+    pending_uploads: Vec<PathBuf>,
+    edit_watchers: HashMap<String, Task<()>>,
     prompt_sub: Option<Subscription>,
     git_branch: Option<String>,
     git_changes: Vec<GitChangeItem>,
@@ -86,7 +97,10 @@ pub struct FileDrawer {
     diff_content: String,
     diff_loading: bool,
     diff_seq: u64,
+    _filter_events: Subscription,
     _mkdir_events: Subscription,
+    _rename_events: Subscription,
+    _chmod_events: Subscription,
     _updates: Subscription,
 }
 
@@ -98,6 +112,16 @@ impl FileDrawer {
             .filter(|p| p.parent().is_some())
             .or_else(dirs::home_dir)
             .unwrap_or_else(|| PathBuf::from("/"));
+        let filter_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(language.text("Filter files…", "过滤文件…"))
+        });
+        let filter_events = cx.subscribe(&filter_input, |this, input, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.filter_query = input.read(cx).value().trim().to_lowercase();
+                cx.notify();
+            }
+        });
         let mkdir_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(language.text("New folder…", "新建文件夹…"))
@@ -105,6 +129,24 @@ impl FileDrawer {
         let mkdir_events = cx.subscribe_in(&mkdir_input, window, |this, _, event, window, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
                 this.create_folder(window, cx);
+            }
+        });
+        let rename_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(language.text("New name…", "新名称…"))
+        });
+        let rename_events = cx.subscribe_in(&rename_input, window, |this, _, event, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.submit_rename(window, cx);
+            }
+        });
+        let chmod_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(language.text("Octal mode, e.g. 644 or 755", "八进制权限，如 644 或 755"))
+        });
+        let chmod_events = cx.subscribe_in(&chmod_input, window, |this, _, event, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.submit_chmod(window, cx);
             }
         });
         let updates = cx.observe(&store, |_, _, cx| cx.notify());
@@ -120,8 +162,17 @@ impl FileDrawer {
             entries: Vec::new(),
             local_scan_seq: 0,
             selected_path: None,
+            filter_input,
+            filter_query: String::new(),
             mkdir_input,
             mkdir_open: false,
+            rename_target: None,
+            rename_input,
+            chmod_target: None,
+            chmod_input,
+            transfers: HashMap::new(),
+            pending_uploads: Vec::new(),
+            edit_watchers: HashMap::new(),
             prompt_sub: None,
             git_branch: None,
             git_changes: Vec::new(),
@@ -132,7 +183,10 @@ impl FileDrawer {
             diff_content: String::new(),
             diff_loading: false,
             diff_seq: 0,
+            _filter_events: filter_events,
             _mkdir_events: mkdir_events,
+            _rename_events: rename_events,
+            _chmod_events: chmod_events,
             _updates: updates,
         };
         drawer.reload_local(cx);
@@ -297,6 +351,11 @@ impl FileDrawer {
         self.sftp_events = None;
         self.sftp_control = None;
         self.prompt_sub = None;
+        self.transfers.clear();
+        self.pending_uploads.clear();
+        self.edit_watchers.clear();
+        self.rename_target = None;
+        self.chmod_target = None;
         if let Some(client) = self.client.take() {
             client.send(SftpRequest::Close);
         }
@@ -412,16 +471,34 @@ impl FileDrawer {
                 self.prompt_sub = None;
                 self.selected_path = None;
                 if let Mode::Remote { root, .. } = &mut self.mode {
-                    *root = path;
+                    *root = path.clone();
                 }
                 self.entries = entries;
+                if !self.pending_uploads.is_empty()
+                    && let Some(client) = &self.client
+                {
+                    let queued = std::mem::take(&mut self.pending_uploads);
+                    client.send(SftpRequest::UploadFiles {
+                        local_paths: queued,
+                        remote_dir: path,
+                    });
+                }
             }
             SftpEvent::Listed { path, entries } => {
                 self.selected_path = None;
                 if let Mode::Remote { root, .. } = &mut self.mode {
-                    *root = path;
+                    *root = path.clone();
                 }
                 self.entries = entries;
+                if !self.pending_uploads.is_empty()
+                    && let Some(client) = &self.client
+                {
+                    let queued = std::mem::take(&mut self.pending_uploads);
+                    client.send(SftpRequest::UploadFiles {
+                        local_paths: queued,
+                        remote_dir: path,
+                    });
+                }
             }
             SftpEvent::Refreshed { path, entries } => {
                 if !matches!(&self.mode, Mode::Remote { root, .. } if *root == path) {
@@ -453,12 +530,27 @@ impl FileDrawer {
                     cx,
                 );
             }
+            SftpEvent::TransferProgress(prog) => {
+                if prog.finished {
+                    self.transfers.remove(&prog.id);
+                } else {
+                    self.transfers.insert(prog.id, prog);
+                }
+            }
+            SftpEvent::EditReady {
+                remote_path,
+                local_path,
+            } => {
+                self.launch_local_editor_and_watch(remote_path, local_path, window, cx);
+            }
             SftpEvent::Disconnected => {
                 self.connected = false;
                 self.client = None;
                 self.sftp_control = None;
                 self.prompt_sub = None;
                 self.selected_path = None;
+                self.transfers.clear();
+                self.edit_watchers.clear();
                 self.entries.clear();
             }
         }
@@ -746,6 +838,27 @@ impl FileDrawer {
         cx.notify();
     }
 
+    pub fn upload_external_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+        let Mode::Remote { root, .. } = &self.mode else {
+            return;
+        };
+        if !self.connected {
+            self.pending_uploads.extend(paths);
+            cx.notify();
+            return;
+        }
+        if let Some(client) = &self.client {
+            client.send(SftpRequest::UploadFiles {
+                local_paths: paths,
+                remote_dir: root.clone(),
+            });
+            cx.notify();
+        }
+    }
+
     fn upload_to_remote(&mut self, cx: &mut Context<Self>) {
         let Mode::Remote { root, .. } = &self.mode else {
             return;
@@ -760,11 +873,11 @@ impl FileDrawer {
         let language = self.store.read(cx).current.language;
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: true,
-            directories: false,
+            directories: true,
             multiple: true,
             prompt: Some(
                 language
-                    .text("Upload files to server", "选择要上传的文件")
+                    .text("Upload files or folders to server", "选择要上传的文件或文件夹")
                     .into(),
             ),
         });
@@ -777,6 +890,166 @@ impl FileDrawer {
             }
         })
         .detach();
+    }
+
+    fn edit_remote_file(&mut self, remote_path: String, name: String, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let safe_name: String = name
+            .chars()
+            .map(|c| if c == '/' || c == '\\' || c == '\0' { '_' } else { c })
+            .collect();
+        let nonce = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let base_dir = std::env::temp_dir().join("portus-remote-edit");
+        let edit_dir = base_dir.join(format!("{nonce}"));
+        let _ = fs::create_dir_all(&edit_dir);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&base_dir, fs::Permissions::from_mode(0o700));
+            let _ = fs::set_permissions(&edit_dir, fs::Permissions::from_mode(0o700));
+        }
+        let local_path = edit_dir.join(safe_name);
+        client.send(SftpRequest::EditRemote {
+            remote_path,
+            local_path,
+        });
+        cx.notify();
+    }
+
+    fn launch_local_editor_and_watch(
+        &mut self,
+        remote_path: String,
+        local_path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&local_path, fs::Permissions::from_mode(0o600));
+        }
+        let (editor_cmd, language) = {
+            let s = &self.store.read(cx).current;
+            (s.remote_editor.trim().to_owned(), s.language)
+        };
+        let launched = if !editor_cmd.is_empty() {
+            let parts = shell_words::split(&editor_cmd)
+                .unwrap_or_else(|_| vec![editor_cmd.clone()]);
+            parts
+                .first()
+                .map(|bin| Command::new(bin).args(&parts[1..]).arg(&local_path).spawn())
+                .transpose()
+        } else if cfg!(target_os = "macos") {
+            Command::new("open").arg("-t").arg(&local_path).spawn().map(Some)
+        } else if cfg!(windows) {
+            Command::new("cmd")
+                .args(["/C", "start", ""])
+                .arg(&local_path)
+                .spawn()
+                .map(Some)
+        } else {
+            Command::new("xdg-open").arg(&local_path).spawn().map(Some)
+        };
+
+        if let Err(err) = launched {
+            crate::notify::error(
+                format!(
+                    "{}: {err}",
+                    language.text("Failed to open editor", "打开本地编辑器失败")
+                ),
+                window,
+                cx,
+            );
+            return;
+        }
+        crate::notify::info(
+            language.text(
+                "Opened remote file locally — saving will sync back automatically.",
+                "已在本地打开远程文件 — 保存（⌘S）将自动同步回服务器。",
+            ),
+            window,
+            cx,
+        );
+
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let initial_mtime = fs::metadata(&local_path).and_then(|m| m.modified()).ok();
+        let watch_key = remote_path.clone();
+        let watcher = cx.spawn(async move |_, cx| {
+            let mut last_mtime = initial_mtime;
+            // Watch for up to 2 hours (poll every 1s) while the SFTP session stays open.
+            for _ in 0..7200 {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let current_mtime = fs::metadata(&local_path).and_then(|m| m.modified()).ok();
+                if current_mtime.is_none() {
+                    break;
+                }
+                if current_mtime != last_mtime {
+                    last_mtime = current_mtime;
+                    client.send(SftpRequest::UploadOverwrite {
+                        local_path: local_path.clone(),
+                        remote_path: remote_path.clone(),
+                    });
+                }
+            }
+        });
+        self.edit_watchers.insert(watch_key, watcher);
+    }
+
+    fn submit_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(old_path) = self.rename_target.take() else {
+            return;
+        };
+        let new_name = self.rename_input.read(cx).value().trim().to_owned();
+        if new_name.is_empty() || new_name.contains('/') {
+            cx.notify();
+            return;
+        }
+        let parent = parent_remote_path(&old_path);
+        let new_path = join_remote_path(&parent, &new_name);
+        if let Some(client) = &self.client {
+            client.send(SftpRequest::Rename {
+                from: old_path,
+                to: new_path,
+            });
+        }
+        self.rename_input
+            .update(cx, |i, cx| i.set_value("", window, cx));
+        cx.notify();
+    }
+
+    fn submit_chmod(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.chmod_target.take() else {
+            return;
+        };
+        let raw = self.chmod_input.read(cx).value().trim().to_owned();
+        let lang = self.store.read(cx).current.language;
+        match u32::from_str_radix(&raw, 8) {
+            Ok(mode) if mode <= 0o7777 => {
+                if let Some(client) = &self.client {
+                    client.send(SftpRequest::Chmod { path, mode });
+                }
+            }
+            _ => {
+                crate::notify::error(
+                    lang.text(
+                        "Enter a valid octal mode like 644 or 755.",
+                        "请输入有效的八进制权限，例如 644 或 755。",
+                    ),
+                    window,
+                    cx,
+                );
+            }
+        }
+        self.chmod_input
+            .update(cx, |i, cx| i.set_value("", window, cx));
+        cx.notify();
     }
 
     fn download_remote_file(&mut self, remote: String, name: String, cx: &mut Context<Self>) {
@@ -832,7 +1105,9 @@ impl FileDrawer {
         let row_group = format!("drawer-file-row-{ix}");
         let mono = mono_font.to_owned();
 
-        div()
+        let click_name = item.name.clone();
+        let click_is_remote = is_remote;
+        let row = div()
             .group(row_group.clone())
             .flex_shrink_0()
             .h(px(28.))
@@ -840,7 +1115,7 @@ impl FileDrawer {
             .rounded(px(6.))
             .flex()
             .items_center()
-            .gap(px(8.))
+            .gap(px(6.))
             .bg(if is_selected {
                 colors.accent_soft()
             } else {
@@ -893,6 +1168,8 @@ impl FileDrawer {
                             } else {
                                 this.enter_dir(path.clone(), cx);
                             }
+                        } else if !is_dir && click_is_remote && event.click_count() >= 2 {
+                            this.edit_remote_file(path.clone(), click_name.clone(), cx);
                         } else {
                             if !is_dir {
                                 cx.emit(FileDrawerEvent::InsertPath(path.clone()));
@@ -902,6 +1179,26 @@ impl FileDrawer {
                     })),
             )
             .children((!is_dir && is_remote).then(|| {
+                let edit_path = item.path.clone();
+                let edit_name = item.name.clone();
+                div()
+                    .id(("file-edit", ix))
+                    .size(px(20.))
+                    .rounded(px(4.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .opacity(if is_selected { 0.9 } else { 0.0 })
+                    .group_hover(row_group.clone(), |s| s.opacity(1.0))
+                    .hover(|s| s.bg(colors.accent_soft()))
+                    .child(Icon::Edit.render(px(11.5), colors.accent))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.edit_remote_file(edit_path.clone(), edit_name.clone(), cx);
+                    }))
+            }))
+            .children((is_remote && !is_parent).then(|| {
                 let dl_path = item.path.clone();
                 let dl_name = item.name.clone();
                 div()
@@ -919,6 +1216,57 @@ impl FileDrawer {
                     .child(Icon::Import.render(px(12.), colors.accent))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.download_remote_file(dl_path.clone(), dl_name.clone(), cx)
+                    }))
+            }))
+            .children((is_remote && !is_parent).then(|| {
+                let ren_path = item.path.clone();
+                let ren_name = item.name.clone();
+                div()
+                    .id(("file-rename", ix))
+                    .size(px(20.))
+                    .rounded(px(4.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .opacity(if is_selected { 0.8 } else { 0.0 })
+                    .group_hover(row_group.clone(), |s| s.opacity(1.0))
+                    .hover(|s| s.bg(colors.surface_active_glass()))
+                    .child(Icon::Duplicate.render(px(11.), colors.secondary))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.chmod_target = None;
+                        this.rename_target = Some(ren_path.clone());
+                        this.rename_input.update(cx, |i, cx| {
+                            i.set_value(&ren_name, window, cx);
+                            i.focus(window, cx);
+                        });
+                        cx.notify();
+                    }))
+            }))
+            .children((is_remote && !is_parent).then(|| {
+                let ch_path = item.path.clone();
+                div()
+                    .id(("file-chmod", ix))
+                    .size(px(20.))
+                    .rounded(px(4.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .opacity(if is_selected { 0.8 } else { 0.0 })
+                    .group_hover(row_group.clone(), |s| s.opacity(1.0))
+                    .hover(|s| s.bg(colors.surface_active_glass()))
+                    .child(Icon::Lock.render(px(11.), colors.warning()))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.rename_target = None;
+                        this.chmod_target = Some(ch_path.clone());
+                        this.chmod_input.update(cx, |i, cx| {
+                            i.set_value("644", window, cx);
+                            i.focus(window, cx);
+                        });
+                        cx.notify();
                     }))
             }))
             .children((is_remote && !is_parent).then(|| {
@@ -944,7 +1292,8 @@ impl FileDrawer {
                             });
                         }
                     }))
-            }))
+            }));
+        row
     }
 
     fn git_change_row(
@@ -1370,16 +1719,34 @@ impl Render for FileDrawer {
                 size: 0,
             });
             let parent_count = usize::from(parent.is_some());
+            let filtered_indices: Vec<usize> = if self.filter_query.is_empty() {
+                (0..self.entries.len()).collect()
+            } else {
+                let q = self.filter_query.clone();
+                self.entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| e.name.to_lowercase().contains(&q))
+                    .map(|(i, _)| i)
+                    .collect()
+            };
             let list_font = mono_font.clone();
+            let filtered_for_list = filtered_indices.clone();
             let file_list = uniform_list(
                 "file-drawer-list",
-                self.entries.len() + parent_count,
+                filtered_indices.len() + parent_count,
                 cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
                     range
                         .map(|ix| {
-                            let (item, is_parent) = match (&parent, ix) {
-                                (Some(parent), 0) => (parent, true),
-                                _ => (&this.entries[ix - parent_count], false),
+                            let resolved = match (&parent, ix) {
+                                (Some(parent), 0) => Some((parent, true)),
+                                _ => filtered_for_list
+                                    .get(ix.saturating_sub(parent_count))
+                                    .and_then(|&real_ix| this.entries.get(real_ix))
+                                    .map(|entry| (entry, false)),
+                            };
+                            let Some((item, is_parent)) = resolved else {
+                                return div().h(px(30.));
                             };
                             let row = this.file_row(ix, item, is_parent, colors, &list_font, cx);
                             div().h(px(30.)).child(row)
@@ -1390,12 +1757,113 @@ impl Render for FileDrawer {
             .flex_1()
             .min_h_0();
 
+            let active_transfers: Vec<TransferProgress> = {
+                let mut list: Vec<_> = self.transfers.values().cloned().collect();
+                list.sort_by_key(|t| t.id);
+                list
+            };
+            let transfer_panel = (!active_transfers.is_empty()).then(|| {
+                div()
+                    .p(px(8.))
+                    .rounded(px(8.))
+                    .bg(colors.surface_glass())
+                    .border_1()
+                    .border_color(colors.accent_border())
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .children(active_transfers.into_iter().map(|t| {
+                        let pct = if t.total > 0 {
+                            ((t.transferred as f64 / t.total as f64) * 100.0).clamp(0.0, 100.0)
+                                as f32
+                        } else {
+                            50.0
+                        };
+                        let dir_icon = match t.direction {
+                            TransferDirection::Upload => Icon::Upload,
+                            TransferDirection::Download => Icon::Import,
+                        };
+                        let tid = t.id;
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.))
+                                            .child(dir_icon.render(px(11.), colors.accent))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .text_color(rgb(colors.foreground))
+                                                    .truncate()
+                                                    .child(t.name.clone()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .flex_shrink_0()
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.))
+                                                    .text_color(rgb(colors.muted))
+                                                    .child(format!(
+                                                        "{} / {}",
+                                                        format_size(t.transferred),
+                                                        format_size(t.total)
+                                                    )),
+                                            )
+                                            .child(
+                                                Button::new(("cancel-xfer", tid as usize))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .icon(Icon::Close)
+                                                    .on_click(cx.listener(move |this, _, _, _| {
+                                                        if let Some(client) = &this.client {
+                                                            client.send(SftpRequest::CancelTransfer(
+                                                                tid,
+                                                            ));
+                                                        }
+                                                    })),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .h(px(3.5))
+                                    .w_full()
+                                    .rounded_full()
+                                    .bg(colors.surface_active_glass())
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .rounded_full()
+                                            .bg(rgb(colors.accent))
+                                            .w(gpui_kit::relative(pct / 100.0)),
+                                    ),
+                            )
+                    }))
+            });
+
             let drop_zone = (is_remote && self.connected).then(|| {
                 div()
                     .id("drawer-upload-zone")
                     .mt(px(4.))
                     .px(px(12.))
-                    .py(px(11.))
+                    .py(px(10.))
                     .rounded(px(8.))
                     .border_1()
                     .border_color(colors.hairline_strong())
@@ -1420,13 +1888,13 @@ impl Render for FileDrawer {
                             .text_color(rgb(colors.secondary))
                             .child(Icon::Upload.render(px(12.), colors.accent))
                             .child(language.text(
-                                "Click to upload local files",
-                                "点击选择本地文件直接上传",
+                                "Drop files/folders here or click to upload",
+                                "拖拽文件/文件夹到此处，或点击上传",
                             )),
                     )
                     .child(language.text(
-                        "Click a file to insert its path into terminal",
-                        "点击文件可将路径插入终端",
+                        "Double-click remote file to edit locally & auto-sync",
+                        "双击远程文件本地编辑，保存自动回传",
                     ))
             });
 
@@ -1450,6 +1918,7 @@ impl Render for FileDrawer {
                         .truncate()
                         .child(current_path),
                 )
+                .child(Input::new(&self.filter_input).xsmall())
                 .children(self.mkdir_open.then(|| {
                     div()
                         .flex()
@@ -1471,15 +1940,82 @@ impl Render for FileDrawer {
                                 })),
                         )
                 }))
+                .children(self.rename_target.is_some().then(|| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Input::new(&self.rename_input).small().text_xs()),
+                        )
+                        .child(
+                            Button::new("fd-rename-ok")
+                                .primary()
+                                .xsmall()
+                                .icon(Icon::Check)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.submit_rename(window, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("fd-rename-cancel")
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::Close)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.rename_target = None;
+                                    cx.notify();
+                                })),
+                        )
+                }))
+                .children(self.chmod_target.is_some().then(|| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Input::new(&self.chmod_input).small().text_xs()),
+                        )
+                        .child(
+                            Button::new("fd-chmod-ok")
+                                .primary()
+                                .xsmall()
+                                .icon(Icon::Check)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.submit_chmod(window, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("fd-chmod-cancel")
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::Close)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.chmod_target = None;
+                                    cx.notify();
+                                })),
+                        )
+                }))
                 .child(file_list)
+                .children(transfer_panel)
                 .children(drop_zone)
                 .into_any_element()
         };
 
         div()
+            .id("file-drawer-root")
             .size_full()
             .flex()
             .flex_col()
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                this.upload_external_paths(paths.paths().to_vec(), cx);
+            }))
             .child(header)
             .child(
                 div()

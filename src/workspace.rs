@@ -1,5 +1,6 @@
 mod docker_logs;
 mod drawers;
+mod herdr_drawer;
 mod panes;
 mod titlebar;
 mod types;
@@ -27,6 +28,7 @@ use gpui_kit::{
 
 use crate::agent_bus::{AgentBus, AgentControlCommand, AgentSessionSnapshot};
 use crate::file_drawer::{FileDrawer, FileDrawerEvent};
+use crate::herdr::{HerdrAgentStatus, HerdrManager, HerdrUiEvent};
 use crate::icons::Icon;
 use crate::mcp::McpUiEvent;
 use crate::mcp_bridge::McpMonitor;
@@ -39,7 +41,9 @@ use crate::preferences::{
     HostsEvent, HostsPage, KeychainPage, Preferences, PreferencesEvent, SnippetsEvent, SnippetsPage,
     TunnelsPage,
 };
-use crate::quick_connect::{QuickConnectEvent, QuickConnectPalette};
+use crate::quick_connect::{
+    PaletteContext, PaletteHerdrAgent, PaletteTabItem, QuickConnectEvent, QuickConnectPalette,
+};
 use crate::settings::{
     HostProfile, HostProtocol, Language, MAX_FONT_SIZE, MIN_FONT_SIZE, SavedPane,
     SavedPaneNode, SavedSession, SavedTab, SessionWriter, SettingsStore, Snippet,
@@ -57,7 +61,8 @@ use crate::{
     JumpPrevPrompt, MinimizeWindow, NewGitWorktree, NewTab, NextTab, PreviousTab, ReopenClosedTab,
     ResetZoom, SelectTab, ShowHosts, ShowSettings, ShowSnippets, ShowTunnels, ShowVault,
     SplitHorizontal, SplitVertical, ToggleBroadcastInput, ToggleFilesDrawer, ToggleFullscreen,
-    ToggleQuickConnect, ToggleSnippetsDrawer, ToggleZoomPane, UseSelectionForFind, ZoomIn, ZoomOut,
+    ToggleHerdrDrawer, ToggleQuickConnect, ToggleSnippetsDrawer, ToggleZoomPane,
+    UseSelectionForFind, ZoomIn, ZoomOut,
 };
 
 
@@ -66,6 +71,7 @@ use types::*;
 #[derive(Clone)]
 pub struct SharedWorkspaceServices {
     pub mcp_monitor: Arc<McpMonitor>,
+    pub herdr: Arc<HerdrManager>,
     pub updater: Arc<UpdateManager>,
     pub sync_manager: Arc<SyncManager>,
 }
@@ -96,6 +102,10 @@ pub struct Workspace {
     snippets: Option<Entity<SnippetsPage>>,
     tunnels: Option<Entity<TunnelsPage>>,
     mcp_monitor: Arc<McpMonitor>,
+    herdr: Arc<HerdrManager>,
+    herdr_prompt_target: Option<String>,
+    herdr_prompt_input: Option<Entity<InputState>>,
+    _herdr_prompt_sub: Option<Subscription>,
     agent_bus: Option<Arc<AgentBus>>,
     updater: Arc<UpdateManager>,
     sync_manager: Arc<SyncManager>,
@@ -106,6 +116,9 @@ pub struct Workspace {
     quick_connect_open: bool,
     worktree_modal_open: bool,
     worktree_branch_input: Option<Entity<InputState>>,
+    worktree_base_input: Option<Entity<InputState>>,
+    worktree_agent_kind: Option<String>,
+    worktree_items: Vec<worktree::GitWorktreeEntry>,
     worktree_repo_root: Option<PathBuf>,
     _worktree_sub: Option<Subscription>,
     new_tab_menu_open: bool,
@@ -138,6 +151,7 @@ impl Workspace {
     pub fn shared_services(&self) -> SharedWorkspaceServices {
         SharedWorkspaceServices {
             mcp_monitor: Arc::clone(&self.mcp_monitor),
+            herdr: Arc::clone(&self.herdr),
             updater: Arc::clone(&self.updater),
             sync_manager: Arc::clone(&self.sync_manager),
         }
@@ -201,6 +215,11 @@ impl Workspace {
                 this.opacity = opacity;
                 apply_window_style(window, opacity, next_dark, cx);
             }
+            this.herdr.update_config(
+                (!saved.herdr_socket_path.trim().is_empty())
+                    .then(|| saved.herdr_socket_path.clone()),
+                (!saved.herdr_session.trim().is_empty()).then(|| saved.herdr_session.clone()),
+            );
             this.sync_file_drawer(window, cx);
             if this.agent_bus.is_some() && saved.sync.auto_sync && saved.sync.is_configured() {
                 this.auto_sync_gen = this.auto_sync_gen.wrapping_add(1);
@@ -243,16 +262,75 @@ impl Workspace {
         });
 
         let is_primary = shared.is_none();
-        let (mcp_monitor, agent_bus, updater, sync_manager, session_writer) =
+        let (mcp_monitor, herdr, agent_bus, updater, sync_manager, session_writer) =
             if let Some(services) = shared {
                 (
                     services.mcp_monitor,
+                    services.herdr,
                     None,
                     services.updater,
                     services.sync_manager,
                     None,
                 )
             } else {
+                let (herdr_tx, herdr_rx) = async_channel::unbounded::<HerdrUiEvent>();
+                let (herdr_sock, herdr_sess) = {
+                    let s = &settings.read(cx).current;
+                    (
+                        (!s.herdr_socket_path.trim().is_empty()).then(|| s.herdr_socket_path.clone()),
+                        (!s.herdr_session.trim().is_empty()).then(|| s.herdr_session.clone()),
+                    )
+                };
+                let herdr = HerdrManager::start(herdr_sock, herdr_sess, Some(herdr_tx));
+                cx.spawn_in(window, async move |ws, cx| {
+                    while let Ok(ev) = herdr_rx.recv().await {
+                        let _ = cx.update(|window, cx| {
+                            let _ = ws.update(cx, |this, cx| {
+                                match ev {
+                                    HerdrUiEvent::Changed => {}
+                                    HerdrUiEvent::AgentAttention {
+                                        pane_id,
+                                        agent_name,
+                                        status,
+                                        ..
+                                    } => {
+                                        let lang = this.language;
+                                        let title = match status {
+                                            HerdrAgentStatus::Blocked => format!(
+                                                "Herdr · {agent_name} {}",
+                                                lang.text("needs your input", "等待你确认")
+                                            ),
+                                            HerdrAgentStatus::Done => format!(
+                                                "Herdr · {agent_name} {}",
+                                                lang.text("finished", "已完成")
+                                            ),
+                                            _ => format!("Herdr · {agent_name}"),
+                                        };
+                                        if !crate::platform::is_app_active()
+                                            || !window.is_window_active()
+                                        {
+                                            crate::platform::send_os_notification_with_sound(
+                                                &title,
+                                                &pane_id,
+                                                "Glass",
+                                            );
+                                            if status == HerdrAgentStatus::Blocked {
+                                                crate::platform::request_user_attention();
+                                            }
+                                        }
+                                        if status == HerdrAgentStatus::Blocked {
+                                            crate::notify::warning(title, window, cx);
+                                        } else {
+                                            crate::notify::success(title, window, cx);
+                                        }
+                                    }
+                                }
+                                cx.notify();
+                            });
+                        });
+                    }
+                })
+                .detach();
                 let (agent_cmd_tx, agent_cmd_rx) =
                     async_channel::unbounded::<AgentControlCommand>();
                 // Stdio MCP servers reach the app through the agent socket: approvals,
@@ -668,7 +746,7 @@ impl Workspace {
                     .read(cx)
                     .config_dir()
                     .map(|dir| SessionWriter::start(dir.to_owned()));
-                (mcp_monitor, Some(agent_bus), updater, sync_manager, session_writer)
+                (mcp_monitor, herdr, Some(agent_bus), updater, sync_manager, session_writer)
             };
         let session_shutdown = cx.on_app_quit(|this, cx| {
             this.finish_session(cx);
@@ -701,6 +779,10 @@ impl Workspace {
             snippets: None,
             tunnels: None,
             mcp_monitor,
+            herdr,
+            herdr_prompt_target: None,
+            herdr_prompt_input: None,
+            _herdr_prompt_sub: None,
             agent_bus,
             updater,
             sync_manager,
@@ -711,6 +793,9 @@ impl Workspace {
             quick_connect_open: false,
             worktree_modal_open: false,
             worktree_branch_input: None,
+            worktree_base_input: None,
+            worktree_agent_kind: None,
+            worktree_items: Vec::new(),
             worktree_repo_root: None,
             _worktree_sub: None,
             new_tab_menu_open: false,
@@ -897,9 +982,14 @@ impl Workspace {
             SavedPane::Host { host } => {
                 let settings = &self.settings.read(cx).current;
                 let host_profile = host.resolve(&settings.hosts)?;
+                let lazy = settings.lazy_ssh_restore && host_profile.protocol == HostProtocol::Ssh;
                 let (host, route) = SshRoute::prepare(&host_profile, settings);
                 let cfg = terminal_config.clone();
-                cx.new(|cx| TerminalSession::ssh(cfg, host, route, window, cx))
+                if lazy {
+                    cx.new(|cx| TerminalSession::ssh_deferred(cfg, host, route, window, cx))
+                } else {
+                    cx.new(|cx| TerminalSession::ssh(cfg, host, route, window, cx))
+                }
             }
         };
         let id = self.alloc_pane_id();
@@ -1215,6 +1305,28 @@ impl Workspace {
                     .update(cx, |drawer, cx| drawer.focus_path(&path, cx));
                 cx.notify();
             }
+            AgentControlCommand::ReadTerminalBuffer {
+                session_id,
+                lines,
+                last_command_only,
+                reply,
+            } => {
+                let res = match self.find_terminal_by_session_id(session_id.as_deref(), cx) {
+                    Some(term) => {
+                        let t = term.read(cx);
+                        if last_command_only {
+                            t.read_last_command_output(cx).ok_or_else(|| {
+                                "No completed shell command mark (OSC 133) found in this terminal."
+                                    .to_owned()
+                            })
+                        } else {
+                            Ok(t.read_scrollback_tail(lines, cx))
+                        }
+                    }
+                    None => Err("No matching active terminal session found.".to_owned()),
+                };
+                let _ = reply.send(res);
+            }
         }
     }
 
@@ -1260,6 +1372,33 @@ impl Workspace {
                 return;
             }
         }
+    }
+
+    pub(super) fn open_local_command_tab(
+        &mut self,
+        program: &str,
+        args: &[String],
+        cwd: Option<PathBuf>,
+        title: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cfg = self.terminal_config.clone();
+        let terminal =
+            cx.new(|cx| TerminalSession::local_with_command(cfg, program, args, cwd, title, cx));
+        let pane = self.make_pane(terminal.clone(), window, cx);
+        let id = self.alloc_tab_id();
+        let pane_id = self.alloc_pane_id();
+        self.tabs.push(Tab::single(id, pane_id, pane));
+        self.active = self.tabs.len() - 1;
+        self.telemetry_open = false;
+        terminal.read(cx).focus_handle().focus(window, cx);
+        self.sync_last_local_cwd(cx);
+        self.sync_file_drawer(window, cx);
+        self.scroll_active_tab_into_view();
+        self.sync_agent_bus(cx);
+        self.save_session(cx);
+        cx.notify();
     }
 
     fn spawn_local_tab_in_cwd(
@@ -1766,6 +1905,25 @@ impl Workspace {
                             });
                         });
                     }
+                    PreferencesEvent::TakeOverHost(host_name) => {
+                        let target_name = host_name.clone();
+                        let _ = main_win_handle.update(cx, |_, main_win, cx| {
+                            main_win.activate_window();
+                            let _ = ws_weak.update(cx, |ws, cx| {
+                                let host = ws
+                                    .settings
+                                    .read(cx)
+                                    .current
+                                    .hosts
+                                    .iter()
+                                    .find(|h| h.name == target_name)
+                                    .cloned();
+                                if let Some(host) = host {
+                                    ws.connect_host(host, main_win, cx);
+                                }
+                            });
+                        });
+                    }
                 })
                 .detach();
                 prefs
@@ -1865,6 +2023,29 @@ impl Workspace {
                 QuickConnectEvent::RunSnippet(snippet) => {
                     this.run_snippet(snippet, window, cx);
                 }
+                QuickConnectEvent::SwitchTab(idx) => {
+                    if *idx < this.tabs.len() {
+                        this.active = *idx;
+                        this.telemetry_open = false;
+                        this.restore_active_focus(window, cx);
+                        this.sync_file_drawer(window, cx);
+                        this.scroll_active_tab_into_view();
+                    }
+                }
+                QuickConnectEvent::AttachHerdrAgent { target, label, cwd } => {
+                    this.open_herdr_attach_tab(
+                        Some(target.clone()),
+                        cwd.clone().map(PathBuf::from),
+                        Some(label.clone()),
+                        window,
+                        cx,
+                    );
+                }
+                QuickConnectEvent::ToggleTunnel(id) => {
+                    let id = *id;
+                    this.ensure_tunnels(window, cx)
+                        .update(cx, |t, cx| t.toggle_rule_by_id(id, window, cx));
+                }
                 QuickConnectEvent::NewLocalTab => this.new_tab(window, cx),
                 QuickConnectEvent::NewWindow => {
                     window.dispatch_action(Box::new(crate::NewWindow), cx);
@@ -1897,6 +2078,9 @@ impl Workspace {
                 }
                 QuickConnectEvent::ToggleSnippetsDrawer => {
                     this.toggle_right_drawer(RightDrawer::Snippets, window, cx);
+                }
+                QuickConnectEvent::ToggleHerdrDrawer => {
+                    this.toggle_right_drawer(RightDrawer::Herdr, window, cx);
                 }
                 QuickConnectEvent::ToggleDockerDrawer => {
                     if this
@@ -2874,8 +3058,50 @@ impl Workspace {
     fn toggle_quick_connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.quick_connect_open = !self.quick_connect_open;
         if self.quick_connect_open {
-            self.ensure_quick_connect(window, cx)
-                .update(cx, |qc, cx| qc.focus_input(window, cx));
+            let lang = self.language;
+            let open_tabs: Vec<PaletteTabItem> = self
+                .tabs
+                .iter()
+                .enumerate()
+                .filter_map(|(index, tab)| {
+                    let term = tab.active_pane()?.terminal.read(cx);
+                    let title = tab
+                        .custom_title
+                        .clone()
+                        .unwrap_or_else(|| term.title().to_owned());
+                    let subtitle = term
+                        .host_profile()
+                        .map(|h| h.endpoint())
+                        .or_else(|| term.cwd().map(str::to_owned))
+                        .unwrap_or_else(|| "Local shell".to_owned());
+                    Some(PaletteTabItem {
+                        index,
+                        title,
+                        subtitle,
+                        is_ssh: term.is_ssh(),
+                    })
+                })
+                .collect();
+            let herdr_agents: Vec<PaletteHerdrAgent> = self
+                .herdr
+                .snapshot()
+                .agents
+                .into_iter()
+                .map(|a| PaletteHerdrAgent {
+                    target: a.target_ref(),
+                    label: a.display_name(),
+                    status: a.agent_status.label(lang).to_owned(),
+                    cwd: a.effective_cwd().map(str::to_owned),
+                })
+                .collect();
+            let pal_ctx = PaletteContext {
+                open_tabs,
+                herdr_agents,
+            };
+            self.ensure_quick_connect(window, cx).update(cx, |qc, cx| {
+                qc.set_context(pal_ctx, cx);
+                qc.focus_input(window, cx);
+            });
         } else {
             self.quick_connect = None;
             self._quick_connect_events = None;
@@ -3186,6 +3412,9 @@ impl Render for Workspace {
                         .into_any_element(),
                     )
                 }
+                Some(RightDrawer::Herdr) => {
+                    Some(self.herdr_drawer(colors, window, cx).into_any_element())
+                }
                 None => None,
             };
 
@@ -3352,6 +3581,10 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &ToggleFilesDrawer, window, cx| {
                 this.toggle_right_drawer(RightDrawer::Files, window, cx);
+                cx.stop_propagation();
+            }))
+            .on_action(cx.listener(|this, _: &ToggleHerdrDrawer, window, cx| {
+                this.toggle_right_drawer(RightDrawer::Herdr, window, cx);
                 cx.stop_propagation();
             }))
             .on_action(cx.listener(|this, _: &ShowSettings, window, cx| {

@@ -32,6 +32,13 @@ pub(super) const TELEMETRY_PROBE_CMD: &str = "L=$(cut -d' ' -f1-3 /proc/loadavg 
       $DK ps -a --format '{{.Names}}\\t{{.Image}}\\t{{.Status}}\\t{{.State}}\\t{{.Ports}}' 2>/dev/null | head -n 30; \
       echo '===DOCKER_STATS==='; \
       $DK stats --no-stream --format '{{.Name}}\\t{{.CPUPerc}}\\t{{.MemUsage}}\\t{{.MemPerc}}' 2>/dev/null | head -n 30; \
+    fi; \
+    if command -v herdr >/dev/null 2>&1; then \
+      echo '===HERDR_SESSIONS==='; \
+      if [ -S \"${XDG_CONFIG_HOME:-$HOME/.config}/herdr/herdr.sock\" ]; then echo default; fi; \
+      for s in \"${XDG_CONFIG_HOME:-$HOME/.config}/herdr/sessions\"/*/herdr.sock; do \
+        [ -S \"$s\" ] && basename \"$(dirname \"$s\")\"; \
+      done; \
     fi";
 pub(super) const TELEMETRY_FRAME_BEGIN: &str = "__BWK_TELE_B__";
 pub(super) const TELEMETRY_FRAME_END: &str = "__BWK_TELE_E__";
@@ -60,6 +67,7 @@ pub struct ServerTelemetry {
     pub uptime: String,
     pub latency_ms: u32,
     pub containers: Vec<DockerContainer>,
+    pub herdr_sessions: Vec<String>,
 }
 
 
@@ -576,6 +584,7 @@ pub(super) fn parse_telemetry(text: &str, latency_ms: u32) -> Option<ServerTelem
     }
 
     let mut containers = Vec::new();
+    let mut herdr_sessions = Vec::new();
     let mut stats_by_name = std::collections::HashMap::<String, (f32, String, f32)>::new();
     let mut section = 0u8;
     for raw in lines {
@@ -588,7 +597,17 @@ pub(super) fn parse_telemetry(text: &str, latency_ms: u32) -> Option<ServerTelem
             section = 2;
             continue;
         }
+        if trimmed == "===HERDR_SESSIONS===" {
+            section = 3;
+            continue;
+        }
         if trimmed.is_empty() {
+            continue;
+        }
+        if section == 3 {
+            if !herdr_sessions.iter().any(|s| s == trimmed) {
+                herdr_sessions.push(trimmed.to_owned());
+            }
             continue;
         }
         if section == 1 {
@@ -650,5 +669,6 @@ pub(super) fn parse_telemetry(text: &str, latency_ms: u32) -> Option<ServerTelem
         uptime,
         latency_ms,
         containers,
+        herdr_sessions,
     })
 }

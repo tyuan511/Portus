@@ -17,8 +17,8 @@ use gpui_kit::{
 
 use crate::icons::Icon;
 use crate::settings::{
-    HostIcon, HostProfile, HostProtocol, KeychainEntry, KeychainKind, Language, SettingsStore,
-    group_hosts,
+    HostIcon, HostProfile, HostProtocol, KeychainEntry, KeychainKind, Language, ProxyKind,
+    SettingsStore, group_hosts,
 };
 use crate::ssh::supports_sftp;
 use crate::theme::Colors;
@@ -67,6 +67,9 @@ struct HostEditor {
     edit_id: Option<u64>,
     protocol: HostProtocol,
     icon: HostIcon,
+    forward_agent: bool,
+    is_production: bool,
+    proxy_kind: ProxyKind,
     keychain_choice: KeychainChoice,
     jump_choice: JumpChoice,
     jump_relay_keychain_choice: KeychainChoice,
@@ -78,6 +81,7 @@ struct HostEditor {
     username: Entity<InputState>,
     identity_file: Entity<InputState>,
     password: Entity<InputState>,
+    proxy_address: Entity<InputState>,
     jump_relay_command: Entity<InputState>,
     jump_relay_password: Entity<InputState>,
     keychain_select: Entity<SelectState<Vec<SelectChoice<KeychainChoice>>>>,
@@ -98,6 +102,10 @@ impl HostEditor {
         let edit_id = host.map(|h| h.id);
         let protocol = host.map(|h| h.protocol).unwrap_or(HostProtocol::Ssh);
         let icon = host.map(|h| h.icon).unwrap_or(HostIcon::Server);
+        let forward_agent = host.is_some_and(|h| h.forward_agent);
+        let is_production = host.is_some_and(|h| h.is_production);
+        let proxy_kind = host.map(|h| h.proxy_kind).unwrap_or(ProxyKind::None);
+        let proxy_addr_v = host.map(|h| h.proxy_address.clone()).unwrap_or_default();
         let name_v = host.map(|h| h.name.clone()).unwrap_or_default();
         let group_v = host
             .map(|h| h.group.clone())
@@ -190,6 +198,14 @@ impl HostEditor {
                 .masked(true)
                 .placeholder(language.text("Optional direct password", "可选直填密码"))
                 .default_value(pwd_v)
+        });
+        let proxy_address = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(language.text(
+                    "127.0.0.1:7890 or nc -X connect -x proxy:8080 %h %p",
+                    "127.0.0.1:7890 或 nc -X connect -x proxy:8080 %h %p",
+                ))
+                .default_value(proxy_addr_v)
         });
         let jump_relay_command = cx.new(|cx| {
             InputState::new(window, cx)
@@ -296,6 +312,9 @@ impl HostEditor {
             edit_id,
             protocol,
             icon,
+            forward_agent,
+            is_production,
+            proxy_kind,
             keychain_choice,
             jump_choice,
             jump_relay_keychain_choice,
@@ -307,6 +326,7 @@ impl HostEditor {
             username,
             identity_file,
             password,
+            proxy_address,
             jump_relay_command,
             jump_relay_password,
             keychain_select,
@@ -581,6 +601,10 @@ impl HostsPage {
             }
         };
         profile.keychain_id = keychain_id;
+        profile.forward_agent = editor.forward_agent;
+        profile.is_production = editor.is_production;
+        profile.proxy_kind = editor.proxy_kind;
+        profile.proxy_address = editor.proxy_address.read(cx).value().trim().to_owned();
         profile.jump_relay_keychain_id = if profile.jump_relay_command.is_empty() {
             None
         } else {
@@ -1366,6 +1390,111 @@ impl HostsPage {
                 }))
         });
 
+        let advanced_section = (editor.protocol == HostProtocol::Ssh).then(|| {
+            let proxy_kinds = [
+                ProxyKind::None,
+                ProxyKind::Socks5,
+                ProxyKind::Http,
+                ProxyKind::Command,
+            ];
+            let forward_agent = editor.forward_agent;
+            let is_production = editor.is_production;
+            let proxy_kind = editor.proxy_kind;
+            div()
+                .p(px(12.))
+                .rounded(px(10.))
+                .bg(colors.surface_glass())
+                .border_1()
+                .border_color(colors.hairline())
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(colors.foreground))
+                        .child(language.text(
+                            "Advanced · Proxy & Safety",
+                            "高级 · 代理与安全护栏",
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(6.))
+                        .child(
+                            Button::new("host-toggle-forward-agent")
+                                .xsmall()
+                                .icon(Icon::Key)
+                                .label(if forward_agent {
+                                    language.text("ForwardAgent: ON", "Agent 转发：开")
+                                } else {
+                                    language.text("ForwardAgent: OFF", "Agent 转发：关")
+                                })
+                                .outline()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(ed) = this.editor.as_mut() {
+                                        ed.forward_agent = !ed.forward_agent;
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                        .child(
+                            Button::new("host-toggle-production")
+                                .xsmall()
+                                .icon(Icon::Shield)
+                                .label(if is_production {
+                                    language.text("Production Guard: ON", "生产环境警示：开")
+                                } else {
+                                    language.text("Production Guard: OFF", "生产环境警示：关")
+                                })
+                                .outline()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(ed) = this.editor.as_mut() {
+                                        ed.is_production = !ed.is_production;
+                                        cx.notify();
+                                    }
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(colors.secondary))
+                                .child(language.text("Proxy Mode", "连接代理模式")),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(4.))
+                                .children(proxy_kinds.into_iter().map(|pk| {
+                                    let active = pk == proxy_kind;
+                                    let btn = Button::new(("host-proxy-kind", pk as usize))
+                                        .xsmall()
+                                        .label(pk.label(language));
+                                    let btn = if active { btn.primary() } else { btn.outline() };
+                                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(ed) = this.editor.as_mut() {
+                                            ed.proxy_kind = pk;
+                                            cx.notify();
+                                        }
+                                    }))
+                                })),
+                        )
+                        .children((proxy_kind != ProxyKind::None).then(|| {
+                            input_field(&editor.proxy_address, Some(Icon::Network), colors)
+                        })),
+                )
+        });
+
         div()
             .flex()
             .flex_col()
@@ -1373,6 +1502,7 @@ impl HostsPage {
             .child(general_section)
             .child(conn_section)
             .children(auth_section)
+            .children(advanced_section)
     }
 
     fn render_ssh_import_modal(

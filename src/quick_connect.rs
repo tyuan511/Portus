@@ -17,9 +17,38 @@ use crate::settings::{
 };
 use crate::theme::Colors;
 
+#[derive(Clone, Debug)]
+pub struct PaletteTabItem {
+    pub index: usize,
+    pub title: String,
+    pub subtitle: String,
+    pub is_ssh: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct PaletteHerdrAgent {
+    pub target: String,
+    pub label: String,
+    pub status: String,
+    pub cwd: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PaletteContext {
+    pub open_tabs: Vec<PaletteTabItem>,
+    pub herdr_agents: Vec<PaletteHerdrAgent>,
+}
+
 pub enum QuickConnectEvent {
     ConnectHost(HostProfile),
     RunSnippet(Snippet),
+    SwitchTab(usize),
+    AttachHerdrAgent {
+        target: String,
+        label: String,
+        cwd: Option<String>,
+    },
+    ToggleTunnel(u64),
     NewLocalTab,
     NewWindow,
     NewGitWorktree,
@@ -35,6 +64,7 @@ pub enum QuickConnectEvent {
     ResetZoom,
     ToggleFilesDrawer,
     ToggleSnippetsDrawer,
+    ToggleHerdrDrawer,
     ToggleDockerDrawer,
     ToggleTunnelsDrawer,
     FindInTerminal,
@@ -54,6 +84,13 @@ enum PaletteItem {
     SavedHost(HostProfile),
     /// A target typed into Quick Connect earlier, named by its spelling.
     RecentTarget(HostProfile),
+    ActiveTab(PaletteTabItem),
+    HerdrAgent(PaletteHerdrAgent),
+    TunnelRule {
+        id: u64,
+        name: String,
+        summary: String,
+    },
     Snippet(Snippet),
     NewLocalTab,
     NewWindow,
@@ -70,6 +107,7 @@ enum PaletteItem {
     ResetZoom,
     ToggleFilesDrawer,
     ToggleSnippetsDrawer,
+    ToggleHerdrDrawer,
     ToggleDockerDrawer,
     ToggleTunnelsDrawer,
     FindInTerminal,
@@ -150,7 +188,7 @@ impl PaletteSearch {
         }
     }
 
-    fn items(&mut self, raw: &str, saved: &Settings) -> &[PaletteItem] {
+    fn items(&mut self, raw: &str, saved: &Settings, ctx: &PaletteContext) -> &[PaletteItem] {
         if self.last_query.as_deref() == Some(raw) {
             return &self.results;
         }
@@ -158,6 +196,40 @@ impl PaletteSearch {
         let needle = raw.to_lowercase();
         let terms: Vec<_> = needle.split_whitespace().collect();
         let mut items = Vec::new();
+        if !ctx.herdr_agents.is_empty() {
+            items.extend(
+                ctx.herdr_agents
+                    .iter()
+                    .filter(|a| {
+                        terms.iter().all(|&t| {
+                            a.label.to_lowercase().contains(t)
+                                || a.target.to_lowercase().contains(t)
+                                || a.status.to_lowercase().contains(t)
+                                || a.cwd
+                                    .as_deref()
+                                    .is_some_and(|c| c.to_lowercase().contains(t))
+                        })
+                    })
+                    .take(6)
+                    .cloned()
+                    .map(PaletteItem::HerdrAgent),
+            );
+        }
+        if !ctx.open_tabs.is_empty() && !needle.is_empty() {
+            items.extend(
+                ctx.open_tabs
+                    .iter()
+                    .filter(|tab| {
+                        terms.iter().all(|&t| {
+                            tab.title.to_lowercase().contains(t)
+                                || tab.subtitle.to_lowercase().contains(t)
+                        })
+                    })
+                    .take(6)
+                    .cloned()
+                    .map(PaletteItem::ActiveTab),
+            );
+        }
         items.extend(
             self.hosts
                 .iter()
@@ -183,6 +255,30 @@ impl PaletteSearch {
                 .take(MAX_RECENT_CONNECTIONS)
                 .map(|(_, host)| PaletteItem::RecentTarget(host.clone())),
         );
+        if !saved.tunnels.is_empty() && !needle.is_empty() {
+            items.extend(
+                saved
+                    .tunnels
+                    .iter()
+                    .filter(|r| {
+                        let summary = format!(
+                            "{} {}:{} {}:{}",
+                            r.name, r.bind_address, r.bind_port, r.target_host, r.target_port
+                        )
+                        .to_lowercase();
+                        terms.iter().all(|&t| summary.contains(t))
+                    })
+                    .take(5)
+                    .map(|r| PaletteItem::TunnelRule {
+                        id: r.id,
+                        name: r.name.clone(),
+                        summary: format!(
+                            "{}:{} → {}:{}",
+                            r.bind_address, r.bind_port, r.target_host, r.target_port
+                        ),
+                    }),
+            );
+        }
         items.extend(
             self.snippets
                 .iter()
@@ -218,6 +314,7 @@ impl PaletteSearch {
             ("reset zoom default font size 重置 字体 字号", PaletteItem::ResetZoom),
             ("files sftp explorer git changes drawer 文件 浏览 抽屉", PaletteItem::ToggleFilesDrawer),
             ("snippets commands drawer 命令 片段 抽屉", PaletteItem::ToggleSnippetsDrawer),
+            ("herdr ai agents hub drawer 智能体 代理 抽屉", PaletteItem::ToggleHerdrDrawer),
             ("docker containers logs drawer 容器 日志 抽屉", PaletteItem::ToggleDockerDrawer),
             ("tunnels port forwarding drawer 端口 转发 隧道 抽屉", PaletteItem::ToggleTunnelsDrawer),
             ("find search terminal 查找 搜索 终端", PaletteItem::FindInTerminal),
@@ -245,6 +342,7 @@ pub struct QuickConnectPalette {
     store: Entity<SettingsStore>,
     query: Entity<InputState>,
     selected: usize,
+    context: PaletteContext,
     search: Option<PaletteSearch>,
     _input_events: Subscription,
     _settings_updates: Subscription,
@@ -276,10 +374,19 @@ impl QuickConnectPalette {
             store,
             query,
             selected: 0,
+            context: PaletteContext::default(),
             search: None,
             _input_events: input_events,
             _settings_updates: settings_updates,
         }
+    }
+
+    pub fn set_context(&mut self, context: PaletteContext, cx: &mut Context<Self>) {
+        self.context = context;
+        if let Some(search) = &mut self.search {
+            search.last_query = None;
+        }
+        cx.notify();
     }
 
     pub fn focus_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -305,7 +412,7 @@ impl QuickConnectPalette {
             .search
             .get_or_insert_with(|| PaletteSearch::new(revision, &store.current));
         let value = self.query.read(cx).value();
-        search.items(value.trim(), &store.current)
+        search.items(value.trim(), &store.current, &self.context)
     }
 
     fn activate_selected(&mut self, cx: &mut Context<Self>) {
@@ -326,6 +433,13 @@ impl QuickConnectPalette {
             | PaletteItem::RecentTarget(host) => {
                 cx.emit(QuickConnectEvent::ConnectHost(host));
             }
+            PaletteItem::ActiveTab(tab) => cx.emit(QuickConnectEvent::SwitchTab(tab.index)),
+            PaletteItem::HerdrAgent(agent) => cx.emit(QuickConnectEvent::AttachHerdrAgent {
+                target: agent.target,
+                label: agent.label,
+                cwd: agent.cwd,
+            }),
+            PaletteItem::TunnelRule { id, .. } => cx.emit(QuickConnectEvent::ToggleTunnel(id)),
             PaletteItem::Snippet(snippet) => cx.emit(QuickConnectEvent::RunSnippet(snippet)),
             PaletteItem::NewLocalTab => cx.emit(QuickConnectEvent::NewLocalTab),
             PaletteItem::NewWindow => cx.emit(QuickConnectEvent::NewWindow),
@@ -344,6 +458,7 @@ impl QuickConnectPalette {
             PaletteItem::ResetZoom => cx.emit(QuickConnectEvent::ResetZoom),
             PaletteItem::ToggleFilesDrawer => cx.emit(QuickConnectEvent::ToggleFilesDrawer),
             PaletteItem::ToggleSnippetsDrawer => cx.emit(QuickConnectEvent::ToggleSnippetsDrawer),
+            PaletteItem::ToggleHerdrDrawer => cx.emit(QuickConnectEvent::ToggleHerdrDrawer),
             PaletteItem::ToggleDockerDrawer => cx.emit(QuickConnectEvent::ToggleDockerDrawer),
             PaletteItem::ToggleTunnelsDrawer => cx.emit(QuickConnectEvent::ToggleTunnelsDrawer),
             PaletteItem::FindInTerminal => cx.emit(QuickConnectEvent::FindInTerminal),
@@ -413,6 +528,9 @@ impl Render for QuickConnectPalette {
                     language.text("HOSTS", "主机")
                 }
                 PaletteItem::RecentTarget(_) => language.text("RECENT", "最近连接"),
+                PaletteItem::ActiveTab(_) => language.text("OPEN TABS", "活跃标签"),
+                PaletteItem::HerdrAgent(_) => language.text("HERDR AGENTS", "HERDR 智能体"),
+                PaletteItem::TunnelRule { .. } => language.text("TUNNELS", "端口隧道"),
                 PaletteItem::Snippet(_) => language.text("SNIPPETS", "命令片段"),
                 PaletteItem::NewLocalTab
                 | PaletteItem::NewWindow
@@ -429,6 +547,7 @@ impl Render for QuickConnectPalette {
                 | PaletteItem::ResetZoom
                 | PaletteItem::ToggleFilesDrawer
                 | PaletteItem::ToggleSnippetsDrawer
+                | PaletteItem::ToggleHerdrDrawer
                 | PaletteItem::ToggleDockerDrawer
                 | PaletteItem::ToggleTunnelsDrawer
                 | PaletteItem::FindInTerminal
@@ -483,6 +602,24 @@ impl Render for QuickConnectPalette {
                         .text("Reconnect without saving the host", "重新连接，不保存为主机")
                         .to_owned(),
                     Some("SSH".to_owned()),
+                ),
+                PaletteItem::ActiveTab(tab) => (
+                    if tab.is_ssh { Icon::Server } else { Icon::Terminal },
+                    tab.title.clone(),
+                    tab.subtitle.clone(),
+                    Some(language.text("Switch", "切换").to_owned()),
+                ),
+                PaletteItem::HerdrAgent(agent) => (
+                    Icon::Terminal,
+                    agent.label.clone(),
+                    agent.cwd.clone().unwrap_or_else(|| agent.target.clone()),
+                    Some(agent.status.clone()),
+                ),
+                PaletteItem::TunnelRule { name, summary, .. } => (
+                    Icon::Network,
+                    name.clone(),
+                    summary.clone(),
+                    Some(language.text("Toggle", "启停").to_owned()),
                 ),
                 PaletteItem::Snippet(snippet) => (
                     Icon::Code,
@@ -609,6 +746,14 @@ impl Render for QuickConnectPalette {
                         .text("Quickly insert saved shell commands", "快速插入已保存的常用命令")
                         .to_owned(),
                     Some("⇧⌘S".to_owned()),
+                ),
+                PaletteItem::ToggleHerdrDrawer => (
+                    Icon::Terminal,
+                    language.text("Toggle Herdr Agents Inspector", "切换 Herdr 智能体抽屉").to_owned(),
+                    language
+                        .text("Inspect, prompt, and attach Herdr-managed AI agents", "管理、发指令并接管 Herdr 托管的 AI 智能体")
+                        .to_owned(),
+                    Some("⇧⌘A".to_owned()),
                 ),
                 PaletteItem::ToggleDockerDrawer => (
                     Icon::HardDrive,
@@ -959,6 +1104,7 @@ pub fn parse_quick_ssh(raw: &str) -> Option<HostProfile> {
         group: String::new(),
         tags: Vec::new(),
         last_connected: None,
+        ..Default::default()
     })
 }
 
@@ -995,12 +1141,13 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
+        let ctx = super::PaletteContext::default();
         let query = "ÉDGE HOST.EXAMPLE PROD BASTION";
         let expected = [10, 11, 12, 1, 2, 3, 4, 5];
-        assert_eq!(hosts(search.items(query, &settings)), expected);
-        assert_eq!(hosts(search.items(query, &settings)), expected);
-        assert!(hosts(search.items("production unknown", &settings)).is_empty());
-        assert_eq!(hosts(search.items("", &settings)), expected);
+        assert_eq!(hosts(search.items(query, &settings, &ctx)), expected);
+        assert_eq!(hosts(search.items(query, &settings, &ctx)), expected);
+        assert!(hosts(search.items("production unknown", &settings, &ctx)).is_empty());
+        assert_eq!(hosts(search.items("", &settings, &ctx)), expected);
     }
 
     #[test]
@@ -1031,8 +1178,9 @@ mod tests {
                 .any(|item| matches!(item, PaletteItem::DirectSsh(_)))
         }
 
+        let ctx = super::PaletteContext::default();
         // An empty query offers every parseable recent target, most recent first.
-        let items = search.items("", &settings);
+        let items = search.items("", &settings, &ctx);
         assert_eq!(
             recents(items),
             ["deploy@prod.example.com:2222", "ops@[2001:db8::1]:2200"]
@@ -1040,12 +1188,12 @@ mod tests {
         assert!(!has_direct(items));
         // Part of a target narrows the list...
         assert_eq!(
-            recents(search.items("prod 2222", &settings)),
+            recents(search.items("prod 2222", &settings, &ctx)),
             ["deploy@prod.example.com:2222"]
         );
-        assert!(recents(search.items("nothing-matches", &settings)).is_empty());
+        assert!(recents(search.items("nothing-matches", &settings, &ctx)).is_empty());
         // ...and the exact target is offered once, as a direct connection.
-        let items = search.items("deploy@prod.example.com:2222", &settings);
+        let items = search.items("deploy@prod.example.com:2222", &settings, &ctx);
         assert!(has_direct(items));
         assert!(recents(items).is_empty());
     }

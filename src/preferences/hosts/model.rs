@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use ssh2_config::{ParseRule, SshConfig};
 
-use crate::settings::{HostIcon, HostProfile, HostProtocol, Language};
+use crate::settings::{HostIcon, HostProfile, HostProtocol, Language, ProxyKind};
 
 pub(super) fn validate_profile(
     id: u64,
@@ -161,6 +161,7 @@ pub(super) fn validate_profile_for(
         group: group.into(),
         tags: parse_tags(&tags),
         last_connected: None,
+        ..Default::default()
     })
 }
 
@@ -352,19 +353,17 @@ fn collect_profiles(
             continue;
         }
         let params = config.query(alias);
-        // A ProxyCommand is a program, and a profile only represents ProxyJump.
-        if params
+        let proxy_command = params
             .unsupported_fields
             .get("proxycommand")
-            .is_some_and(|args| {
+            .filter(|args| {
                 !args
                     .first()
                     .is_some_and(|value| value.eq_ignore_ascii_case("none"))
             })
-        {
-            batch.skipped += 1;
-            continue;
-        }
+            .map(|args| args.join(" ").trim().to_owned())
+            .filter(|cmd| !cmd.is_empty());
+        let forward_agent = params.forward_agent.unwrap_or(false);
         let address = params
             .host_name
             .as_deref()
@@ -391,7 +390,14 @@ fn collect_profiles(
             String::new(),
         ];
         match validate_profile(0, values, language) {
-            Ok(host) => batch.profiles.push(host),
+            Ok(mut host) => {
+                host.forward_agent = forward_agent;
+                if let Some(cmd) = proxy_command {
+                    host.proxy_kind = ProxyKind::Command;
+                    host.proxy_address = cmd;
+                }
+                batch.profiles.push(host);
+            }
             Err(_) => batch.skipped += 1,
         }
     }
@@ -477,12 +483,17 @@ Host app mirror
   HostName %h.example.com
   Port 2202
   ProxyJump gateway
+  ForwardAgent yes
+  ProxyCommand nc -X connect -x 127.0.0.1:7890 %h %p
 Host *
   User ops
 "
         .as_bytes();
         let config = SshConfig::default()
-            .parse(&mut input, ParseRule::STRICT)
+            .parse(
+                &mut input,
+                ParseRule::ALLOW_UNKNOWN_FIELDS | ParseRule::ALLOW_UNSUPPORTED_FIELDS,
+            )
             .unwrap();
         let mut batch = ImportBatch {
             profiles: Vec::new(),
@@ -498,6 +509,9 @@ Host *
         assert_eq!(batch.profiles.len(), 2);
         assert_eq!(batch.profiles[0].endpoint(), "ops@app.example.com:2202");
         assert_eq!(batch.profiles[0].jump_host, "gateway");
+        assert!(batch.profiles[0].forward_agent);
+        assert_eq!(batch.profiles[0].proxy_kind, ProxyKind::Command);
+        assert!(batch.profiles[0].proxy_address.contains("127.0.0.1:7890"));
         let (candidates, skipped) = merge_candidates(&batch.profiles[..1], &batch);
         assert_eq!(skipped, 1);
         assert_eq!(candidates[0].name, "mirror");

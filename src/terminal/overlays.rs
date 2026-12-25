@@ -666,6 +666,7 @@ impl TerminalSession {
         cx: &Context<Self>,
     ) -> Option<impl IntoElement> {
         let is_connecting = matches!(self.status, Some(TerminalStatus::Connecting(_)));
+        let is_deferred = matches!(self.status, Some(TerminalStatus::DeferredConnect(_)));
         if !self.is_ssh() || self.connected || is_connecting || self.ssh_host.is_none() {
             return None;
         }
@@ -699,7 +700,9 @@ impl TerminalSession {
             .rounded(px(10.))
             .bg(colors.popover_bg())
             .border_1()
-            .border_color(if countdown.is_some() {
+            .border_color(if is_deferred {
+                colors.accent_border()
+            } else if countdown.is_some() {
                 colors.warning_border()
             } else {
                 colors.danger_border()
@@ -718,7 +721,9 @@ impl TerminalSession {
                     .gap(px(8.))
                     .child(Icon::Refresh.render(
                         px(14.),
-                        if countdown.is_some() {
+                        if is_deferred {
+                            colors.accent
+                        } else if countdown.is_some() {
                             colors.warning()
                         } else {
                             colors.danger
@@ -738,8 +743,10 @@ impl TerminalSession {
                 Button::new("ssh-reconnect-now")
                     .primary()
                     .xsmall()
-                    .icon(Icon::Refresh)
-                    .label(if countdown.is_some() {
+                    .icon(if is_deferred { Icon::Play } else { Icon::Refresh })
+                    .label(if is_deferred {
+                        lang.text("Connect", "连接")
+                    } else if countdown.is_some() {
                         lang.text("Reconnect Now", "立即重连")
                     } else {
                         lang.text("Reconnect", "重新连接")

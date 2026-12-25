@@ -1,8 +1,7 @@
 mod agent_bus;
-#[cfg(unix)]
-mod claude_hooks;
 mod file_drawer;
 mod file_icons;
+mod herdr;
 mod icons;
 mod mcp;
 mod mcp_bridge;
@@ -71,6 +70,7 @@ actions!(
         ToggleQuickConnect,
         ToggleSnippetsDrawer,
         ToggleFilesDrawer,
+        ToggleHerdrDrawer,
         FindInTerminal,
         FindNext,
         FindPrevious,
@@ -98,10 +98,6 @@ fn main() {
     if args.iter().any(|arg| arg == "--mcp-stdio") {
         mcp::run_stdio_server();
         return;
-    }
-    if let Some(pos) = args.iter().position(|arg| arg == "ctl" || arg == "--ctl") {
-        let code = agent_bus::run_cli_subcommand(&args[pos + 1..]);
-        std::process::exit(code);
     }
     application().with_assets(icons::Assets).run(|cx: &mut App| {
         gpui_kit::init(cx);
@@ -495,6 +491,9 @@ fn apply_portus_keybindings(
             }
             "drawer_snippets" => {
                 push_dynamic_binding(&binding.keys, ToggleSnippetsDrawer, &mut bindings, prev);
+            }
+            "drawer_herdr" => {
+                push_dynamic_binding(&binding.keys, ToggleHerdrDrawer, &mut bindings, prev);
             }
             "settings" => push_dynamic_binding(&binding.keys, ShowSettings, &mut bindings, prev),
             "zoom_in" => push_dynamic_binding(&binding.keys, ZoomIn, &mut bindings, prev),

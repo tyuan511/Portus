@@ -35,7 +35,7 @@ use crate::vault::{export_vault, import_vault, merge_vault_into};
 use crate::{CloseTab, CloseWindow, MinimizeWindow, ToggleFullscreen};
 pub(crate) use hosts::{HostsEvent, HostsPage};
 pub(crate) use keychain::KeychainPage;
-pub(crate) use mcp::McpPage;
+pub(crate) use mcp::{McpPage, McpPageEvent};
 use sections::{format_keystroke, is_executable};
 pub(crate) use snippets::{SnippetsEvent, SnippetsPage};
 pub(crate) use sync::SyncPage;
@@ -119,6 +119,7 @@ impl SettingsTab {
 
 pub enum PreferencesEvent {
     RestartToUpdate,
+    TakeOverHost(String),
 }
 
 pub struct Preferences {
@@ -138,6 +139,8 @@ pub struct Preferences {
     trigger_new_notify: bool,
     trigger_new_bell: bool,
     sftp_download_dir: Entity<InputState>,
+    remote_editor_input: Entity<InputState>,
+    herdr_socket_input: Entity<InputState>,
     vault_passphrase: Entity<InputState>,
     show_passphrase: bool,
     opacity_slider: Entity<SliderState>,
@@ -193,6 +196,8 @@ impl Preferences {
         let current_keep_alive = current.keep_alive_secs;
         let current_connect_timeout = current.connect_timeout_secs;
         let current_download_dir = current.sftp_download_dir.clone();
+        let current_remote_editor = current.remote_editor.clone();
+        let current_herdr_socket = current.herdr_socket_path.clone();
         let current_font_fallback = current.font_fallback.clone();
         let current_osc52_max_bytes = current.osc52_max_bytes.to_string();
         let current_command_notify = current.command_notify_secs.to_string();
@@ -212,6 +217,16 @@ impl Preferences {
             InputState::new(window, cx)
                 .placeholder("~/Downloads")
                 .default_value(current_download_dir)
+        });
+        let remote_editor_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(language.text("Default OS editor (or code / zed / cursor)", "默认系统编辑器（或填 code / zed / cursor）"))
+                .default_value(current_remote_editor)
+        });
+        let herdr_socket_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("~/.config/herdr/herdr.sock")
+                .default_value(current_herdr_socket)
         });
         let font_fallback = cx.new(|cx| {
             InputState::new(window, cx)
@@ -377,6 +392,30 @@ impl Preferences {
                 }
             },
         );
+        let remote_editor_sub = cx.subscribe_in(
+            &remote_editor_input,
+            window,
+            |this, state, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                    let next = state.read(cx).value().trim().to_owned();
+                    if this.store.read(cx).current.remote_editor != next {
+                        this.save(move |s| s.remote_editor = next, window, cx);
+                    }
+                }
+            },
+        );
+        let herdr_socket_sub = cx.subscribe_in(
+            &herdr_socket_input,
+            window,
+            |this, state, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                    let next = state.read(cx).value().trim().to_owned();
+                    if this.store.read(cx).current.herdr_socket_path != next {
+                        this.save(move |s| s.herdr_socket_path = next, window, cx);
+                    }
+                }
+            },
+        );
         let osc52_max_sub = cx.subscribe_in(
             &osc52_max_bytes_input,
             window,
@@ -472,6 +511,9 @@ impl Preferences {
         });
 
         let mcp_page = cx.new(|cx| McpPage::new(store.clone(), Arc::clone(&mcp_monitor), window, cx));
+        let mcp_sub = cx.subscribe(&mcp_page, |_, _, ev: &McpPageEvent, cx| match ev {
+            McpPageEvent::TakeOverHost(host) => cx.emit(PreferencesEvent::TakeOverHost(host.clone())),
+        });
         let sync_page = cx.new(|cx| SyncPage::new(store.clone(), sync_manager, window, cx));
 
         Self {
@@ -491,6 +533,8 @@ impl Preferences {
             trigger_new_notify: true,
             trigger_new_bell: false,
             sftp_download_dir,
+            remote_editor_input,
+            herdr_socket_input,
             vault_passphrase,
             show_passphrase: false,
             opacity_slider,
@@ -507,6 +551,7 @@ impl Preferences {
             sync_page,
             _subs: vec![
                 style_sub,
+                mcp_sub,
                 opacity_sub,
                 font_size_sub,
                 font_select_sub,
@@ -514,6 +559,8 @@ impl Preferences {
                 keep_alive_sub,
                 connect_timeout_sub,
                 download_dir_sub,
+                remote_editor_sub,
+                herdr_socket_sub,
                 font_fallback_sub,
                 osc52_max_sub,
                 command_notify_sub,

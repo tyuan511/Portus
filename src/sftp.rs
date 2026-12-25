@@ -1,11 +1,13 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::{io, time::Duration};
+use std::{io, time::{Duration, Instant}};
 
 use async_channel::Sender;
 use russh::{Disconnect, client};
 use russh_sftp::client::SftpSession;
+use russh_sftp::protocol::FileAttributes;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::JoinSet;
@@ -36,14 +38,36 @@ impl SftpOptions {
     }
 }
 
+static NEXT_TRANSFER_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransferDirection {
+    Upload,
+    Download,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub struct TransferProgress {
+    pub id: u64,
+    pub name: String,
+    pub direction: TransferDirection,
+    pub transferred: u64,
+    pub total: u64,
+    pub finished: bool,
+    pub cancelled: bool,
+    pub error: Option<String>,
+}
+
 /// Shared by every transfer of one client: the concurrency budget, the
-/// overwrite policy, and the channel used to ask the UI about conflicts.
+/// overwrite policy, cancellation registry, and the channel used to ask the UI about conflicts.
 #[derive(Clone)]
 struct Transfers {
     slots: Arc<Semaphore>,
     conflict: SftpConflictPolicy,
     show_hidden: bool,
     events: Sender<SftpEvent>,
+    cancels: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>,
 }
 
 impl Transfers {
@@ -53,7 +77,35 @@ impl Transfers {
             conflict: options.conflict,
             show_hidden: options.show_hidden,
             events,
+            cancels: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    fn register_transfer(&self) -> (u64, Arc<AtomicBool>) {
+        let id = NEXT_TRANSFER_ID.fetch_add(1, Ordering::Relaxed);
+        let flag = Arc::new(AtomicBool::new(false));
+        if let Ok(mut guard) = self.cancels.lock() {
+            guard.insert(id, Arc::clone(&flag));
+        }
+        (id, flag)
+    }
+
+    fn finish_transfer(&self, id: u64) {
+        if let Ok(mut guard) = self.cancels.lock() {
+            guard.remove(&id);
+        }
+    }
+
+    fn cancel(&self, id: u64) {
+        if let Ok(guard) = self.cancels.lock()
+            && let Some(flag) = guard.get(&id)
+        {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
+    fn emit_progress(&self, progress: TransferProgress) {
+        let _ = self.events.try_send(SftpEvent::TransferProgress(progress));
     }
 
     /// Resolves the policy for an existing `destination`. Dismissing the
@@ -167,6 +219,11 @@ pub enum SftpEvent {
         destination: String,
         reply: oneshot::Sender<bool>,
     },
+    TransferProgress(TransferProgress),
+    EditReady {
+        remote_path: String,
+        local_path: PathBuf,
+    },
     Error(String),
     Disconnected,
 }
@@ -177,9 +234,26 @@ pub enum SftpRequest {
         local_paths: Vec<PathBuf>,
         remote_dir: String,
     },
+    UploadOverwrite {
+        local_path: PathBuf,
+        remote_path: String,
+    },
     Download {
         remote: String,
         local: PathBuf,
+    },
+    EditRemote {
+        remote_path: String,
+        local_path: PathBuf,
+    },
+    CancelTransfer(u64),
+    Rename {
+        from: String,
+        to: String,
+    },
+    Chmod {
+        path: String,
+        mode: u32,
     },
     Mkdir(String),
     Remove {
@@ -191,7 +265,13 @@ pub enum SftpRequest {
 
 impl SftpRequest {
     fn is_transfer(&self) -> bool {
-        matches!(self, Self::UploadFiles { .. } | Self::Download { .. })
+        matches!(
+            self,
+            Self::UploadFiles { .. }
+                | Self::UploadOverwrite { .. }
+                | Self::Download { .. }
+                | Self::EditRemote { .. }
+        )
     }
 }
 
@@ -285,18 +365,46 @@ async fn read_remote_dir(
     Ok(entries)
 }
 
+#[cfg(test)]
 async fn copy_sftp_file(
     source: &mut (impl AsyncRead + Unpin),
     destination: &mut (impl AsyncWrite + Unpin),
 ) -> io::Result<()> {
+    copy_sftp_file_tracked(source, destination, None, None).await
+}
+
+async fn copy_sftp_file_tracked(
+    source: &mut (impl AsyncRead + Unpin),
+    destination: &mut (impl AsyncWrite + Unpin),
+    cancel: Option<&AtomicBool>,
+    mut on_bytes: Option<&mut (dyn FnMut(u64) + Send)>,
+) -> io::Result<()> {
     let mut buffer = vec![0; SFTP_TRANSFER_BUFFER_SIZE];
+    let mut total_written: u64 = 0;
+    let mut last_emit = Instant::now();
     loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Transfer cancelled",
+            ));
+        }
         let size = source.read(&mut buffer).await?;
         if size == 0 {
+            if let Some(cb) = on_bytes.as_deref_mut() {
+                cb(total_written);
+            }
             // Waiting for another read does not require a remote fsync.
             return destination.flush().await;
         }
         destination.write_all(&buffer[..size]).await?;
+        total_written += size as u64;
+        if last_emit.elapsed() >= Duration::from_millis(80) {
+            if let Some(cb) = on_bytes.as_deref_mut() {
+                cb(total_written);
+            }
+            last_emit = Instant::now();
+        }
     }
 }
 
@@ -308,6 +416,7 @@ async fn upload_file(
     remote_dir: &str,
     name: &str,
     transfers: &Transfers,
+    force_overwrite: bool,
 ) -> Result<bool, String> {
     // Resolve existing destinations (including symlinks) and use the canonical
     // parent when the destination hasn't been created yet.
@@ -325,25 +434,147 @@ async fn upload_file(
         port: endpoint.1,
         path,
     })?;
-    if sftp.metadata(&remote).await.is_ok() && !transfers.may_overwrite(&remote).await {
+    if !force_overwrite
+        && sftp.metadata(&remote).await.is_ok()
+        && !transfers.may_overwrite(&remote).await
+    {
         return Ok(false);
     }
+    let total = tokio::fs::metadata(local)
+        .await
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let (transfer_id, cancel_flag) = transfers.register_transfer();
+    transfers.emit_progress(TransferProgress {
+        id: transfer_id,
+        name: name.to_owned(),
+        direction: TransferDirection::Upload,
+        transferred: 0,
+        total,
+        finished: false,
+        cancelled: false,
+        error: None,
+    });
     // Acquire the slot only once any conflict prompt has been answered.
     let _slot = transfers
         .slots
         .acquire()
         .await
         .expect("transfer slots stay open");
-    let mut src = tokio::fs::File::open(local)
-        .await
-        .map_err(|e| e.to_string())?;
-    let mut dst = sftp.create(remote).await.map_err(|e| e.to_string())?;
-    let result = copy_sftp_file(&mut src, &mut dst).await;
+    let mut src = match tokio::fs::File::open(local).await {
+        Ok(f) => f,
+        Err(e) => {
+            transfers.finish_transfer(transfer_id);
+            transfers.emit_progress(TransferProgress {
+                id: transfer_id,
+                name: name.to_owned(),
+                direction: TransferDirection::Upload,
+                transferred: 0,
+                total,
+                finished: true,
+                cancelled: false,
+                error: Some(e.to_string()),
+            });
+            return Err(e.to_string());
+        }
+    };
+    let mut dst = match sftp.create(remote).await {
+        Ok(f) => f,
+        Err(e) => {
+            transfers.finish_transfer(transfer_id);
+            transfers.emit_progress(TransferProgress {
+                id: transfer_id,
+                name: name.to_owned(),
+                direction: TransferDirection::Upload,
+                transferred: 0,
+                total,
+                finished: true,
+                cancelled: false,
+                error: Some(e.to_string()),
+            });
+            return Err(e.to_string());
+        }
+    };
+    let mut progress_cb = |written: u64| {
+        transfers.emit_progress(TransferProgress {
+            id: transfer_id,
+            name: name.to_owned(),
+            direction: TransferDirection::Upload,
+            transferred: written,
+            total,
+            finished: false,
+            cancelled: false,
+            error: None,
+        });
+    };
+    let result =
+        copy_sftp_file_tracked(&mut src, &mut dst, Some(&cancel_flag), Some(&mut progress_cb))
+            .await;
     // Wait for the remote file handle to close before releasing the destination
     // or allowing the transfer's SFTP channel to be torn down.
     let close = dst.shutdown().await;
-    result.and(close).map_err(|e| e.to_string())?;
-    Ok(true)
+    let cancelled = cancel_flag.load(Ordering::Acquire);
+    transfers.finish_transfer(transfer_id);
+    match result.and(close) {
+        Ok(()) => {
+            transfers.emit_progress(TransferProgress {
+                id: transfer_id,
+                name: name.to_owned(),
+                direction: TransferDirection::Upload,
+                transferred: total,
+                total,
+                finished: true,
+                cancelled: false,
+                error: None,
+            });
+            Ok(true)
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            transfers.emit_progress(TransferProgress {
+                id: transfer_id,
+                name: name.to_owned(),
+                direction: TransferDirection::Upload,
+                transferred: 0,
+                total,
+                finished: true,
+                cancelled,
+                error: (!cancelled).then_some(msg.clone()),
+            });
+            Err(msg)
+        }
+    }
+}
+
+fn collect_recursive_uploads(
+    root_local: &Path,
+    remote_dir: &str,
+    dirs_to_create: &mut Vec<String>,
+    files: &mut Vec<(PathBuf, String, String)>,
+) -> io::Result<()> {
+    let meta = std::fs::symlink_metadata(root_local)?;
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    let name = root_local
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    if name.is_empty() {
+        return Ok(());
+    }
+    if meta.is_dir() {
+        let next_remote = join_remote_path(remote_dir, &name);
+        dirs_to_create.push(next_remote.clone());
+        for entry in std::fs::read_dir(root_local)? {
+            let entry = entry?;
+            collect_recursive_uploads(&entry.path(), &next_remote, dirs_to_create, files)?;
+        }
+    } else if meta.is_file() {
+        files.push((root_local.to_path_buf(), remote_dir.to_owned(), name));
+    }
+    Ok(())
 }
 
 async fn upload_files(
@@ -354,20 +585,51 @@ async fn upload_files(
     local_paths: Vec<PathBuf>,
     remote_dir: String,
 ) {
+    let scan_remote_dir = remote_dir.clone();
+    let (dirs_to_create, file_tasks, scan_errors) = tokio::task::spawn_blocking(move || {
+        let mut dirs = Vec::new();
+        let mut files = Vec::new();
+        let mut errors = Vec::new();
+        for local in local_paths {
+            if let Err(err) =
+                collect_recursive_uploads(&local, &scan_remote_dir, &mut dirs, &mut files)
+            {
+                errors.push(format!("Scan {} failed: {err}", local.display()));
+            }
+        }
+        (dirs, files, errors)
+    })
+    .await
+    .unwrap_or_default();
+
+    for err in scan_errors {
+        let _ = reports.try_send(Err(err));
+    }
+    for dir in dirs_to_create {
+        let _ = sftp.create_dir(&dir).await;
+    }
+
     let mut jobs = JoinSet::new();
-    for local in local_paths {
+    for (local, target_dir, name) in file_tasks {
         let sftp = Arc::clone(&sftp);
         let endpoint = endpoint.clone();
         let reports = reports.clone();
         let transfers = transfers.clone();
-        let remote_dir = remote_dir.clone();
         jobs.spawn(async move {
-            let name = local.file_name().unwrap_or_default().to_string_lossy();
-            let result =
-                upload_file(&sftp, &endpoint, &local, &remote_dir, &name, &transfers).await;
+            let result = upload_file(
+                &sftp,
+                &endpoint,
+                &local,
+                &target_dir,
+                &name,
+                &transfers,
+                false,
+            )
+            .await;
             let _ = reports.try_send(match result {
                 Ok(true) => Ok(format!("Uploaded {name}")),
                 Ok(false) => Ok(format!("Skipped {name}: already exists")),
+                Err(err) if err == "Transfer cancelled" => Ok(format!("Cancelled {name}")),
                 Err(err) => Err(format!("Upload {name} failed: {err}")),
             });
         });
@@ -390,29 +652,169 @@ async fn download_file(
     remote: &str,
     local: &Path,
     transfers: &Transfers,
+    force_overwrite: bool,
 ) -> Result<bool, String> {
-    if tokio::fs::try_exists(local).await.unwrap_or(false)
+    if !force_overwrite
+        && tokio::fs::try_exists(local).await.unwrap_or(false)
         && !transfers
             .may_overwrite(&local.to_string_lossy())
             .await
     {
         return Ok(false);
     }
+    let total = sftp
+        .metadata(remote)
+        .await
+        .ok()
+        .and_then(|m| m.size)
+        .unwrap_or(0);
+    let name = local
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let (transfer_id, cancel_flag) = transfers.register_transfer();
+    transfers.emit_progress(TransferProgress {
+        id: transfer_id,
+        name: name.clone(),
+        direction: TransferDirection::Download,
+        transferred: 0,
+        total,
+        finished: false,
+        cancelled: false,
+        error: None,
+    });
     let _slot = transfers
         .slots
         .acquire()
         .await
         .expect("transfer slots stay open");
-    let path = local_target_key(local).await.map_err(|e| e.to_string())?;
+    if let Some(parent) = local.parent() {
+        let _ = tokio::fs::create_dir_all(parent).await;
+    }
+    let path = local_target_key(local).await.map_err(|e| {
+        transfers.finish_transfer(transfer_id);
+        e.to_string()
+    })?;
     let _destination = TRANSFER_TARGETS.reserve(TransferTarget::Local(path))?;
-    let mut src = sftp.open(remote).await.map_err(|e| e.to_string())?;
-    let mut dst = tokio::fs::File::create(local)
+    let mut src = match sftp.open(remote).await {
+        Ok(f) => f,
+        Err(e) => {
+            transfers.finish_transfer(transfer_id);
+            transfers.emit_progress(TransferProgress {
+                id: transfer_id,
+                name,
+                direction: TransferDirection::Download,
+                transferred: 0,
+                total,
+                finished: true,
+                cancelled: false,
+                error: Some(e.to_string()),
+            });
+            return Err(e.to_string());
+        }
+    };
+    let mut dst = match tokio::fs::File::create(local).await {
+        Ok(f) => f,
+        Err(e) => {
+            transfers.finish_transfer(transfer_id);
+            transfers.emit_progress(TransferProgress {
+                id: transfer_id,
+                name,
+                direction: TransferDirection::Download,
+                transferred: 0,
+                total,
+                finished: true,
+                cancelled: false,
+                error: Some(e.to_string()),
+            });
+            return Err(e.to_string());
+        }
+    };
+    let name_cb = name.clone();
+    let mut progress_cb = |written: u64| {
+        transfers.emit_progress(TransferProgress {
+            id: transfer_id,
+            name: name_cb.clone(),
+            direction: TransferDirection::Download,
+            transferred: written,
+            total,
+            finished: false,
+            cancelled: false,
+            error: None,
+        });
+    };
+    let res =
+        copy_sftp_file_tracked(&mut src, &mut dst, Some(&cancel_flag), Some(&mut progress_cb))
+            .await;
+    let cancelled = cancel_flag.load(Ordering::Acquire);
+    transfers.finish_transfer(transfer_id);
+    match res {
+        Ok(()) => {
+            transfers.emit_progress(TransferProgress {
+                id: transfer_id,
+                name,
+                direction: TransferDirection::Download,
+                transferred: total,
+                total,
+                finished: true,
+                cancelled: false,
+                error: None,
+            });
+            Ok(true)
+        }
+        Err(e) => {
+            drop(dst);
+            if cancelled {
+                let _ = tokio::fs::remove_file(local).await;
+            }
+            let msg = e.to_string();
+            transfers.emit_progress(TransferProgress {
+                id: transfer_id,
+                name,
+                direction: TransferDirection::Download,
+                transferred: 0,
+                total,
+                finished: true,
+                cancelled,
+                error: (!cancelled).then_some(msg.clone()),
+            });
+            Err(msg)
+        }
+    }
+}
+
+async fn download_entry_recursive(
+    sftp: Arc<SftpSession>,
+    remote: String,
+    local: PathBuf,
+    transfers: Transfers,
+) -> Result<bool, String> {
+    let is_dir = sftp
+        .metadata(&remote)
         .await
-        .map_err(|e| e.to_string())?;
-    copy_sftp_file(&mut src, &mut dst)
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(true)
+        .map(|m| m.is_dir())
+        .unwrap_or(false);
+    if !is_dir {
+        return download_file(&sftp, &remote, &local, &transfers, false).await;
+    }
+    let mut stack = vec![(remote, local)];
+    let mut any_downloaded = false;
+    while let Some((r_dir, l_dir)) = stack.pop() {
+        tokio::fs::create_dir_all(&l_dir)
+            .await
+            .map_err(|e| e.to_string())?;
+        let entries = read_remote_dir(&sftp, &r_dir, transfers.show_hidden).await?;
+        for entry in entries {
+            let next_local = l_dir.join(&entry.name);
+            if entry.is_dir {
+                stack.push((entry.path, next_local));
+            } else if download_file(&sftp, &entry.path, &next_local, &transfers, false).await? {
+                any_downloaded = true;
+            }
+        }
+    }
+    Ok(any_downloaded)
 }
 
 fn report_join(result: Result<(), tokio::task::JoinError>, reports: &TransferReports) {
@@ -575,18 +977,112 @@ async fn run_sftp(
                     remote_dir,
                 ));
             }
+            SftpRequest::UploadOverwrite {
+                local_path,
+                remote_path,
+            } => {
+                let sftp = Arc::clone(&sftp);
+                let endpoint = endpoint.clone();
+                let reports = reports.clone();
+                let transfers = transfers.clone();
+                tasks.spawn(async move {
+                    let parent = parent_remote_path(&remote_path);
+                    let name = remote_path
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or("file")
+                        .to_owned();
+                    let result = upload_file(
+                        &sftp,
+                        &endpoint,
+                        &local_path,
+                        &parent,
+                        &name,
+                        &transfers,
+                        true,
+                    )
+                    .await;
+                    let _ = reports.try_send(match result {
+                        Ok(_) => Ok(format!("Synced {name} back to remote")),
+                        Err(err) => Err(format!("Sync {name} failed: {err}")),
+                    });
+                });
+            }
             SftpRequest::Download { remote, local } => {
                 let sftp = Arc::clone(&sftp);
                 let reports = reports.clone();
                 let transfers = transfers.clone();
                 tasks.spawn(async move {
-                    let name = local.file_name().unwrap_or_default().to_string_lossy();
-                    let _ = reports.try_send(match download_file(&sftp, &remote, &local, &transfers).await {
-                        Ok(true) => Ok(format!("Downloaded {name}")),
-                        Ok(false) => Ok(format!("Skipped {name}: already exists")),
-                        Err(err) => Err(format!("Download {name} failed: {err}")),
-                    });
+                    let name = local.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                    let _ = reports.try_send(
+                        match download_entry_recursive(sftp, remote, local, transfers).await {
+                            Ok(true) => Ok(format!("Downloaded {name}")),
+                            Ok(false) => Ok(format!("Skipped {name}: already exists")),
+                            Err(err) if err == "Transfer cancelled" => Ok(format!("Cancelled {name}")),
+                            Err(err) => Err(format!("Download {name} failed: {err}")),
+                        },
+                    );
                 });
+            }
+            SftpRequest::EditRemote {
+                remote_path,
+                local_path,
+            } => {
+                let sftp = Arc::clone(&sftp);
+                let events = events.clone();
+                let transfers = transfers.clone();
+                tasks.spawn(async move {
+                    match download_file(&sftp, &remote_path, &local_path, &transfers, true).await {
+                        Ok(_) => {
+                            let _ = events
+                                .send(SftpEvent::EditReady {
+                                    remote_path,
+                                    local_path,
+                                })
+                                .await;
+                        }
+                        Err(err) => {
+                            let _ = events
+                                .send(SftpEvent::Error(format!(
+                                    "Could not open remote file for edit: {err}"
+                                )))
+                                .await;
+                        }
+                    }
+                });
+            }
+            SftpRequest::CancelTransfer(id) => {
+                transfers.cancel(id);
+            }
+            SftpRequest::Rename { from, to } => match sftp.rename(&from, &to).await {
+                Ok(()) => {
+                    let parent = parent_remote_path(&to);
+                    if let Ok(entries) = read_remote_dir(&sftp, &parent, show_hidden).await {
+                        let _ = events
+                            .send(SftpEvent::Listed {
+                                path: parent,
+                                entries,
+                            })
+                            .await;
+                    }
+                }
+                Err(err) => {
+                    let _ = events.send(SftpEvent::Error(err.to_string())).await;
+                }
+            },
+            SftpRequest::Chmod { path, mode } => {
+                let attrs = FileAttributes {
+                    permissions: Some(mode),
+                    ..Default::default()
+                };
+                match sftp.set_metadata(&path, attrs).await {
+                    Ok(()) => {
+                        let _ = reports.try_send(Ok(format!("Updated permissions to {:o}", mode)));
+                    }
+                    Err(err) => {
+                        let _ = events.send(SftpEvent::Error(err.to_string())).await;
+                    }
+                }
             }
             SftpRequest::Mkdir(path) => match sftp.create_dir(&path).await {
                 Ok(()) => {

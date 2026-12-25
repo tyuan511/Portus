@@ -1183,6 +1183,38 @@ impl Workspace {
                         this.toggle_right_drawer(RightDrawer::Snippets, window, cx);
                     })),
                 )
+                .child({
+                    let herdr_snap = self.herdr.snapshot();
+                    let label = if herdr_snap.connected {
+                        let attn = herdr_snap.attention_count();
+                        if attn > 0 {
+                            format!(
+                                "{} ({} / {attn}!)",
+                                language.text("Herdr Agents", "Herdr 智能体"),
+                                herdr_snap.agents.len()
+                            )
+                        } else {
+                            format!(
+                                "{} ({})",
+                                language.text("Herdr Agents", "Herdr 智能体"),
+                                herdr_snap.agents.len()
+                            )
+                        }
+                    } else {
+                        language.text("Herdr Agents", "Herdr 智能体").into()
+                    };
+                    item_row(
+                        "tools-menu-herdr",
+                        Icon::Terminal,
+                        label.into(),
+                        Some("⇧⌘A"),
+                        self.right_drawer == Some(RightDrawer::Herdr),
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.tools_menu_open = false;
+                        this.toggle_right_drawer(RightDrawer::Herdr, window, cx);
+                    }))
+                })
                 .children(is_ssh.then(|| {
                     item_row(
                         "tools-menu-docker",

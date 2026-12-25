@@ -57,7 +57,7 @@ impl McpToolSpec {
     }
 }
 
-pub const MCP_TOOLS: [McpToolSpec; 13] = [
+pub const MCP_TOOLS: [McpToolSpec; 15] = [
     McpToolSpec {
         id: "list_hosts",
         risk: McpToolRisk::Low,
@@ -135,6 +135,18 @@ pub const MCP_TOOLS: [McpToolSpec; 13] = [
         risk: McpToolRisk::Low,
         desc_en: "Open a new split terminal pane in the active workspace tab",
         desc_zh: "在当前终端标签中打开一个新的分屏会话",
+    },
+    McpToolSpec {
+        id: "read_terminal_buffer",
+        risk: McpToolRisk::Medium,
+        desc_en: "Read recent scrollback lines from an active Portus terminal (secrets auto-redacted)",
+        desc_zh: "读取活跃终端最近 N 行输出（自动脱敏密钥）",
+    },
+    McpToolSpec {
+        id: "get_last_command_output",
+        risk: McpToolRisk::Medium,
+        desc_en: "Read the last completed shell command's output via OSC 133 marks",
+        desc_zh: "依托 OSC 133 标记读取当前终端上一条命令的完整输出",
     },
 ];
 
@@ -576,6 +588,8 @@ impl McpServer {
             "notify_session" => self.tool_notify_session(args).await,
             "set_session_status" => self.tool_set_session_status(args).await,
             "open_split_pane" => self.tool_open_split_pane(args).await,
+            "read_terminal_buffer" => self.tool_read_terminal_buffer(&settings, args).await,
+            "get_last_command_output" => self.tool_get_last_command_output(&settings, args).await,
             _ => Err(format!("Unknown tool: {tool_name}")),
         }
     }
@@ -590,6 +604,57 @@ impl McpServer {
             .map_err(|error| format!("Portus desktop app unreachable: {error}"))?;
         serde_json::to_string_pretty(&json!({ "sessions": sessions }))
             .map_err(|e| format!("Serialization error: {e}"))
+    }
+
+    async fn tool_read_terminal_buffer(
+        &self,
+        settings: &Settings,
+        args: Value,
+    ) -> Result<String, String> {
+        let session_id = args
+            .get("session_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let lines = args
+            .get("lines")
+            .and_then(Value::as_u64)
+            .map(|n| n.clamp(1, 2000) as usize)
+            .unwrap_or(120);
+        let raw = self
+            .over_socket(move |socket| {
+                bridge::read_terminal_buffer(socket, session_id.as_deref(), lines)
+            })
+            .await
+            .map_err(|error| format!("Portus desktop app unreachable: {error}"))?;
+        let text = if settings.mcp.mask_secrets {
+            mask_secrets_text(&raw)
+        } else {
+            raw
+        };
+        Ok(text)
+    }
+
+    async fn tool_get_last_command_output(
+        &self,
+        settings: &Settings,
+        args: Value,
+    ) -> Result<String, String> {
+        let session_id = args
+            .get("session_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let raw = self
+            .over_socket(move |socket| {
+                bridge::get_last_command_output(socket, session_id.as_deref())
+            })
+            .await
+            .map_err(|error| format!("Portus desktop app unreachable: {error}"))?;
+        let text = if settings.mcp.mask_secrets {
+            mask_secrets_text(&raw)
+        } else {
+            raw
+        };
+        Ok(text)
     }
 
     async fn tool_notify_session(&self, args: Value) -> Result<String, String> {
@@ -915,8 +980,10 @@ impl McpServer {
                 }
                 McpGuardAction::Approval => {
                     let reason = format!("命中规则：{}", rule.label);
-                    self.require_approval(session_id, tool_name, command, client_name, &host_name, &reason)
+                    let edited = self
+                        .require_approval(session_id, tool_name, command, client_name, &host_name, &reason)
                         .await?;
+                    let effective_cmd = edited.as_deref().unwrap_or(command);
                     return self
                         .run_ssh_exec_and_audit(
                             settings,
@@ -925,7 +992,7 @@ impl McpServer {
                             client_name,
                             &host_name,
                             tool_name,
-                            command,
+                            effective_cmd,
                             AuditVerdict::Approved,
                         )
                         .await;
@@ -967,8 +1034,10 @@ impl McpServer {
             }
             McpHostGrant::Approval => {
                 let reason = format!("{host_name} 设为「需审批」");
-                self.require_approval(session_id, tool_name, command, client_name, &host_name, &reason)
+                let edited = self
+                    .require_approval(session_id, tool_name, command, client_name, &host_name, &reason)
                     .await?;
+                let effective_cmd = edited.as_deref().unwrap_or(command);
                 return self
                     .run_ssh_exec_and_audit(
                         settings,
@@ -977,7 +1046,7 @@ impl McpServer {
                         client_name,
                         &host_name,
                         tool_name,
-                        command,
+                        effective_cmd,
                         AuditVerdict::Approved,
                     )
                     .await;
@@ -1096,6 +1165,7 @@ impl McpServer {
                     &mut inner.audit_sessions,
                     session_id,
                     verdict,
+                    Some(command),
                     audit_output,
                 );
             } else {
@@ -1291,7 +1361,26 @@ impl McpServer {
         }
 
         let verdict = if grant == McpHostGrant::Approval {
-            let summary = format!("write {} ({} bytes)", path, content.len());
+            let old_text = match &ssh {
+                McpSshSession::Direct(handle) => match open_sftp_session(handle).await {
+                    Ok(sftp) => match sftp.open(path).await {
+                        Ok(f) => {
+                            let mut buf = Vec::new();
+                            let _ = f.take(64 * 1024).read_to_end(&mut buf).await;
+                            Some(String::from_utf8_lossy(&buf).into_owned())
+                        }
+                        Err(_) => None,
+                    },
+                    Err(_) => None,
+                },
+                McpSshSession::Relay(relay) => relay
+                    .read_file(path, 64 * 1024, Duration::from_secs(10))
+                    .await
+                    .ok()
+                    .map(|b| String::from_utf8_lossy(&b).into_owned()),
+            };
+            let diff_preview = build_compact_diff(old_text.as_deref(), content, 36);
+            let summary = format!("write {} ({} bytes)\n{}", path, content.len(), diff_preview);
             let reason = format!("sftp_write 写入远程文件（{host_name}）");
             self.require_approval(session_id, "sftp_write", &summary, client_name, &host_name, &reason)
                 .await?;
@@ -1328,7 +1417,13 @@ impl McpServer {
         let msg = format!("Wrote {} bytes to {path}", content.len());
         if verdict == AuditVerdict::Approved {
             let mut inner = self.lock();
-            resolve_pending_audit_locked(&mut inner.audit_sessions, session_id, verdict, msg.clone());
+            resolve_pending_audit_locked(
+                &mut inner.audit_sessions,
+                session_id,
+                verdict,
+                None,
+                msg.clone(),
+            );
             drop(inner);
             self.publish_audit(session_id);
         } else {
@@ -1400,7 +1495,7 @@ impl McpServer {
         tool_name: &str,
         cmd: &str,
         reason: &str,
-    ) -> Result<bool, String> {
+    ) -> Result<bridge::ApprovalDecision, String> {
         let request = McpPendingApprovalView {
             // The app assigns the ID it shows to the user.
             id: 0,
@@ -1438,8 +1533,8 @@ impl McpServer {
             })
             .await;
         let denial = match &decision {
-            Ok(true) => None,
-            Ok(false) => Some("✗ 已被用户拒绝或审批超时"),
+            Ok(d) if d.approved => None,
+            Ok(_) => Some("✗ 已被用户拒绝或审批超时"),
             Err(_) => Some("BLOCKED: 需要人工审批，但 Portus 桌面端未运行，已自动拒绝"),
         };
         if let Some(output) = denial {
@@ -1448,6 +1543,7 @@ impl McpServer {
                 &mut inner.audit_sessions,
                 session_id,
                 AuditVerdict::Denied,
+                None,
                 output.to_owned(),
             );
         }
@@ -1463,13 +1559,13 @@ impl McpServer {
         client_name: &str,
         host_name: &str,
         reason: &str,
-    ) -> Result<(), String> {
+    ) -> Result<Option<String>, String> {
         match self
             .request_approval(client_name, host_name, session_id, tool_name, cmd, reason)
             .await
         {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(format!("Denied by user ({reason}).")),
+            Ok(decision) if decision.approved => Ok(decision.edited_cmd),
+            Ok(_) => Err(format!("Denied by user ({reason}).")),
             Err(_) => Err(format!(
                 "Approval required ({reason}), but the Portus desktop app is not running. Start Portus and retry."
             )),
@@ -1587,6 +1683,7 @@ fn resolve_pending_audit_locked(
     sessions: &mut [McpAuditSession],
     session_id: &str,
     verdict: AuditVerdict,
+    summary_override: Option<&str>,
     output: String,
 ) {
     if let Some(sess) = sessions.iter_mut().find(|s| s.id == session_id) {
@@ -1596,6 +1693,11 @@ fn resolve_pending_audit_locked(
             .rev()
             .find(|e| e.verdict == AuditVerdict::Pending)
         {
+            if let Some(updated) = summary_override
+                && updated != ev.summary
+            {
+                ev.summary = format!("{updated} (edited from: {})", ev.summary);
+            }
             ev.verdict = verdict;
             ev.output = output;
             sess.audit_hash = chain_hash(&sess.audit_hash, &ev.tool, &ev.summary);
@@ -2003,8 +2105,87 @@ fn tool_json_schema(id: &str) -> Value {
                 }
             }
         }),
+        "read_terminal_buffer" => json!({
+            "name": "read_terminal_buffer",
+            "description": "Read recent scrollback lines from an active Portus terminal session (secrets redacted).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string", "description": "Optional session_id from list_terminal_sessions; defaults to active pane" },
+                    "lines": { "type": "integer", "description": "Number of trailing lines to return (default 120, max 2000)" }
+                }
+            }
+        }),
+        "get_last_command_output" => json!({
+            "name": "get_last_command_output",
+            "description": "Read the output of the last completed shell command in an active terminal via OSC 133 marks.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string", "description": "Optional session_id from list_terminal_sessions; defaults to active pane" }
+                }
+            }
+        }),
         _ => json!({ "name": id, "inputSchema": { "type": "object" } }),
     }
+}
+
+pub(crate) fn build_compact_diff(old: Option<&str>, new: &str, max_lines: usize) -> String {
+    let Some(old) = old else {
+        let lines: Vec<&str> = new.lines().collect();
+        let mut out = vec![format!("[NEW FILE] +{} lines", lines.len())];
+        for l in lines.iter().take(max_lines.saturating_sub(1)) {
+            out.push(format!("+ {l}"));
+        }
+        if lines.len() >= max_lines {
+            out.push("… (truncated)".into());
+        }
+        return out.join("\n");
+    };
+    let old_lines: Vec<&str> = old.lines().collect();
+    let new_lines: Vec<&str> = new.lines().collect();
+    let mut prefix = 0usize;
+    while prefix < old_lines.len()
+        && prefix < new_lines.len()
+        && old_lines[prefix] == new_lines[prefix]
+    {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while suffix + prefix < old_lines.len()
+        && suffix + prefix < new_lines.len()
+        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    let old_mid = &old_lines[prefix..old_lines.len() - suffix];
+    let new_mid = &new_lines[prefix..new_lines.len() - suffix];
+    if old_mid.is_empty() && new_mid.is_empty() {
+        return "[NO CONTENT CHANGES]".into();
+    }
+    let mut out = vec![format!(
+        "@@ line {} (-{} / +{} lines) @@",
+        prefix + 1,
+        old_mid.len(),
+        new_mid.len()
+    )];
+    for l in old_mid {
+        if out.len() >= max_lines {
+            out.push("… (truncated)".into());
+            break;
+        }
+        out.push(format!("- {l}"));
+    }
+    for l in new_mid {
+        if out.len() >= max_lines {
+            if !out.last().is_some_and(|s| s.starts_with('…')) {
+                out.push("… (truncated)".into());
+            }
+            break;
+        }
+        out.push(format!("+ {l}"));
+    }
+    out.join("\n")
 }
 
 /// Entry point of `Portus --mcp-stdio`: one process per AI client, alive only
@@ -2201,6 +2382,7 @@ mod tests {
             group: "Production".into(),
             tags: vec!["api".into()],
             last_connected: None,
+            ..Default::default()
         });
         settings.mcp.host_grants.insert(1, McpHostGrant::Approval);
 
@@ -2226,8 +2408,10 @@ mod tests {
                 .await
                 .unwrap();
             let list = tools["result"]["tools"].as_array().unwrap();
-            assert_eq!(list.len(), 12); // sftp_write disabled by default; 4 workspace agent tools included
+            assert_eq!(list.len(), 14); // sftp_write disabled by default; includes read_terminal_buffer & get_last_command_output
             assert!(list.iter().any(|t| t["name"] == "list_terminal_sessions"));
+            assert!(list.iter().any(|t| t["name"] == "read_terminal_buffer"));
+            assert!(list.iter().any(|t| t["name"] == "get_last_command_output"));
 
             let snippets = server
                 .handle_jsonrpc(
@@ -2307,5 +2491,20 @@ mod tests {
         assert_eq!(cursor["mcpServers"]["portus"]["args"][0], "--mcp-stdio");
         let prompt = build_connect_prompt(&McpSettings::default(), Language::English);
         assert!(prompt.contains("--mcp-stdio") && !prompt.contains("http://"));
+    }
+
+    #[test]
+    fn compact_diff_highlights_changed_and_new_files() {
+        let new_diff = build_compact_diff(None, "line1\nline2\n", 10);
+        assert!(new_diff.contains("[NEW FILE] +2 lines"));
+        assert!(new_diff.contains("+ line1"));
+
+        let edit_diff = build_compact_diff(
+            Some("a\nb\nc\n"),
+            "a\nb_updated\nc\n",
+            10,
+        );
+        assert!(edit_diff.contains("- b"));
+        assert!(edit_diff.contains("+ b_updated"));
     }
 }

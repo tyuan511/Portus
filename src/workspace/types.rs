@@ -35,6 +35,7 @@ pub(super) enum RightDrawer {
     Snippets,
     Tunnels,
     Docker,
+    Herdr,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]

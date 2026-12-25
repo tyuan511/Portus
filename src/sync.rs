@@ -1872,6 +1872,7 @@ mod tests {
             group: "Production".into(),
             tags: vec!["api".into()],
             last_connected: None,
+            ..Default::default()
         });
         settings.keychain.push(KeychainEntry {
             id: 1,
@@ -1953,6 +1954,7 @@ mod tests {
             group: String::new(),
             tags: Vec::new(),
             last_connected: None,
+            ..Default::default()
         });
         local.next_host_id = 2;
 
@@ -1988,6 +1990,7 @@ mod tests {
             group: "Prod".into(),
             tags: Vec::new(),
             last_connected: None,
+            ..Default::default()
         });
         remote.hosts.push(HostProfile {
             id: 2,
@@ -2009,6 +2012,7 @@ mod tests {
             group: "Prod".into(),
             tags: Vec::new(),
             last_connected: None,
+            ..Default::default()
         });
         remote.next_host_id = 3;
         remote.tunnels.push(PortForwardRule {

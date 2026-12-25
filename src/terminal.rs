@@ -36,8 +36,8 @@ pub use types::{
     AgentActivity, SessionTransport, TerminalConfig, TerminalSessionEvent, TerminalStatus,
 };
 use types::{
-    alloc_session_id, build_terminal_style, directory_title, now_epoch_ms, reconnect_backoff_secs,
-    shell_command, should_auto_reconnect, should_close_protocol_on_exit,
+    alloc_session_id, build_terminal_style, custom_pty_command, directory_title, now_epoch_ms,
+    reconnect_backoff_secs, shell_command, should_auto_reconnect, should_close_protocol_on_exit,
 };
 
 
@@ -105,7 +105,6 @@ impl TerminalSession {
         preferred_cwd: Option<PathBuf>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let session_id = alloc_session_id();
         let cwd = preferred_cwd
             .filter(|path| path.is_dir())
             .or_else(|| {
@@ -115,11 +114,43 @@ impl TerminalSession {
             })
             .or_else(dirs::home_dir);
         let initial_title = cwd.as_deref().map(directory_title).unwrap_or_default();
-        let cwd_string = cwd.as_deref().map(|p| p.to_string_lossy().into_owned());
-        let mut shell = shell_command(shell, config.shell_integration, &session_id);
-        if let Some(cwd) = cwd {
-            shell = shell.cwd(cwd);
+        let mut cmd = shell_command(shell, config.shell_integration);
+        if let Some(ref cwd) = cwd {
+            cmd = cmd.cwd(cwd.clone());
         }
+        Self::spawn_local_command(config, cmd, initial_title, cwd, cx)
+    }
+
+    pub fn local_with_command(
+        config: TerminalConfig,
+        program: &str,
+        args: &[String],
+        preferred_cwd: Option<PathBuf>,
+        title: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let cwd = preferred_cwd
+            .filter(|path| path.is_dir())
+            .or_else(dirs::home_dir);
+        let initial_title = title
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| program.to_owned());
+        let mut cmd = custom_pty_command(program, args);
+        if let Some(ref cwd) = cwd {
+            cmd = cmd.cwd(cwd.clone());
+        }
+        Self::spawn_local_command(config, cmd, initial_title, cwd, cx)
+    }
+
+    fn spawn_local_command(
+        config: TerminalConfig,
+        shell: gpui_terminal::PtyCommand,
+        initial_title: String,
+        cwd: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let session_id = alloc_session_id();
+        let cwd_string = cwd.as_deref().map(|p| p.to_string_lossy().into_owned());
         let last_output_ms = Arc::new(AtomicU64::new(0));
         let trigger_set = Arc::new(std::sync::Mutex::new(compile_config_triggers(&config)));
         let trigger_enabled = Arc::new(AtomicBool::new(
@@ -277,6 +308,31 @@ impl TerminalSession {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::ssh_with_options(config, host, route, true, window, cx)
+    }
+
+    pub fn ssh_deferred(
+        config: TerminalConfig,
+        host: HostProfile,
+        route: SshRoute,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::ssh_with_options(config, host, route, false, window, cx)
+    }
+
+    fn ssh_with_options(
+        mut config: TerminalConfig,
+        host: HostProfile,
+        route: SshRoute,
+        connect_immediately: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        if host.is_prod_host() {
+            config.paste_protection = true;
+        }
+        let endpoint = host.endpoint();
         let initial_title = host.name.clone();
         let cached_colors = config.theme.colors_for(config.opacity);
         let cached_fg = config.theme.palette_for_opacity(config.opacity).foreground;
@@ -362,8 +418,39 @@ impl TerminalSession {
             _events: None,
             _shutdown: None,
         };
-        session.connect_ssh(window, cx);
+        if connect_immediately {
+            session.connect_ssh(window, cx);
+        } else {
+            session.status = Some(TerminalStatus::DeferredConnect(endpoint));
+        }
         session
+    }
+
+    pub fn is_production_host(&self) -> bool {
+        self.ssh_host.as_ref().is_some_and(HostProfile::is_prod_host)
+    }
+
+    pub fn exec_ssh_command(
+        &self,
+        command: String,
+    ) -> Option<tokio::sync::oneshot::Receiver<Result<String, String>>> {
+        self.ssh_control
+            .as_ref()
+            .filter(|_| self.connected)
+            .map(|ctrl| ctrl.exec_command(command))
+    }
+
+    pub fn read_scrollback_tail(&self, lines: usize, cx: &App) -> String {
+        let Some(view) = &self.terminal else {
+            return String::new();
+        };
+        view.read(cx).terminal().export_tail_text(lines)
+    }
+
+    pub fn read_last_command_output(&self, cx: &App) -> Option<String> {
+        self.terminal
+            .as_ref()
+            .and_then(|view| view.read(cx).terminal().with_grid(|g| g.last_command_output()))
     }
 
     fn connect_ssh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1075,7 +1162,6 @@ fn subscribe_terminal_events(
                     if threshold > 0
                         && let Some(started) = this.command_started_at.take()
                         && started.elapsed().as_secs() >= u64::from(threshold)
-                        && !crate::platform::is_app_active()
                     {
                         let elapsed = started.elapsed().as_secs();
                         let exit_code = code.unwrap_or(0);
@@ -1385,6 +1471,36 @@ impl Render for TerminalSession {
                     .border_2()
                     .border_color(rgb(ring_color).alpha(0.9)),
             );
+        }
+
+        // Production host visual guardrail: top danger strip + compact PROD pill
+        if self.is_production_host() {
+            root = root
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(2.5))
+                        .bg(rgb(colors.danger)),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(6.))
+                        .right(px(10.))
+                        .px(px(6.))
+                        .py(px(1.5))
+                        .rounded(px(5.))
+                        .bg(rgb(colors.danger).alpha(0.18))
+                        .border_1()
+                        .border_color(rgb(colors.danger).alpha(0.55))
+                        .text_size(px(9.5))
+                        .font_weight(gpui_kit::FontWeight::BOLD)
+                        .text_color(rgb(colors.danger))
+                        .child("PROD"),
+                );
         }
 
         // Ultra-thin top progress strip driven by OSC 9;4

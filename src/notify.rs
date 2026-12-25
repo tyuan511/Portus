@@ -187,7 +187,7 @@ pub fn push_ssh_prompt(
     let reply: Rc<RefCell<Option<oneshot::Sender<Option<String>>>>> =
         Rc::new(RefCell::new(Some(prompt.reply)));
 
-    let (title, detail, placeholder) = match &prompt.kind {
+    let (title, detail, placeholder, masked) = match &prompt.kind {
         SshPromptKind::Password { endpoint } => (
             language.text("Password Required", "需要密码"),
             format!(
@@ -195,6 +195,7 @@ pub fn push_ssh_prompt(
                 language.text("Password required for", "请输入密码：")
             ),
             Some(language.text("Enter password…", "输入密码…")),
+            true,
         ),
         SshPromptKind::Passphrase { key_path } => (
             language.text("Passphrase Required", "需要私钥口令"),
@@ -203,6 +204,7 @@ pub fn push_ssh_prompt(
                 language.text("Passphrase required for", "请输入私钥口令：")
             ),
             Some(language.text("Enter passphrase…", "输入私钥口令…")),
+            true,
         ),
         SshPromptKind::RelayPassword { command, endpoint } => (
             language.text("Relay Password Required", "需要中继命令密码"),
@@ -211,6 +213,7 @@ pub fn push_ssh_prompt(
                 language.text("Password required for", "请输入中继命令密码：")
             ),
             Some(language.text("Enter relay password…", "输入中继密码…")),
+            true,
         ),
         SshPromptKind::HostKey {
             host,
@@ -223,10 +226,42 @@ pub fn push_ssh_prompt(
                 language.text("Trust host key for", "是否信任主机指纹")
             ),
             None,
+            true,
         ),
+        SshPromptKind::KeyboardInteractive {
+            endpoint,
+            name,
+            instructions,
+            prompt,
+            echo,
+        } => {
+            let mut detail_parts = Vec::new();
+            if !name.trim().is_empty() {
+                detail_parts.push(name.trim().to_owned());
+            }
+            if !instructions.trim().is_empty() {
+                detail_parts.push(instructions.trim().to_owned());
+            }
+            if !prompt.trim().is_empty() {
+                detail_parts.push(prompt.trim().to_owned());
+            }
+            let detail = if detail_parts.is_empty() {
+                format!("{endpoint}: {}", language.text("Verification required", "需要交互式验证"))
+            } else {
+                format!("{endpoint} · {}", detail_parts.join(" — "))
+            };
+            (
+                language.text("2FA / Interactive Auth", "二次验证 / 交互认证"),
+                detail,
+                Some(language.text("Enter verification code or response…", "输入验证码或回复…")),
+                !*echo,
+            )
+        }
     };
 
-    let input = placeholder.map(|ph| cx.new(|cx| InputState::new(window, cx).placeholder(ph).masked(true)));
+    let input = placeholder.map(|ph| {
+        cx.new(|cx| InputState::new(window, cx).placeholder(ph).masked(masked))
+    });
     if let Some(input) = &input {
         input.focus_handle(cx).focus(window, cx);
     }

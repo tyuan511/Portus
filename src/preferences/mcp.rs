@@ -2,13 +2,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ClipboardItem, Context, ElementId, Entity, FontWeight,
-    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window,
+    AnyElement, App, AppContext as _, ClipboardItem, Context, ElementId, Entity, EventEmitter,
+    FontWeight, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
     component::{
         IndexPath, Sizable as _,
         button::{Button, ButtonVariants as _},
-        input::InputState,
+        input::{Input, InputState},
         select::{Select, SelectEvent, SelectState},
     },
     div, prelude::FluentBuilder as _, px, rgb, transparent_black,
@@ -45,6 +45,12 @@ const CLIENT_CHOICES: [(&str, &str); 6] = [
     ("pi", "Pi"),
 ];
 
+pub enum McpPageEvent {
+    TakeOverHost(String),
+}
+
+impl EventEmitter<McpPageEvent> for McpPage {}
+
 pub struct McpPage {
     store: Entity<SettingsStore>,
     monitor: Arc<McpMonitor>,
@@ -54,6 +60,7 @@ pub struct McpPage {
     client_select: Entity<SelectState<Vec<SelectChoice<String>>>>,
     ttl_select: Entity<SelectState<Vec<SelectChoice<u16>>>>,
     guard_pattern_input: Entity<InputState>,
+    editing_approval: Option<(u64, Entity<InputState>)>,
     replay_session_id: Option<String>,
     replay_step: usize,
     replay_playing: bool,
@@ -144,6 +151,7 @@ impl McpPage {
             client_select,
             ttl_select,
             guard_pattern_input,
+            editing_approval: None,
             replay_session_id: None,
             replay_step: 0,
             replay_playing: false,
@@ -384,7 +392,19 @@ impl McpPage {
         cx: &mut Context<Self>,
     ) {
         let language = self.store.read(cx).current.language;
-        if let Some(req) = self.monitor.resolve_approval(id, approved) {
+        let edited = if approved {
+            self.editing_approval
+                .take()
+                .filter(|(eid, _)| *eid == id)
+                .map(|(_, input)| input.read(cx).value().trim().to_owned())
+                .filter(|s| !s.is_empty())
+        } else {
+            if self.editing_approval.as_ref().is_some_and(|(eid, _)| *eid == id) {
+                self.editing_approval = None;
+            }
+            None
+        };
+        if let Some(req) = self.monitor.resolve_approval_with_edit(id, approved, edited) {
             let msg = if approved {
                 format!(
                     "{} {} ({})",
@@ -1614,19 +1634,77 @@ impl McpPage {
                                     .child(format!("{} · {}", req.time, req.session_id)),
                             ),
                     )
-                    .child(
-                        div()
-                            .px(px(10.))
-                            .py(px(8.))
-                            .rounded(px(7.))
-                            .bg(colors.term_bg(100))
-                            .border_1()
-                            .border_color(colors.hairline())
-                            .text_size(px(12.))
-                            .text_color(rgb(colors.foreground))
-                            .child(format!("$ {}", req.cmd)),
-                    )
-                    .child(
+                    .child({
+                        let is_editing = self
+                            .editing_approval
+                            .as_ref()
+                            .is_some_and(|(eid, _)| *eid == req_id);
+                        if is_editing
+                            && let Some((_, edit_input)) = &self.editing_approval
+                        {
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(5.))
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(rgb(colors.secondary))
+                                        .child(language.text(
+                                            "Edit command before approving:",
+                                            "修改后再批准执行：",
+                                        )),
+                                )
+                                .child(Input::new(edit_input).small())
+                                .into_any_element()
+                        } else if req.tool == "sftp_write" && req.cmd.contains('\n') {
+                            div()
+                                .px(px(10.))
+                                .py(px(8.))
+                                .rounded(px(7.))
+                                .bg(colors.term_bg(100))
+                                .border_1()
+                                .border_color(colors.hairline())
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.5))
+                                .children(req.cmd.lines().take(24).map(|line| {
+                                    let line_color = if line.starts_with("+ ") {
+                                        colors.success
+                                    } else if line.starts_with("- ") {
+                                        colors.danger
+                                    } else if line.starts_with("@@") || line.starts_with("[NEW") {
+                                        colors.accent
+                                    } else {
+                                        colors.foreground
+                                    };
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(rgb(line_color))
+                                        .child(line.to_owned())
+                                }))
+                                .into_any_element()
+                        } else {
+                            div()
+                                .px(px(10.))
+                                .py(px(8.))
+                                .rounded(px(7.))
+                                .bg(colors.term_bg(100))
+                                .border_1()
+                                .border_color(colors.hairline())
+                                .text_size(px(12.))
+                                .text_color(rgb(colors.foreground))
+                                .child(format!("$ {}", req.cmd))
+                                .into_any_element()
+                        }
+                    })
+                    .child({
+                        let is_editing = self
+                            .editing_approval
+                            .as_ref()
+                            .is_some_and(|(eid, _)| *eid == req_id);
+                        let orig_cmd = req.cmd.clone();
+                        let can_edit = req.tool != "sftp_write";
                         div()
                             .flex()
                             .items_center()
@@ -1643,6 +1721,35 @@ impl McpPage {
                                     .flex()
                                     .items_center()
                                     .gap(px(6.))
+                                    .children(can_edit.then(|| {
+                                        secondary_button(
+                                            ("mcp-edit-cmd", i),
+                                            Some(Icon::Edit),
+                                            if is_editing {
+                                                language.text("Cancel Edit", "取消编辑")
+                                            } else {
+                                                language.text("Edit", "修改命令")
+                                            },
+                                            colors,
+                                        )
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            if this
+                                                .editing_approval
+                                                .as_ref()
+                                                .is_some_and(|(eid, _)| *eid == req_id)
+                                            {
+                                                this.editing_approval = None;
+                                            } else {
+                                                let input = cx.new(|cx| {
+                                                    InputState::new(window, cx)
+                                                        .default_value(orig_cmd.clone())
+                                                });
+                                                input.update(cx, |inp, cx| inp.focus(window, cx));
+                                                this.editing_approval = Some((req_id, input));
+                                            }
+                                            cx.notify();
+                                        }))
+                                    }))
                                     .child(
                                         danger_button(
                                             ("mcp-deny", i),
@@ -1659,15 +1766,19 @@ impl McpPage {
                                         primary_button(
                                             ("mcp-approve", i),
                                             None,
-                                            language.text("Approve Once", "批准本次执行"),
+                                            if is_editing {
+                                                language.text("Approve Edited", "修改并批准")
+                                            } else {
+                                                language.text("Approve Once", "批准本次执行")
+                                            },
                                             colors,
                                         )
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.resolve_approval(req_id, true, window, cx);
                                         })),
                                     ),
-                            ),
-                    )
+                            )
+                    })
             }))
             .child(self.section_title(
                 format!(
@@ -1754,6 +1865,20 @@ impl McpPage {
                                                 language.text("cmds", "次")
                                             )),
                                     )
+                                    .child({
+                                        let takeover_host = s.host.clone();
+                                        secondary_button(
+                                            ("mcp-takeover", i),
+                                            Some(Icon::Terminal),
+                                            language.text("Take Over", "接管终端"),
+                                            colors,
+                                        )
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            cx.emit(McpPageEvent::TakeOverHost(
+                                                takeover_host.clone(),
+                                            ));
+                                        }))
+                                    })
                                     .child(
                                         danger_button(
                                             ("mcp-kill", i),

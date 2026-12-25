@@ -1176,6 +1176,24 @@ impl Preferences {
             .child(
                 inset_row(true, colors)
                     .child(row_text(
+                        language.text("Lazy SSH Session Restore", "SSH 会话惰性恢复"),
+                        language.text(
+                            "Wait for a click before reconnecting restored SSH tabs to avoid password prompt storms",
+                            "重启恢复 SSH 标签时不立即自动连接，避免同时弹出多个密码或 2FA 弹窗",
+                        ),
+                        colors,
+                    ))
+                    .child(
+                        toggle_switch("pref-lazy-ssh-restore", saved.lazy_ssh_restore, colors)
+                            .on_click(cx.listener(|this, checked: &bool, window, cx| {
+                                let v = *checked;
+                                this.save(|s| s.lazy_ssh_restore = v, window, cx);
+                            })),
+                    ),
+            )
+            .child(
+                inset_row(true, colors)
+                    .child(row_text(
                         language.text("Host Key Policy", "Host Key 指纹校验策略"),
                         language.text(
                             "How to handle unknown or changed server fingerprints",
@@ -1315,7 +1333,32 @@ impl Preferences {
                                 this.save(|s| s.sftp_show_hidden = v, window, cx);
                             })),
                     ),
+            )
+            .child(
+                inset_row(true, colors)
+                    .child(row_text(
+                        language.text("Remote File Editor", "远程文件本地编辑器"),
+                        language.text(
+                            "Local command used when double-clicking remote SFTP files (auto-uploads on save)",
+                            "双击远程文件打开的本地编辑器命令（留空使用系统默认，保存自动回传）",
+                        ),
+                        colors,
+                    ))
+                    .child(div().w(px(210.)).child(input_field(&self.remote_editor_input, Some(Icon::Edit), colors))),
             );
+
+        let herdr_card = inset_card(colors).child(
+            inset_row(false, colors)
+                .child(row_text(
+                    language.text("Herdr Socket Path (Optional)", "Herdr Socket 路径（可选）"),
+                    language.text(
+                        "Override auto-detected Herdr daemon socket for AI agent orchestration",
+                        "留空自动探测 $HERDR_SOCKET_PATH 或 ~/.config/herdr/herdr.sock",
+                    ),
+                    colors,
+                ))
+                .child(div().w(px(230.)).child(input_field(&self.herdr_socket_input, Some(Icon::Terminal), colors))),
+        );
 
         div()
             .flex()
@@ -1331,6 +1374,11 @@ impl Preferences {
                 colors,
             ))
             .child(sftp_card)
+            .child(group_title(
+                language.text("Herdr AI Agent Provider", "Herdr AI Agent 运行时"),
+                colors,
+            ))
+            .child(herdr_card)
     }
 
     pub(super) fn render_security(
@@ -2117,6 +2165,10 @@ fn shortcut_meta(id: &str, language: Language) -> (&'static str, &'static str) {
         "drawer_snippets" => (
             language.text("Toggle Snippets Drawer", "切换命令片段抽屉"),
             language.text("Search and inject saved shell snippets", "快速检索并注入常用命令片段"),
+        ),
+        "drawer_herdr" => (
+            language.text("Toggle Herdr Agents Drawer", "切换 Herdr 智能体抽屉"),
+            language.text("Monitor, prompt, and attach Herdr-managed AI agents", "查看、发指令并接管 Herdr 托管的 AI 智能体"),
         ),
         "settings" => (
             language.text("Open Settings", "打开设置页"),
